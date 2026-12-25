@@ -10,15 +10,9 @@ jobs:
   build:
     name: Unit tests and debug APK
     runs-on: ubuntu-latest
-
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-
-      - name: Clone llama.cpp at the pinned commit
-        run: |
-          git clone https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
-          git -C app/src/main/cpp/llama.cpp checkout 5090ef2882aa8c665218b633b840ef48afd186c0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -29,15 +23,13 @@ jobs:
       # The GitHub runner image already ships the Android SDK. The
       # setup-android action is intentionally not used: v3 runs the
       # obsolete `sdkmanager tools` package, which no longer exists.
-      - name: Install Android platform, NDK and CMake
+      - name: Install Android platform
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" --install \
             "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "ndk;26.3.11579264" \
-            "cmake;3.22.1"
+            "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
