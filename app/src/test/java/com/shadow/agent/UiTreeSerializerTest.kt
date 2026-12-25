@@ -9,6 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class UiTreeSerializerTest {
@@ -44,7 +45,7 @@ class UiTreeSerializerTest {
             className = "android.widget.FrameLayout"
         )
         root.packageName = "com.example.app"
-        children.forEach { root.addChild(it) }
+        children.forEach { shadowOf(root).addChild(it) }
         return root
     }
 
