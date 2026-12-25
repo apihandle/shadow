@@ -122,16 +122,19 @@ async function main() {
   const email = process.env.SEED_ADMIN_EMAIL;
   const password = process.env.SEED_ADMIN_PASSWORD;
   if (email && password) {
-    const existing = await db.adminUser.findUnique({ where: { email } });
-    if (!existing) {
-      await db.adminUser.create({
-        data: {
-          email, role: "SUPER_ADMIN",
-          passwordHash: await hash(password, { memoryCost: 19456, timeCost: 2, parallelism: 1 }),
-        },
-      });
-      console.log(`seeded SUPER_ADMIN ${email}`);
-    }
+    // Upsert: rotating SEED_ADMIN_PASSWORD in env rotates the login on deploy.
+    await db.adminUser.upsert({
+      where: { email },
+      update: {
+        role: "SUPER_ADMIN", isActive: true,
+        passwordHash: await hash(password, { memoryCost: 19456, timeCost: 2, parallelism: 1 }),
+      },
+      create: {
+        email, role: "SUPER_ADMIN",
+        passwordHash: await hash(password, { memoryCost: 19456, timeCost: 2, parallelism: 1 }),
+      },
+    });
+    console.log(`seeded SUPER_ADMIN ${email}`);
   } else {
     console.log("SEED_ADMIN_EMAIL/PASSWORD not set — skipping admin seed");
   }
