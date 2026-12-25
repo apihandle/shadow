@@ -8,20 +8,33 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - name: Download verified APK artifact from Run 6
+      - name: Find most recent successful Android CI run on main
+        id: find-run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID=$(gh api "repos/apihandle/shadow/actions/workflows/android-ci.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id')
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "No successful Android CI run found on main" >&2
+            exit 1
+          fi
+          echo "Using Android CI run $RUN_ID"
+          echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"
+      - name: Download app-debug artifact
         uses: actions/download-artifact@v4
         with:
           name: app-debug
-          run-id: 51766247525
+          run-id: ${{ steps.find-run.outputs.run-id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Rename and checksum
         run: |
           ls -la
-          mv app-debug.apk Shadow-v1.0.0-arm64.apk
-          sha256sum Shadow-v1.0.0-arm64.apk
-          stat -c%s Shadow-v1.0.0-arm64.apk
-      - name: Create GitHub Release v1.0.0
+          mv app-debug.apk Shadow-v1.1.0-universal.apk
+          sha256sum Shadow-v1.1.0-universal.apk
+          echo "Size (bytes): $(stat -c%s Shadow-v1.1.0-universal.apk)"
+          stat -c%s Shadow-v1.1.0-universal.apk
+      - name: Create GitHub Release v1.1.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.0.0 Shadow-v1.0.0-arm64.apk --repo apihandle/shadow --title "Shadow v1.0.0" --notes "Shadow v1.0.0 - first public release. Offline AI control for Android. Zero cloud. Zero root. On-device llama.cpp + GBNF, offline Vosk voice (English/Hindi/Hinglish), SafetyGate protection, 8x parallel model downloads with SHA-256 verification. Requires Android 7+ arm64. Download the model and voice pack in-app after install."
+          gh release create v1.1.0 Shadow-v1.1.0-universal.apk --repo apihandle/shadow --title "Shadow v1.1.0" --notes "Shadow v1.1.0 - Gemini Live voice agent. Real-time Gemini Live voice + native TTS, universal APK for 32-bit and 64-bit Android (8.0+), no model downloads. Bring your own Gemini API key (Settings). SafetyGate + AccessibilityService device control preserved."
