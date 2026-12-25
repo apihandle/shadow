@@ -1,0 +1,396 @@
+// Shadow Control Plane — Supabase PostgreSQL 16 via Prisma.
+// DATABASE_URL = Supabase pooled connection (pgbouncer), DIRECT_URL = direct.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum AdminRole {
+  SUPER_ADMIN
+  RELEASE_MANAGER
+  MODERATOR
+  VIEWER
+}
+
+enum SigningKeyStatus {
+  ACTIVE
+  ROTATING
+  REVOKED
+}
+
+enum ChangeActionType {
+  KILL_SWITCH
+  FORCE_UPDATE
+  ROLE_ESCALATION
+  KEY_ROTATION
+}
+
+enum ChangeRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXECUTED
+}
+
+enum ModelType {
+  LLM_GGUF
+  VOICE_VOSK
+}
+
+enum HardwareProfile {
+  ECO
+  BALANCED
+  PERFORMANCE
+}
+
+enum ReleaseChannel {
+  STABLE
+  BETA
+  NIGHTLY
+}
+
+enum SafetyCategory {
+  PAYMENT
+  DESTRUCTIVE
+  PERMISSION
+  CREDENTIAL
+  CUSTOM
+}
+
+enum SafetyRiskLevel {
+  BLOCKED
+  CONFIRM_REQUIRED
+}
+
+enum SafetyMatchType {
+  KEYWORD
+  REGEX
+  PACKAGE_NAME
+}
+
+enum SnapshotType {
+  SAFETY_RULES
+  FEATURE_FLAGS
+}
+
+enum AnnouncementSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum AnnouncementSurface {
+  WEB
+  ANDROID
+  BOTH
+}
+
+enum TelemetryEventType {
+  APP_SYNC
+  MODEL_DOWNLOAD
+  CRASH_REPORT
+}
+
+enum TicketCategory {
+  BUG
+  FEATURE
+  SECURITY
+  MODEL_REQUEST
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum AlertChannelType {
+  SLACK
+  DISCORD
+  TELEGRAM
+  GENERIC_WEBHOOK
+}
+
+model AdminUser {
+  id                  String      @id @default(cuid())
+  email               String      @unique
+  passwordHash        String
+  role                AdminRole   @default(VIEWER)
+  totpSecretEncrypted String?
+  isTotpEnabled       Boolean     @default(false)
+  isActive            Boolean     @default(true)
+  lastLoginAt         DateTime?
+  ipAllowlist         String[]    @default([])
+  createdAt           DateTime    @default(now())
+  sessions            AdminSession[]
+  auditLogs           AuditLog[]
+  changeRequests      ChangeRequest[] @relation("RequestedBy")
+  approvedRequests    ChangeRequest[] @relation("ApprovedBy")
+  snapshots           PolicySnapshot[]
+  assignedTickets     SupportTicket[]
+
+  @@map("admin_users")
+}
+
+model AdminSession {
+  id               String    @id @default(cuid())
+  adminId          String
+  admin            AdminUser @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  refreshTokenHash String    @unique
+  userAgent        String    @default("")
+  ipAddress        String    @default("")
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+
+  @@index([adminId])
+  @@map("admin_sessions")
+}
+
+model SigningKey {
+  id                  String           @id @default(cuid())
+  kid                 String           @unique
+  publicKeyBase64     String
+  privateKeyEncrypted String
+  status              SigningKeyStatus @default(ACTIVE)
+  createdAt           DateTime         @default(now())
+  rotatedAt           DateTime?
+
+  @@index([status])
+  @@map("signing_keys")
+}
+
+model ChangeRequest {
+  id                String              @id @default(cuid())
+  requestedByAdminId String
+  requestedBy       AdminUser           @relation("RequestedBy", fields: [requestedByAdminId], references: [id])
+  approvedByAdminId String?
+  approvedBy        AdminUser?          @relation("ApprovedBy", fields: [approvedByAdminId], references: [id])
+  actionType        ChangeActionType
+  targetEntityId    String
+  payloadJson       Json                @default("{}")
+  reason            String
+  status            ChangeRequestStatus @default(PENDING)
+  createdAt         DateTime            @default(now())
+  resolvedAt        DateTime?
+
+  @@index([status, createdAt])
+  @@map("change_requests")
+}
+
+model AuditLog {
+  id         String     @id @default(cuid())
+  adminId    String?
+  admin      AdminUser? @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  action     String
+  entityType String
+  entityId   String     @default("")
+  reason     String     @default("")
+  beforeJson Json?
+  afterJson  Json?
+  ipAddress  String     @default("")
+  requestId  String     @default("")
+  createdAt  DateTime   @default(now())
+
+  @@index([createdAt])
+  @@index([entityType, entityId])
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
+
+model ModelCatalogItem {
+  id                 String          @id @default(cuid())
+  slug               String          @unique
+  type               ModelType
+  name               String
+  quantization       String?
+  languageCode       String?
+  downloadUrl        String
+  mirrorUrls         String[]        @default([])
+  fileName           String
+  sizeBytes          BigInt
+  sha256             String
+  minRamGb           Float
+  recommendedProfile HardwareProfile
+  isActive           Boolean         @default(true)
+  isFeatured         Boolean         @default(false)
+  downloadCount      Int             @default(0)
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+  healthChecks       MirrorHealthCheck[]
+
+  @@index([isActive, type])
+  @@map("model_catalog_items")
+}
+
+model MirrorHealthCheck {
+  id                    String           @id @default(cuid())
+  modelId               String
+  model                 ModelCatalogItem @relation(fields: [modelId], references: [id], onDelete: Cascade)
+  url                   String
+  statusCode            Int
+  latencyMs             Int
+  supportsRangeRequests Boolean
+  isHealthy             Boolean
+  checkedAt             DateTime         @default(now())
+
+  @@index([modelId, checkedAt])
+  @@map("mirror_health_checks")
+}
+
+model AppRelease {
+  id                       String         @id @default(cuid())
+  versionName              String         @unique
+  versionCode              Int            @unique
+  channel                  ReleaseChannel @default(STABLE)
+  apkUrl                   String
+  sha256                   String
+  sizeBytes                BigInt
+  changelogMd              String         @default("")
+  rolloutPercentage        Int            @default(0)
+  minSupportedVersionCode  Int            @default(1)
+  isForceUpdate            Boolean        @default(false)
+  isKillSwitched           Boolean        @default(false)
+  autoHaltedAt             DateTime?
+  scheduledPublishAt       DateTime?
+  publishedAt              DateTime?
+  createdAt                DateTime       @default(now())
+  updatedAt                DateTime       @updatedAt
+
+  @@index([channel, publishedAt])
+  @@map("app_releases")
+}
+
+model SafetyRule {
+  id        String          @id @default(cuid())
+  name      String
+  category  SafetyCategory
+  riskLevel SafetyRiskLevel
+  matchType SafetyMatchType
+  pattern   String
+  isActive  Boolean         @default(true)
+  priority  Int             @default(0)
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  @@index([isActive, priority])
+  @@map("safety_rules")
+}
+
+model PolicySnapshot {
+  id               String       @id @default(cuid())
+  snapshotType     SnapshotType
+  version          Int
+  payloadJson      Json
+  createdByAdminId String?
+  createdBy        AdminUser?   @relation(fields: [createdByAdminId], references: [id], onDelete: SetNull)
+  note             String       @default("")
+  createdAt        DateTime     @default(now())
+
+  @@unique([snapshotType, version])
+  @@index([snapshotType, createdAt])
+  @@map("policy_snapshots")
+}
+
+model FeatureFlag {
+  id                String          @id @default(cuid())
+  key               String          @unique
+  description       String          @default("")
+  isEnabled         Boolean         @default(false)
+  targetChannel     ReleaseChannel?
+  minVersionCode    Int?
+  rolloutPercentage Int             @default(100)
+  payloadJson       Json            @default("{}")
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@map("feature_flags")
+}
+
+model Announcement {
+  id            String               @id @default(cuid())
+  title         String
+  bodyMd        String
+  severity      AnnouncementSeverity @default(INFO)
+  targetSurface AnnouncementSurface  @default(BOTH)
+  startsAt      DateTime             @default(now())
+  endsAt        DateTime?
+  isActive      Boolean              @default(true)
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+
+  @@index([isActive, startsAt])
+  @@map("announcements")
+}
+
+model TelemetryEvent {
+  id              String             @id @default(cuid())
+  appVersionCode  Int
+  androidApiLevel Int
+  ramTier         HardwareProfile
+  eventType       TelemetryEventType
+  payloadJson     Json               @default("{}")
+  createdAt       DateTime           @default(now())
+
+  @@index([eventType, createdAt])
+  @@index([appVersionCode, createdAt])
+  @@map("telemetry_events")
+}
+
+model DailyTelemetryRollup {
+  id             String          @id @default(cuid())
+  date           DateTime        @db.Date
+  appVersionCode Int
+  ramTier        HardwareProfile
+  syncCount      Int             @default(0)
+  downloadCount  Int             @default(0)
+  crashCount     Int             @default(0)
+
+  @@unique([date, appVersionCode, ramTier])
+  @@map("daily_telemetry_rollups")
+}
+
+model SupportTicket {
+  id              String         @id @default(cuid())
+  email           String
+  category        TicketCategory
+  subject         String
+  message         String
+  status          TicketStatus   @default(OPEN)
+  priority        TicketPriority @default(MEDIUM)
+  assignedAdminId String?
+  assignedAdmin   AdminUser?     @relation(fields: [assignedAdminId], references: [id], onDelete: SetNull)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  @@index([status, createdAt])
+  @@map("support_tickets")
+}
+
+model AlertWebhook {
+  id               String           @id @default(cuid())
+  name             String
+  channelType      AlertChannelType
+  urlEncrypted     String
+  subscribedEvents String[]         @default([])
+  isActive         Boolean          @default(true)
+  lastTriggeredAt  DateTime?
+  lastStatusCode   Int?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  @@map("alert_webhooks")
+}

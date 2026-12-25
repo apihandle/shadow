@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/v1/cron/mirror-health",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/v1/cron/canary-auto-halt",
+      "schedule": "*/10 * * * *"
+    },
+    {
+      "path": "/api/v1/cron/scheduled-publish",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/v1/cron/telemetry-rollup",
+      "schedule": "15 0 * * *"
+    }
+  ]
+}
