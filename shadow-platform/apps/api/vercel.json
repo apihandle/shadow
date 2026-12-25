@@ -3,19 +3,19 @@
   "crons": [
     {
       "path": "/api/v1/cron/mirror-health",
-      "schedule": "*/15 * * * *"
+      "schedule": "0 0 * * *"
     },
     {
       "path": "/api/v1/cron/canary-auto-halt",
-      "schedule": "*/10 * * * *"
+      "schedule": "10 0 * * *"
     },
     {
       "path": "/api/v1/cron/scheduled-publish",
-      "schedule": "*/5 * * * *"
+      "schedule": "20 0 * * *"
     },
     {
       "path": "/api/v1/cron/telemetry-rollup",
-      "schedule": "15 0 * * *"
+      "schedule": "30 0 * * *"
     }
   ],
   "framework": "nextjs",
