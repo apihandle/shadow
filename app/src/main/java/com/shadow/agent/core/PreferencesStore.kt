@@ -100,7 +100,7 @@ class PreferencesStore(
 
     companion object {
         const val DEFAULT_WAKE_WORD = "hey shadow"
-        const val DEFAULT_CURSOR_THEME = "SHADOW_PULSE"
+        const val DEFAULT_CURSOR_THEME = "MINIMAL_WHITE"
 
         private val KEY_HARDWARE_PROFILE = stringPreferencesKey("hardware_profile")
         private val KEY_ACTIVE_LLM_ID = stringPreferencesKey("active_llm_id")

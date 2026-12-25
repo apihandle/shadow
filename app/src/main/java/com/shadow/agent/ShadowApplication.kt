@@ -15,7 +15,11 @@ import com.shadow.agent.core.IntegrityGuard
 import com.shadow.agent.core.ModelRegistry
 import com.shadow.agent.core.PreferencesStore
 import com.shadow.agent.core.TurboDownloader
+import com.shadow.agent.accessibility.AppLauncherResolver
+import com.shadow.agent.accessibility.ShadowAccessibilityService
+import com.shadow.agent.accessibility.UiTreeSerializer
 import com.shadow.agent.llm.LlamaBridge
+import com.shadow.agent.safety.SafetyGate
 import com.shadow.agent.voice.ShadowVoiceService
 import com.shadow.agent.voice.VoskVoiceEngine
 import com.shadow.agent.voice.WakeWordDetector
@@ -204,4 +208,18 @@ class AppContainer(application: ShadowApplication) {
 
     /** Most recent finalized voice command transcript, if any. */
     val voiceLastTranscript = ShadowVoiceService.lastTranscript
+
+    /** Privacy-redacting screen snapshot builder. */
+    val uiTreeSerializer: UiTreeSerializer by lazy { UiTreeSerializer() }
+
+    /** Fuzzy spoken-name to installed-app resolver. */
+    val appLauncherResolver: AppLauncherResolver by lazy {
+        AppLauncherResolver(appContext)
+    }
+
+    /** Deterministic pre-action safety check. */
+    val safetyGate: SafetyGate by lazy { SafetyGate() }
+
+    /** Whether the accessibility service is currently connected. */
+    val accessibilityConnected = ShadowAccessibilityService.isConnected
 }
