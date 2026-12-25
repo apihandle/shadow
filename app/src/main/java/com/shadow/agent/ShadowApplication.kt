@@ -10,8 +10,15 @@ import android.os.Build
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
+import com.shadow.agent.core.HardwareProfiler
+import com.shadow.agent.core.IntegrityGuard
+import com.shadow.agent.core.ModelRegistry
+import com.shadow.agent.core.PreferencesStore
+import com.shadow.agent.core.TurboDownloader
 import com.shadow.agent.llm.LlamaBridge
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -149,4 +156,33 @@ class AppContainer(application: ShadowApplication) {
      * memory-trim hook is registered at that point, before any load.
      */
     val llamaBridge: LlamaBridge by lazy { LlamaBridge(application) }
+
+    /** Real device RAM/CPU profiler that selects the hardware tier. */
+    val hardwareProfiler: HardwareProfiler by lazy { HardwareProfiler(appContext) }
+
+    /** Verified catalog of downloadable GGUF models and Vosk voice packs. */
+    val modelRegistry: ModelRegistry by lazy { ModelRegistry(appContext) }
+
+    /** Streaming SHA-256 verifier for downloads and release files. */
+    val integrityGuard: IntegrityGuard by lazy { IntegrityGuard() }
+
+    /** Persisted user settings backed by the shared DataStore. */
+    val preferencesStore: PreferencesStore by lazy {
+        PreferencesStore(settingsDataStore)
+    }
+
+    /** Shared HTTP client for model and voice-pack downloads. */
+    val okHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /** 8x parallel range downloader with crash-safe resume. */
+    val turboDownloader: TurboDownloader by lazy {
+        TurboDownloader(okHttpClient, integrityGuard, applicationScope)
+    }
 }
