@@ -141,7 +141,7 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.14.0@aar")
 
     // Spring physics for the accessibility micro-pointer overlay
-    implementation("androidx.dynamicanimation:dynamicanimation-ktx:1.0.0")
+    implementation("androidx.dynamicanimation:dynamicanimation:1.1.0")
 
     // Unit tests
     testImplementation("junit:junit:4.13.2")
