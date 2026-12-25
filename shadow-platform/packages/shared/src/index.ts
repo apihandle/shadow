@@ -186,3 +186,8 @@ export const ChangeRequestCreateSchema = z.object({
   reason: z.string().min(5).max(1000),
 });
 export type ChangeActionType = z.infer<typeof ChangeActionType>;
+export type AppReleaseDto = z.infer<typeof AppReleaseDto>;
+export type SafetyRuleDto = z.infer<typeof SafetyRuleDto>;
+export type FeatureFlagDto = z.infer<typeof FeatureFlagDto>;
+export type AnnouncementDto = z.infer<typeof AnnouncementDto>;
+export type PublicKeyDto = z.infer<typeof PublicKeyDto>;
