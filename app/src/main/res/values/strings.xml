@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <string name="app_name">Shadow</string>
+
+    <string name="accessibility_service_label">Shadow Agent</string>
+    <string name="accessibility_service_description">Shadow uses this accessibility service to read the visible screen and move an on-screen cursor to carry out the commands you speak. Password and one-time-code fields are hidden before anything is processed. All understanding and automation happen 100% offline on this phone: no screen content, voice recording or command is sent to any server, and you can stop Shadow at any time by turning this service off.</string>
+
+    <string name="voice_service_label">Shadow voice control</string>
+    <string name="quick_tile_label">Shadow</string>
+
+    <string name="notification_channel_voice_name">Voice control</string>
+    <string name="notification_channel_voice_description">Shown while Shadow is listening for your spoken commands on this phone.</string>
+    <string name="notification_channel_download_name">Model downloads</string>
+    <string name="notification_channel_download_description">Progress and completion alerts for offline model downloads.</string>
+
+</resources>
