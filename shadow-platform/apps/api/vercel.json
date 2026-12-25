@@ -17,5 +17,8 @@
       "path": "/api/v1/cron/telemetry-rollup",
       "schedule": "15 0 * * *"
     }
-  ]
+  ],
+  "framework": "nextjs",
+  "installCommand": "cd ../.. && pnpm install --frozen-lockfile",
+  "buildCommand": "cd ../.. && pnpm --filter @shadow/shared build && cd apps/api && ./node_modules/.bin/prisma generate && ./node_modules/.bin/prisma migrate deploy && ./node_modules/.bin/prisma db seed && ./node_modules/.bin/next build"
 }
