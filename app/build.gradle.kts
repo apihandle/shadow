@@ -98,6 +98,18 @@ android {
         unitTests {
             isIncludeAndroidResources = true
             isReturnDefaultValues = false
+            // Robolectric must not download its android-all jar at test
+            // runtime (that fetch is flaky on CI and failed all 7
+            // Robolectric tests in run #5). Gradle resolves the jar as a
+            // normal dependency and the tests read it from a local dir.
+            all {
+                it.dependsOn(copyRobolectricAndroidAll)
+                it.systemProperty("robolectric.offline", "true")
+                it.systemProperty(
+                    "robolectric.dependency.dir",
+                    robolectricDepsDir.get().asFile.absolutePath
+                )
+            }
         }
     }
 
@@ -148,4 +160,19 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation(composeBom)
+}
+
+// SDK 35 android-all jar for Robolectric 4.14.1, matching targetSdk 35.
+// Bump this version together with the Robolectric version above.
+val robolectricAndroidAll by configurations.creating
+val robolectricDepsDir = layout.buildDirectory.dir("robolectric-deps")
+val copyRobolectricAndroidAll by tasks.registering(Copy::class) {
+    from(robolectricAndroidAll)
+    into(robolectricDepsDir)
+}
+
+dependencies {
+    robolectricAndroidAll(
+        "org.robolectric:android-all-instrumented:15-robolectric-12650502-i7"
+    )
 }
