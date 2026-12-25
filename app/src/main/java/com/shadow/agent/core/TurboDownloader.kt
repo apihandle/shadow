@@ -89,7 +89,7 @@ class TurboDownloader(
     )
 
     @Serializable
-    private data class DownloadMeta(
+    internal data class DownloadMeta(
         val url: String,
         val totalBytes: Long,
         val chunks: List<ChunkMeta>
@@ -213,7 +213,7 @@ class TurboDownloader(
         val totalBytes = head?.contentLength ?: -1L
         val rangeSupported = head?.acceptRanges == true && totalBytes > 0L
 
-        if (rangeSupported && totalBytes > PARALLEL_MIN_BYTES) {
+        if (shouldUseParallel(totalBytes, rangeSupported)) {
             downloadParallel(request, totalBytes)
         } else {
             downloadSingleStream(request, totalBytes, rangeSupported)
@@ -549,9 +549,7 @@ class TurboDownloader(
             while (entry != null) {
                 val outputFile = File(destinationDirectory, entry.name)
                 val outputPath = outputFile.canonicalPath
-                if (outputPath != destinationPath &&
-                    !outputPath.startsWith(destinationPath + File.separator)
-                ) {
+                if (!isPathInsideDirectory(destinationDirectory, outputFile)) {
                     throw IOException("Zip entry escapes destination: ${entry.name}")
                 }
                 if (entry.isDirectory) {
@@ -725,6 +723,23 @@ class TurboDownloader(
         private const val MAX_BACKOFF_MS = 16_000L
         private const val SPEED_SAMPLE_MS = 500L
         private const val HTTP_PARTIAL_CONTENT = 206
+
+        /** Parallel ranges only pay off above 4 MB with server support. */
+        internal fun shouldUseParallel(
+            totalBytes: Long,
+            rangeSupported: Boolean
+        ): Boolean = rangeSupported && totalBytes > PARALLEL_MIN_BYTES
+
+        /** Zip-Slip guard: true only when [file] stays inside [directory]. */
+        internal fun isPathInsideDirectory(
+            directory: File,
+            file: File
+        ): Boolean {
+            val directoryPath = directory.canonicalPath
+            val filePath = file.canonicalPath
+            return filePath == directoryPath ||
+                filePath.startsWith(directoryPath + File.separator)
+        }
 
         /** Splits [totalBytes] into [chunkCount] contiguous inclusive ranges. */
         internal fun partitionChunks(totalBytes: Long, chunkCount: Int): List<ChunkMeta> {

@@ -49,32 +49,8 @@ class AppLauncherResolver(context: Context) {
     }
 
     /** Best matching app for a spoken name, or null when nothing is close. */
-    fun resolve(spokenName: String): LaunchableApp? {
-        val normalized = normalize(spokenName)
-        if (normalized.isBlank()) return null
-        val aliasTarget = ALIASES[normalized]
-        val apps = launchableApps()
-        if (apps.isEmpty()) return null
-
-        var best: LaunchableApp? = null
-        var bestScore = Int.MAX_VALUE
-        for (app in apps) {
-            val label = normalize(app.label)
-            val score = when {
-                label == normalized -> 0
-                aliasTarget != null && label == aliasTarget -> 0
-                aliasTarget != null && label.contains(aliasTarget) -> 1
-                label.contains(normalized) || normalized.contains(label) -> 2
-                else -> levenshtein(normalized, label)
-            }
-            if (score < bestScore) {
-                bestScore = score
-                best = app
-            }
-        }
-        val threshold = maxOf(2, normalized.length / 3)
-        return if (bestScore <= threshold) best else null
-    }
+    fun resolve(spokenName: String): LaunchableApp? =
+        matchApp(spokenName, launchableApps())
 
     /** Launches [app] as a new task. Returns false when Android refuses. */
     fun launch(app: LaunchableApp): Boolean {
@@ -90,13 +66,47 @@ class AppLauncherResolver(context: Context) {
         }.getOrDefault(false)
     }
 
-    private fun normalize(value: String): String =
+    companion object {
+
+        /**
+         * Pure matching core, separated from PackageManager so it can be
+         * unit-tested against a sample installed-app list.
+         */
+        internal fun matchApp(
+            spokenName: String,
+            apps: List<LaunchableApp>
+        ): LaunchableApp? {
+            val normalized = normalize(spokenName)
+            if (normalized.isBlank() || apps.isEmpty()) return null
+            val aliasTarget = ALIASES[normalized]
+            var best: LaunchableApp? = null
+            var bestScore = Int.MAX_VALUE
+            for (app in apps) {
+                val label = normalize(app.label)
+                val score = when {
+                    label == normalized -> 0
+                    aliasTarget != null && label == aliasTarget -> 0
+                    aliasTarget != null && label.contains(aliasTarget) -> 1
+                    label.contains(normalized) ||
+                        normalized.contains(label) -> 2
+                    else -> levenshtein(normalized, label)
+                }
+                if (score < bestScore) {
+                    bestScore = score
+                    best = app
+                }
+            }
+            val threshold = maxOf(2, normalized.length / 3)
+            return if (bestScore <= threshold) best else null
+        }
+
+        internal fun normalize(value: String): String =
         value.lowercase()
             .replace(Regex("[^a-z0-9 ]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
-    private fun levenshtein(first: String, second: String): Int {
+        internal fun levenshtein(first: String, second: String): Int {
         if (first == second) return 0
         if (first.isEmpty()) return second.length
         if (second.isEmpty()) return first.length
@@ -119,7 +129,6 @@ class AppLauncherResolver(context: Context) {
         return previous[second.length]
     }
 
-    companion object {
         // Hinglish and common mishearings mapped to the English label the
         // launcher usually shows.
         private val ALIASES = mapOf(
