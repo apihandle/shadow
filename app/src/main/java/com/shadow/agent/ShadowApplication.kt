@@ -10,6 +10,7 @@ import android.os.Build
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
+import com.shadow.agent.llm.LlamaBridge
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -141,4 +142,11 @@ class AppContainer(application: ShadowApplication) {
      */
     val applicationScope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * On-device language model engine. Created lazily on first use so the
+     * native library is not loaded until a model is actually needed; its
+     * memory-trim hook is registered at that point, before any load.
+     */
+    val llamaBridge: LlamaBridge by lazy { LlamaBridge(application) }
 }
