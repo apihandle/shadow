@@ -16,7 +16,9 @@ data class ShadowPreferences(
     val wakeWord: String,
     val cursorTheme: String,
     val safetyStrictMode: Boolean,
-    val onboardingCompleted: Boolean
+    val onboardingCompleted: Boolean,
+    val localProcessing: Boolean = true,
+    val modelPreloading: Boolean = false
 )
 
 /**
@@ -38,7 +40,9 @@ class PreferencesStore(
             wakeWord = stored[KEY_WAKE_WORD] ?: DEFAULT_WAKE_WORD,
             cursorTheme = stored[KEY_CURSOR_THEME] ?: DEFAULT_CURSOR_THEME,
             safetyStrictMode = stored[KEY_SAFETY_STRICT_MODE] ?: true,
-            onboardingCompleted = stored[KEY_ONBOARDING_COMPLETED] ?: false
+            onboardingCompleted = stored[KEY_ONBOARDING_COMPLETED] ?: false,
+            localProcessing = stored[KEY_LOCAL_PROCESSING] ?: true,
+            modelPreloading = stored[KEY_MODEL_PRELOADING] ?: false
         )
     }
 
@@ -92,6 +96,18 @@ class PreferencesStore(
         }
     }
 
+    suspend fun setLocalProcessing(enabled: Boolean) {
+        dataStore.edit { stored ->
+            stored[KEY_LOCAL_PROCESSING] = enabled
+        }
+    }
+
+    suspend fun setModelPreloading(enabled: Boolean) {
+        dataStore.edit { stored ->
+            stored[KEY_MODEL_PRELOADING] = enabled
+        }
+    }
+
     suspend fun setOnboardingCompleted(completed: Boolean) {
         dataStore.edit { stored ->
             stored[KEY_ONBOARDING_COMPLETED] = completed
@@ -109,5 +125,7 @@ class PreferencesStore(
         private val KEY_CURSOR_THEME = stringPreferencesKey("cursor_theme")
         private val KEY_SAFETY_STRICT_MODE = booleanPreferencesKey("safety_strict_mode")
         private val KEY_ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        private val KEY_LOCAL_PROCESSING = booleanPreferencesKey("local_processing")
+        private val KEY_MODEL_PRELOADING = booleanPreferencesKey("model_preloading")
     }
 }

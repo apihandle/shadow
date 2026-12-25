@@ -85,8 +85,15 @@ class AgentOrchestrator(
         var stuckDetections = 0
         try {
             val preferences = container.preferencesStore.preferences.first()
+            if (!preferences.localProcessing) {
+                _state.value = AgentState.Error(
+                    "Local processing is off in Settings. Shadow only " +
+                        "runs on-device, so turn it on to use the agent."
+                )
+                return
+            }
             val profile = preferences.hardwareProfile
-                ?: container.hardwareProfiler.detectProfile()
+                ?: container.hardwareProfiler.profile()
             val modelSpec = resolveModelSpec(preferences.activeLlmId, profile)
                 ?: run {
                     _state.value = AgentState.Error(
