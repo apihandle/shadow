@@ -4,6 +4,7 @@ import type { ModelCatalogItemDto } from "@shadow/shared";
 import type { MirrorStatus } from "@/lib/api";
 import { formatBytes } from "@/lib/api";
 import CopyHash from "./CopyHash";
+import { Reveal, TiltCard } from "./motion";
 
 export default function ModelDirectory({
   models, mirrors,
@@ -49,11 +50,11 @@ export default function ModelDirectory({
       {filtered.length === 0 ? (
         <div className="empty">No models match those filters.</div>
       ) : (
-        <div style={{ display: "grid", gap: 16, marginBottom: 64 }}>
-          {filtered.map((m) => {
+        <div style={{ display: "grid", gap: 18, marginBottom: 72, perspective: 1200 }}>
+          {filtered.map((m, i) => {
             const health = healthByUrl.get(m.downloadUrl);
             return (
-              <div className="card" key={m.id}>
+              <Reveal key={m.id} delay={Math.min(i,5)*0.07}><TiltCard>
                 <h3>
                   {m.name}{" "}
                   {m.isFeatured && <span className="pill">Featured</span>}{" "}
@@ -79,7 +80,7 @@ export default function ModelDirectory({
                 <p style={{ marginTop: 12 }}>
                   <a className="btn" href={m.downloadUrl}>Download {m.fileName}</a>
                 </p>
-              </div>
+              </TiltCard></Reveal>
             );
           })}
         </div>

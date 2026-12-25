@@ -138,7 +138,7 @@ export default function DocsContent() {
               <code>X-Shadow-Timestamp</code>. Signed bytes hain <code>&lt;timestamp&gt;.&lt;body&gt;</code>.
               Public keys yahan milti hain:
             </p>
-            <pre>{`GET https://shadowx.vercel.app/api/v1/public/keys`}</pre>
+            <pre>{`GET https://shadowx-api-bice.vercel.app/api/v1/public/keys`}</pre>
             <p>
               Key rotation ke time purani key <code>ROTATING</code> state me rehti hai,
               taaki purane installs break na hon. Revoked keys kabhi serve nahi hoti.
@@ -152,7 +152,7 @@ export default function DocsContent() {
               <code>X-Shadow-Timestamp</code>. The signed bytes are{" "}
               <code>&lt;timestamp&gt;.&lt;body&gt;</code>. Public keys:
             </p>
-            <pre>{`GET https://shadowx.vercel.app/api/v1/public/keys`}</pre>
+            <pre>{`GET https://shadowx-api-bice.vercel.app/api/v1/public/keys`}</pre>
             <p>
               During rotation the previous key stays published as <code>ROTATING</code>{" "}
               so existing installs never break. Revoked keys are never served.

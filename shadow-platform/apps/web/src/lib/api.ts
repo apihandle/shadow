@@ -6,7 +6,7 @@ import type {
  *  defaults to the production domain. No secrets ever ship to the client. */
 export const API_BASE =
   process.env.NEXT_PUBLIC_SHADOW_API_URL?.replace(/\/$/, "") ??
-  "https://shadowx.vercel.app";
+  "https://shadowx-api-bice.vercel.app";
 
 async function getJson<T>(path: string): Promise<T | null> {
   try {

@@ -11,15 +11,20 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@react-three/drei": "^10",
+    "@react-three/fiber": "^9",
     "@shadow/shared": "workspace:*",
+    "framer-motion": "^15.0.3",
     "next": "^15.1.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "three": "^0.188.0",
     "zod": "^3.24.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
     "@types/react": "^19.0.4",
+    "@types/three": "^0.188.0",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"
   }
