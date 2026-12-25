@@ -1,5 +1,7 @@
 package com.shadow.agent.safety
 
+import kotlinx.serialization.Serializable
+
 /** Deterministic safety classification for one planned agent action. */
 enum class RiskLevel {
     SAFE,
@@ -14,6 +16,7 @@ data class SafetyVerdict(
 )
 
 /** Every action the agent can plan, matching the GBNF action grammar. */
+@Serializable
 enum class AgentActionType {
     TAP,
     LONG_PRESS,
@@ -27,6 +30,7 @@ enum class AgentActionType {
     DONE
 }
 
+@Serializable
 enum class ScrollDirection {
     UP,
     DOWN,

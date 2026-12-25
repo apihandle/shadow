@@ -48,6 +48,15 @@ class ShadowApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        // Finalized voice transcripts become agent goals, and the double
+        // Volume-Down kill switch stops the agent immediately.
+        com.shadow.agent.voice.ShadowVoiceService.transcriptCallback = { transcript ->
+            container.agentOrchestrator.executeGoal(transcript)
+        }
+        com.shadow.agent.accessibility.ShadowAccessibilityService
+            .killSwitchCallback = {
+                container.agentOrchestrator.stop()
+            }
     }
 
     /**
@@ -222,4 +231,9 @@ class AppContainer(application: ShadowApplication) {
 
     /** Whether the accessibility service is currently connected. */
     val accessibilityConnected = ShadowAccessibilityService.isConnected
+
+    /** Autonomous multi-step agent loop. */
+    val agentOrchestrator: com.shadow.agent.agent.AgentOrchestrator by lazy {
+        com.shadow.agent.agent.AgentOrchestrator(this)
+    }
 }

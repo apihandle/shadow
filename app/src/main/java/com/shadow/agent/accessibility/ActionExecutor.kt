@@ -45,7 +45,8 @@ class ActionExecutor(
     suspend fun execute(
         action: PlannedAction,
         snapshot: ScreenSnapshot,
-        strictMode: Boolean = true
+        strictMode: Boolean = true,
+        safetyPreApproved: Boolean = false
     ): ExecutionResult {
         val target = snapshot.elementById(action.targetId)
         if (action.type in TARGETED_ACTIONS && target == null) {
@@ -53,13 +54,24 @@ class ActionExecutor(
                 "Target ${action.targetId} is not on the current screen"
             )
         }
-        val verdict = safetyGate.evaluate(
-            action = action,
-            target = target,
-            packageName = snapshot.packageName,
-            screenText = snapshot.compactPromptText,
-            strictMode = strictMode
-        )
+        // The orchestrator evaluates SafetyGate itself so it can publish
+        // AwaitingConfirmation state; it passes safetyPreApproved only
+        // after that evaluation (and user approval when required). Every
+        // other caller gets the full gate here.
+        val verdict = if (safetyPreApproved) {
+            com.shadow.agent.safety.SafetyVerdict(
+                RiskLevel.SAFE,
+                "Pre-approved by orchestrator SafetyGate evaluation"
+            )
+        } else {
+            safetyGate.evaluate(
+                action = action,
+                target = target,
+                packageName = snapshot.packageName,
+                screenText = snapshot.compactPromptText,
+                strictMode = strictMode
+            )
+        }
         when (verdict.level) {
             RiskLevel.BLOCKED -> return ExecutionResult.Blocked(verdict.reason)
             RiskLevel.CONFIRM_REQUIRED -> {
