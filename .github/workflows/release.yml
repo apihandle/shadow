@@ -1,0 +1,27 @@
+name: Shadow Release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified APK artifact from Run 6
+        uses: actions/download-artifact@v4
+        with:
+          name: app-debug
+          run-id: 51766247525
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Rename and checksum
+        run: |
+          ls -la
+          mv app-debug.apk Shadow-v1.0.0-arm64.apk
+          sha256sum Shadow-v1.0.0-arm64.apk
+          stat -c%s Shadow-v1.0.0-arm64.apk
+      - name: Create GitHub Release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v1.0.0 Shadow-v1.0.0-arm64.apk --repo apihandle/shadow --title "Shadow v1.0.0" --notes "Shadow v1.0.0 - first public release. Offline AI control for Android. Zero cloud. Zero root. On-device llama.cpp + GBNF, offline Vosk voice (English/Hindi/Hinglish), SafetyGate protection, 8x parallel model downloads with SHA-256 verification. Requires Android 7+ arm64. Download the model and voice pack in-app after install."
