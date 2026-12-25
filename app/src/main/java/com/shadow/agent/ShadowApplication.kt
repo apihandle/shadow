@@ -16,6 +16,9 @@ import com.shadow.agent.core.ModelRegistry
 import com.shadow.agent.core.PreferencesStore
 import com.shadow.agent.core.TurboDownloader
 import com.shadow.agent.llm.LlamaBridge
+import com.shadow.agent.voice.ShadowVoiceService
+import com.shadow.agent.voice.VoskVoiceEngine
+import com.shadow.agent.voice.WakeWordDetector
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
@@ -185,4 +188,20 @@ class AppContainer(application: ShadowApplication) {
     val turboDownloader: TurboDownloader by lazy {
         TurboDownloader(okHttpClient, integrityGuard, applicationScope)
     }
+
+    /** Offline Vosk model owner; recognizers are created from it per stage. */
+    val voskVoiceEngine: VoskVoiceEngine by lazy {
+        VoskVoiceEngine(appContext, modelRegistry)
+    }
+
+    /** Two-stage wake-word then command listening pipeline. */
+    val wakeWordDetector: WakeWordDetector by lazy {
+        WakeWordDetector(appContext, voskVoiceEngine, applicationScope)
+    }
+
+    /** Live voice-service state, published by ShadowVoiceService. */
+    val voiceIsListening = ShadowVoiceService.isRunning
+
+    /** Most recent finalized voice command transcript, if any. */
+    val voiceLastTranscript = ShadowVoiceService.lastTranscript
 }

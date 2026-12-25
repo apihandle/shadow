@@ -83,7 +83,7 @@
             android:label="@string/voice_service_label" />
 
         <service
-            android:name=".voice.ShadowQuickTileService"
+            android:name=".tile.ShadowQuickTileService"
             android:exported="true"
             android:icon="@android:drawable/ic_btn_speak_now"
             android:label="@string/quick_tile_label"
