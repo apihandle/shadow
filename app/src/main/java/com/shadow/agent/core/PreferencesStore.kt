@@ -3,6 +3,7 @@ package com.shadow.agent.core
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.shadow.agent.live.LiveProtocol
@@ -15,7 +16,9 @@ data class ShadowPreferences(
     val safetyStrictMode: Boolean,
     val onboardingCompleted: Boolean,
     val voicePreset: String,
-    val liveModel: String
+    val liveModel: String,
+    val lastUpdateCheckAtMs: Long = 0L,
+    val dismissedUpdateVersion: String? = null
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -31,7 +34,9 @@ class PreferencesStore(
             voicePreset = LiveProtocol.sanitizeVoice(
                 stored[KEY_VOICE_PRESET]
             ),
-            liveModel = OnboardingLogic.sanitizeModel(stored[KEY_LIVE_MODEL])
+            liveModel = OnboardingLogic.sanitizeModel(stored[KEY_LIVE_MODEL]),
+            lastUpdateCheckAtMs = stored[KEY_LAST_UPDATE_CHECK] ?: 0L,
+            dismissedUpdateVersion = stored[KEY_DISMISSED_UPDATE]
         )
     }
 
@@ -58,6 +63,17 @@ class PreferencesStore(
         dataStore.edit { it[KEY_LIVE_MODEL] = liveModel }
     }
 
+    suspend fun setLastUpdateCheckAtMs(atMs: Long) {
+        dataStore.edit { it[KEY_LAST_UPDATE_CHECK] = atMs }
+    }
+
+    suspend fun setDismissedUpdateVersion(version: String?) {
+        dataStore.edit {
+            if (version.isNullOrBlank()) it.remove(KEY_DISMISSED_UPDATE)
+            else it[KEY_DISMISSED_UPDATE] = version
+        }
+    }
+
     companion object {
         const val DEFAULT_CURSOR_THEME = "MINIMAL_WHITE"
 
@@ -68,5 +84,9 @@ class PreferencesStore(
             booleanPreferencesKey("onboarding_completed")
         private val KEY_VOICE_PRESET = stringPreferencesKey("voice_preset")
         private val KEY_LIVE_MODEL = stringPreferencesKey("live_model")
+        private val KEY_LAST_UPDATE_CHECK =
+            longPreferencesKey("last_update_check_at_ms")
+        private val KEY_DISMISSED_UPDATE =
+            stringPreferencesKey("dismissed_update_version")
     }
 }

@@ -35,6 +35,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val container = (application as ShadowApplication).container
+        // 6h-throttled, non-blocking, silent offline.
+        container.appUpdateManager.autoCheckOnLaunch()
         setContent {
             ShadowTheme {
                 ShadowRoot(container = container)

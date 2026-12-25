@@ -65,6 +65,12 @@ import com.shadow.agent.ui.theme.ShadowSurfaceRaised
 import com.shadow.agent.ui.theme.ShadowSurfaceSoft
 import com.shadow.agent.ui.theme.ShadowTextPrimary
 import com.shadow.agent.ui.theme.ShadowTextSecondary
+import com.shadow.agent.ui.update.UpdateBottomSheet
+import com.shadow.agent.update.UpdateLogic
+import com.shadow.agent.update.UpdateState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 /**
@@ -91,6 +97,8 @@ fun SettingsScreen(
     var verifying by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
+    val updateState by container.appUpdateManager.uiState.collectAsState()
+    var updateSheetOpen by remember { mutableStateOf(false) }
 
     val micGranted = ContextCompat.checkSelfPermission(
         context, Manifest.permission.RECORD_AUDIO
@@ -377,6 +385,94 @@ fun SettingsScreen(
                 }
             }
 
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("App Updates") {
+                Text(
+                    "Current Version: v" +
+                        container.appUpdateManager.currentVersionName,
+                    color = ShadowTextPrimary, fontSize = 14.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Release Channel: " + UpdateLogic.CHANNEL,
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Last Checked: " + if (
+                        updateState.lastCheckedAtMs > 0
+                    ) {
+                        SimpleDateFormat(
+                            "d MMM, h:mm a", Locale.getDefault()
+                        ).format(Date(updateState.lastCheckedAtMs))
+                    } else {
+                        "Never"
+                    },
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    when (updateState.state) {
+                        UpdateState.CHECKING -> "Checking..."
+                        UpdateState.UP_TO_DATE ->
+                            "Shadow up to date hai ✓"
+                        UpdateState.AVAILABLE ->
+                            "Update v" +
+                                (updateState.release?.versionName ?: "") +
+                                " available hai"
+                        UpdateState.DOWNLOADING -> "Downloading..."
+                        UpdateState.VERIFYING -> "Verifying..."
+                        UpdateState.READY_TO_INSTALL ->
+                            "Update ready hai — install karo"
+                        UpdateState.ERROR ->
+                            updateState.error ?: "Update check failed"
+                        UpdateState.IDLE -> "Auto-check har 6 ghante"
+                    },
+                    color = if (updateState.state ==
+                        UpdateState.UP_TO_DATE
+                    ) ShadowOfflineGreen else ShadowAmber,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(
+                        onClick = {
+                            container.appUpdateManager.checkManually()
+                        },
+                        enabled = updateState.state !=
+                            UpdateState.CHECKING &&
+                            updateState.state !=
+                            UpdateState.DOWNLOADING,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            if (updateState.state ==
+                                UpdateState.CHECKING
+                            ) "Checking..." else "Check for Updates",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (updateState.release != null &&
+                        (updateState.state == UpdateState.AVAILABLE ||
+                            updateState.state ==
+                            UpdateState.READY_TO_INSTALL ||
+                            updateState.state == UpdateState.ERROR)
+                    ) {
+                        TextButton(onClick = { updateSheetOpen = true }) {
+                            Text(
+                                "View Update", color = ShadowAmber,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(16.dp))
             SectionCard("Cursor Style") {
                 CursorTheme.entries.forEach { theme ->
@@ -394,6 +490,13 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(28.dp))
         }
+    }
+    if (updateSheetOpen && updateState.release != null) {
+        UpdateBottomSheet(
+            manager = container.appUpdateManager,
+            uiState = updateState,
+            onDismiss = { updateSheetOpen = false }
+        )
     }
 }
 

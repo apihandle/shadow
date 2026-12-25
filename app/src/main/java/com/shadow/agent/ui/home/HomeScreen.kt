@@ -89,6 +89,8 @@ import com.shadow.agent.ui.theme.ShadowSurfaceRaised
 import com.shadow.agent.ui.theme.ShadowSurfaceSoft
 import com.shadow.agent.ui.theme.ShadowTextPrimary
 import com.shadow.agent.ui.theme.ShadowTextSecondary
+import com.shadow.agent.ui.update.UpdateBannerPill
+import com.shadow.agent.ui.update.UpdateBottomSheet
 import java.util.Calendar
 import kotlin.math.cos
 import kotlin.math.sin
@@ -124,11 +126,13 @@ fun HomeScreen(
         .collectAsState()
     val speaking by container.audioEngine.isSpeaking.collectAsState()
     val safetyLog by container.toolExecutor.safetyLog.collectAsState()
+    val updateState by container.appUpdateManager.uiState.collectAsState()
 
     var section by remember { mutableStateOf(HomeSection.HOME) }
     var input by remember { mutableStateOf("") }
     var sheetOpen by remember { mutableStateOf(false) }
     var keyPrompt by remember { mutableStateOf(false) }
+    var updateSheetOpen by remember { mutableStateOf(false) }
     var hasKey by remember {
         mutableStateOf(container.apiKeyStore.hasApiKey())
     }
@@ -270,6 +274,15 @@ safetyLog = safetyLog
                     )
                 }
             }
+            if (section == HomeSection.HOME) {
+                UpdateBannerPill(
+                    uiState = updateState,
+                    onClick = { updateSheetOpen = true },
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 8.dp)
+                )
+            }
             if (section == HomeSection.HOME ||
                 section == HomeSection.HISTORY
             ) {
@@ -293,6 +306,14 @@ safetyLog = safetyLog
                 onSettings = onOpenSettings
             )
         }
+    }
+
+    if (updateSheetOpen && updateState.release != null) {
+        UpdateBottomSheet(
+            manager = container.appUpdateManager,
+            uiState = updateState,
+            onDismiss = { updateSheetOpen = false }
+        )
     }
 
     if (sheetOpen) {

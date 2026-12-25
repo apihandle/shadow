@@ -14,6 +14,7 @@ import com.shadow.agent.live.AudioEngine
 import com.shadow.agent.live.GeminiLiveClient
 import com.shadow.agent.live.ToolExecutor
 import com.shadow.agent.safety.SafetyGate
+import com.shadow.agent.update.AppUpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -107,6 +108,11 @@ class AppContainer(application: ShadowApplication) {
             audioEngine = audioEngine,
             toolExecutor = { call -> toolExecutor.execute(call) }
         )
+    }
+
+    /** In-app auto-update (signed API, SHA-256 verified). */
+    val appUpdateManager: AppUpdateManager by lazy {
+        AppUpdateManager(appContext, preferencesStore, applicationScope)
     }
 
     /** Connects using the saved key + Settings model/voice choices. */
