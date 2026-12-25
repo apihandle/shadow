@@ -20,7 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
  *
  * A double Volume-Down press is the instant stop: it fires
  * [killSwitchCallback] (the agent orchestrator registers in Phase 6),
- * cancels native generation, and stops voice listening. All overlay
+ * disconnects the Gemini Live session. All overlay
  * windows are removed in both [onUnbind] and [onDestroy].
  */
 class ShadowAccessibilityService : AccessibilityService() {
@@ -91,7 +91,7 @@ class ShadowAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /** Current screen as a privacy-redacted snapshot for the local LLM. */
+    /** Current screen as a privacy-redacted snapshot for tool targeting. */
     fun captureSnapshot(): ScreenSnapshot {
         val metrics = resources.displayMetrics
         return uiTreeSerializer.serialize(
@@ -142,8 +142,7 @@ class ShadowAccessibilityService : AccessibilityService() {
     private fun triggerKillSwitch() {
         killSwitchCallback?.invoke()
         val container = (application as ShadowApplication).container
-        container.llamaBridge.cancel()
-        container.wakeWordDetector.stop()
+        container.geminiLiveClient.disconnect()
         if (::cursorOverlayManager.isInitialized) {
             cursorOverlayManager.hideStopPill()
             cursorOverlayManager.setThinking(false)

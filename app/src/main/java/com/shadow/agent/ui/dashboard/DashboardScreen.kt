@@ -1,15 +1,11 @@
 package com.shadow.agent.ui.dashboard
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,20 +19,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,390 +45,333 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.shadow.agent.AppContainer
-import com.shadow.agent.agent.AgentState
-import com.shadow.agent.safety.RiskLevel
+import com.shadow.agent.live.ChatMessage
+import com.shadow.agent.live.ChatRole
+import com.shadow.agent.live.ConnectionState
 import com.shadow.agent.ui.theme.ShadowAccent
 import com.shadow.agent.ui.theme.ShadowBackground
 import com.shadow.agent.ui.theme.ShadowBorder
-import com.shadow.agent.ui.theme.ShadowCard
 import com.shadow.agent.ui.theme.ShadowDangerRed
 import com.shadow.agent.ui.theme.ShadowOfflineGreen
 import com.shadow.agent.ui.theme.ShadowSurface
 import com.shadow.agent.ui.theme.ShadowTextPrimary
 import com.shadow.agent.ui.theme.ShadowTextSecondary
 import com.shadow.agent.ui.theme.ShadowWarnAmber
-import com.shadow.agent.voice.ShadowVoiceService
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlin.math.sin
 
 /**
- * Reference dashboard: "Shadow" header with Offline pill, model dropdown
- * pill, matte dark-glass circular waveform button, command input, live
- * Activity card, and a Stop pill while the agent runs. Every value is
- * observed from real container state.
+ * Gemini Live dashboard: connection pill, live chat bubbles (typed +
+ * transcribed speech), mic toggle, text input, and honest banners for
+ * errors, accessibility-off, and confirmation-required actions.
  */
 @Composable
-fun DashboardScreen(
-    container: AppContainer,
-    onOpenModels: () -> Unit
-) {
+fun DashboardScreen(container: AppContainer, onOpenSettings: () -> Unit) {
+    val client = container.geminiLiveClient
+    val state by client.connectionState.collectAsState()
+    val messages by client.messages.collectAsState()
+    val error by client.errorMessage.collectAsState()
+    val micActive by client.micActive.collectAsState()
+    val accessibilityNeeded by client.accessibilityNeeded.collectAsState()
+    val confirmation by client.confirmationNeeded.collectAsState()
+    val accessibilityOn by container.accessibilityConnected.collectAsState()
+    val hasKey = remember { container.apiKeyStore.hasApiKey() }
     val context = LocalContext.current
-    val preferences by container.preferencesStore.preferences
-        .collectAsState(initial = null)
-    val agentState by container.agentOrchestrator.state.collectAsState()
-    val voiceListening by container.voiceIsListening.collectAsState()
-    val lastTranscript by container.voiceLastTranscript.collectAsState()
-    var command by remember { mutableStateOf("") }
+    var draft by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            ShadowVoiceService.start(context)
-        }
+        if (granted) client.startMic() else client.reportMicPermissionDenied()
     }
 
-    val profile = preferences?.hardwareProfile
-        ?: container.hardwareProfiler.profile()
-    val activeModel = preferences?.activeLlmId
-        ?.let { container.modelRegistry.llmById(it) }
-        ?: container.modelRegistry.recommendedLlm(profile)
-    val agentRunning = agentState is AgentState.Thinking ||
-        agentState is AgentState.Acting ||
-        agentState is AgentState.AwaitingConfirmation
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(ShadowBackground)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "Shadow",
-                style = MaterialTheme.typography.headlineMedium,
-                color = ShadowTextPrimary
+                "SHADOW",
+                color = ShadowTextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 20.sp,
+                letterSpacing = 3.sp
             )
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .border(1.dp, ShadowBorder, RoundedCornerShape(50))
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(ShadowOfflineGreen)
-                )
-                Text(
-                    text = "Offline",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = ShadowTextSecondary
-                )
+            Spacer(Modifier.weight(1f))
+            ConnectionPill(state) {
+                when (state) {
+                    ConnectionState.CONNECTED -> client.disconnect()
+                    ConnectionState.CONNECTING -> Unit
+                    else -> container.connectLive()
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Gemini Live voice · v1.1.0",
+            color = ShadowTextSecondary,
+            fontSize = 12.sp
+        )
+
+        if (!hasKey) {
+            Banner(
+                text = "Add your Gemini API key to start talking to Shadow.",
+                actionLabel = "Open Settings",
+                onAction = onOpenSettings
+            )
+        }
+        error?.let { message ->
+            Banner(
+                text = message,
+                actionLabel = "Dismiss",
+                onAction = { client.clearError() },
+                accent = ShadowDangerRed
+            )
+        }
+        if (accessibilityNeeded || !accessibilityOn) {
+            Banner(
+                text = "Accessibility Service is off — Shadow can chat, " +
+                    "but cannot control the phone until you enable it.",
+                actionLabel = "Enable",
+                onAction = {
+                    client.clearAccessibilityBanner()
+                    context.startActivity(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    )
+                },
+                accent = ShadowWarnAmber
+            )
+        }
+        confirmation?.let { text ->
+            Banner(
+                text = "Confirmation needed: $text. Tell Shadow \"yes\" " +
+                    "only if you want this.",
+                actionLabel = "Dismiss",
+                onAction = { client.clearConfirmation() },
+                accent = ShadowWarnAmber
+            )
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (messages.isEmpty()) {
+                item {
+                    Text(
+                        "Tap Connect, then the mic — or type below. " +
+                            "Try: \"WhatsApp kholo\" or \"scroll down\".",
+                        color = ShadowTextSecondary,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(top = 24.dp)
+                    )
+                }
+            }
+            items(messages, key = { it.id }) { message ->
+                ChatBubble(message)
             }
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
-        Box(
-            modifier = Modifier.fillMaxWidth(),
-            contentAlignment = Alignment.Center
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(ShadowSurface)
-                    .border(1.dp, ShadowBorder, RoundedCornerShape(50))
-                    .clickable { onOpenModels() }
-                    .padding(horizontal = 16.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = "${activeModel.name} · Local",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = ShadowTextPrimary
-                )
-                Icon(
-                    imageVector = Icons.Filled.KeyboardArrowDown,
-                    contentDescription = "Choose model",
-                    tint = ShadowTextSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(44.dp))
-        Box(
-            modifier = Modifier.fillMaxWidth(),
-            contentAlignment = Alignment.Center
-        ) {
-            VoiceWaveformButton(
-                listening = voiceListening,
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = {
+                    Text("Type to Shadow…", color = ShadowTextSecondary)
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(24.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = ShadowTextPrimary,
+                    unfocusedTextColor = ShadowTextPrimary,
+                    focusedBorderColor = ShadowBorder,
+                    unfocusedBorderColor = ShadowBorder,
+                    focusedContainerColor = ShadowSurface,
+                    unfocusedContainerColor = ShadowSurface,
+                    cursorColor = ShadowAccent
+                ),
+                singleLine = true
+            )
+            Spacer(Modifier.width(8.dp))
+            IconButton(
                 onClick = {
-                    if (voiceListening) {
-                        ShadowVoiceService.stop(context)
-                    } else if (
+                    if (draft.isNotBlank()) {
+                        client.sendText(draft)
+                        draft = ""
+                    }
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(ShadowAccent)
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Send,
+                    contentDescription = "Send",
+                    tint = ShadowBackground
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            IconButton(
+                onClick = {
+                    when {
+                        micActive -> client.stopMic()
                         ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.RECORD_AUDIO
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        ShadowVoiceService.start(context)
-                    } else {
-                        micPermissionLauncher.launch(
+                            context, Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED ->
+                            client.startMic()
+                        else -> micPermissionLauncher.launch(
                             Manifest.permission.RECORD_AUDIO
                         )
                     }
-                }
-            )
+                },
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (micActive) ShadowDangerRed else ShadowSurface
+                    )
+                    .border(1.dp, ShadowBorder, CircleShape)
+            ) {
+                Icon(
+                    if (micActive) Icons.Filled.MicOff else Icons.Filled.Mic,
+                    contentDescription = if (micActive) "Stop mic" else "Start mic",
+                    tint = if (micActive) Color.White else ShadowTextPrimary
+                )
+            }
         }
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
-            text = when {
-                voiceListening ->
-                    "Listening for \"${preferences?.wakeWord ?: "hey shadow"}\""
-                agentState is AgentState.Thinking -> "Thinking..."
-                agentState is AgentState.Acting ->
-                    (agentState as AgentState.Acting).actionDescription
-                agentState is AgentState.Completed ->
-                    (agentState as AgentState.Completed).summary
-                agentState is AgentState.Error ->
-                    (agentState as AgentState.Error).message
-                !lastTranscript.isNullOrBlank() -> "\"$lastTranscript\""
-                else -> "Tap to start listening"
+            when {
+                micActive -> "Listening… speak now. Tap mic to mute."
+                state == ConnectionState.CONNECTED ->
+                    "Connected. Tap mic to talk, or type."
+                else -> "Tap the pill above to connect."
             },
-            style = MaterialTheme.typography.bodyMedium,
             color = ShadowTextSecondary,
+            fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
-
-        Spacer(modifier = Modifier.height(36.dp))
-        OutlinedTextField(
-            value = command,
-            onValueChange = { command = it },
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = {
-                Text(
-                    text = "Type a command or ask Shadow...",
-                    color = ShadowTextSecondary
-                )
-            },
-            trailingIcon = {
-                Icon(
-                    imageVector = if (command.isBlank()) {
-                        Icons.Filled.Mic
-                    } else {
-                        Icons.Filled.Send
-                    },
-                    contentDescription = "Run command",
-                    tint = ShadowTextSecondary,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clickable {
-                            if (command.isNotBlank()) {
-                                container.agentOrchestrator
-                                    .executeGoal(command)
-                                command = ""
-                            }
-                        }
-                )
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(50),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = ShadowSurface,
-                unfocusedContainerColor = ShadowSurface,
-                focusedBorderColor = ShadowBorder,
-                unfocusedBorderColor = ShadowBorder,
-                focusedTextColor = ShadowTextPrimary,
-                unfocusedTextColor = ShadowTextPrimary,
-                cursorColor = ShadowAccent
-            )
-        )
-
-        if (agentRunning) {
-            Spacer(modifier = Modifier.height(16.dp))
-            Box(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(ShadowTextPrimary)
-                        .clickable {
-                            container.agentOrchestrator.stop()
-                        }
-                        .padding(horizontal = 28.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .background(ShadowDangerRed)
-                    )
-                    Text(
-                        text = "Stop",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = ShadowBackground,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(22.dp))
-        ShadowCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                Text(
-                    text = "Activity",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = ShadowTextPrimary
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                val history = container.agentOrchestrator.history()
-                if (history.isEmpty()) {
-                    Text(
-                        text = "No agent activity yet. Say " +
-                            "\"${preferences?.wakeWord ?: "hey shadow"}\" " +
-                            "or type a command.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = ShadowTextSecondary
-                    )
-                } else {
-                    val timeFormat = remember {
-                        SimpleDateFormat("hh:mm a", Locale.getDefault())
-                    }
-                    history.takeLast(6).reversed().forEach { record ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "${record.action.type} · " +
-                                    timeFormat.format(Date(record.timestamp)),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = ShadowTextSecondary
-                            )
-                            val (tag, tagColor) = when (record.verdict.level) {
-                                RiskLevel.SAFE -> "Safe" to ShadowOfflineGreen
-                                RiskLevel.CONFIRM_REQUIRED ->
-                                    "Confirm" to ShadowWarnAmber
-                                RiskLevel.BLOCKED ->
-                                    "Blocked" to ShadowDangerRed
-                            }
-                            Text(
-                                text = tag,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = tagColor
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        Spacer(modifier = Modifier.height(24.dp))
     }
 }
 
-/**
- * Matte dark-glass circular button with a thin waveform line. A subtle
- * breathing ring appears only while listening; there is no glow.
- */
 @Composable
-private fun VoiceWaveformButton(
-    listening: Boolean,
-    onClick: () -> Unit
-) {
-    val transition = rememberInfiniteTransition(label = "breathing")
-    val breath by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "breath"
-    )
-    Box(
+private fun ConnectionPill(state: ConnectionState, onClick: () -> Unit) {
+    val (label, dotColor) = when (state) {
+        ConnectionState.CONNECTED -> "Live · Connected" to ShadowOfflineGreen
+        ConnectionState.CONNECTING -> "Connecting…" to ShadowWarnAmber
+        ConnectionState.ERROR -> "Tap to Reconnect" to ShadowDangerRed
+        ConnectionState.DISCONNECTED -> "Tap to Connect" to ShadowTextSecondary
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
-            .size(168.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF101012))
-            .border(1.dp, ShadowBorder, CircleShape)
-            .clickable { onClick() },
-        contentAlignment = Alignment.Center
+            .clip(RoundedCornerShape(50))
+            .background(ShadowSurface)
+            .border(1.dp, ShadowBorder, RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            if (listening) {
-                drawCircle(
-                    color = ShadowTextSecondary.copy(
-                        alpha = 0.18f + 0.22f * breath
-                    ),
-                    radius = size.minDimension * (0.40f + 0.035f * breath),
-                    center = center,
-                    style = Stroke(width = 1.2.dp.toPx())
+        Box(
+            Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(label, color = ShadowTextPrimary, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun ChatBubble(message: ChatMessage) {
+    val isUser = message.role == ChatRole.USER
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.82f)
+                .clip(
+                    RoundedCornerShape(
+                        topStart = 18.dp, topEnd = 18.dp,
+                        bottomStart = if (isUser) 18.dp else 4.dp,
+                        bottomEnd = if (isUser) 4.dp else 18.dp
+                    )
                 )
-            }
-            drawCircle(
-                color = Color(0xFF17171A),
-                radius = size.minDimension * 0.36f,
-                center = center
-            )
-            drawCircle(
-                color = ShadowBorder,
-                radius = size.minDimension * 0.36f,
-                center = center,
-                style = Stroke(width = 1.dp.toPx())
-            )
-            // Thin waveform line, like the reference.
-            val amplitude = size.height * if (listening) 0.11f else 0.085f
-            val width = size.width * 0.42f
-            val startX = center.x - width / 2f
-            val path = Path()
-            val points = 48
-            for (index in 0..points) {
-                val fraction = index.toFloat() / points
-                val envelope = sin(fraction * Math.PI).toFloat()
-                val wave = sin(fraction * Math.PI * 5).toFloat() *
-                    envelope * amplitude
-                val x = startX + width * fraction
-                val y = center.y - wave
-                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-            }
-            drawPath(
-                path = path,
-                color = ShadowAccent,
-                style = Stroke(
-                    width = 2.dp.toPx(),
-                    cap = StrokeCap.Round
+                .background(if (isUser) ShadowAccent else ShadowSurface)
+                .border(
+                    1.dp, ShadowBorder,
+                    RoundedCornerShape(18.dp)
                 )
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Text(
+                if (isUser) "You" else "Shadow",
+                color = if (isUser) ShadowBackground else ShadowTextSecondary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp
             )
+            Text(
+                message.text,
+                color = if (isUser) ShadowBackground else ShadowTextPrimary,
+                fontSize = 15.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun Banner(
+    text: String,
+    actionLabel: String,
+    onAction: () -> Unit,
+    accent: Color = ShadowAccent
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(ShadowSurface)
+            .border(1.dp, accent, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Text(
+            text,
+            color = ShadowTextPrimary,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onAction) {
+            Text(actionLabel, color = accent, fontSize = 13.sp)
         }
     }
 }

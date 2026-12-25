@@ -8,37 +8,20 @@ plugins {
 android {
     namespace = "com.shadow.agent"
     compileSdk = 35
-    ndkVersion = "26.3.11579264"
 
     defaultConfig {
         applicationId = "com.shadow.agent"
-        minSdk = 24
+        minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
 
-        ndk {
-            abiFilters += listOf("arm64-v8a")
-        }
 
-        externalNativeBuild {
-            cmake {
-                cppFlags += listOf("-std=c++17", "-O3", "-fvisibility=hidden")
-                arguments += listOf(
-                    "-DCMAKE_BUILD_TYPE=Release",
-                    "-DGGML_OPENMP=OFF",
-                    "-DLLAMA_CURL=OFF",
-                    "-DLLAMA_BUILD_TESTS=OFF",
-                    "-DLLAMA_BUILD_EXAMPLES=OFF",
-                    "-DANDROID_STL=c++_shared"
-                )
-            }
-        }
     }
 
     buildTypes {
@@ -74,12 +57,6 @@ android {
         buildConfig = true
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
-    }
 
     packaging {
         resources {
@@ -145,12 +122,11 @@ dependencies {
     // Local settings storage
     implementation("androidx.datastore:datastore-preferences:1.1.1")
 
-    // Model and release downloads over HTTPS
+    // Gemini Live WebSocket transport
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
-    // Offline speech recognition (Vosk) and its JNA bridge
-    implementation("com.alphacephei:vosk-android:0.3.47")
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    // EncryptedSharedPreferences (Keystore) for the user's Gemini API key
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     // Spring physics for the accessibility micro-pointer overlay
     implementation("androidx.dynamicanimation:dynamicanimation:1.1.0")

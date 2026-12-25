@@ -1,0 +1,244 @@
+package com.shadow.agent
+
+import com.shadow.agent.live.ConnectionEvent
+import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.live.LiveProtocol
+import com.shadow.agent.live.PcmFramer
+import com.shadow.agent.live.ServerEvent
+import com.shadow.agent.live.ToolCall
+import com.shadow.agent.live.ToolDecision
+import com.shadow.agent.live.nextConnectionState
+import com.shadow.agent.safety.RiskLevel
+import com.shadow.agent.safety.SafetyGate
+import java.util.Base64
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LiveProtocolTest {
+
+    private fun parse(text: String) =
+        Json.parseToJsonElement(text).jsonObject
+
+    @Test
+    fun `setup json has model audio modality transcriptions and tools`() {
+        val setup = parse(
+            LiveProtocol.buildSetupJson("gemini-live-1", "Fola")
+        )["setup"]!!.jsonObject
+        assertEquals(
+            "models/gemini-live-1",
+            setup["model"]!!.jsonPrimitive.content
+        )
+        val generation = setup["generationConfig"]!!.jsonObject
+        assertEquals(
+            "AUDIO",
+            generation["responseModalities"]!!.jsonArray[0]
+                .jsonPrimitive.content
+        )
+        assertEquals(
+            "Fola",
+            generation["speechConfig"]!!.jsonObject["voiceConfig"]!!
+                .jsonObject["prebuiltVoiceConfig"]!!.jsonObject["voiceName"]!!
+                .jsonPrimitive.content
+        )
+        assertTrue(setup.containsKey("inputAudioTranscription"))
+        assertTrue(setup.containsKey("outputAudioTranscription"))
+        assertTrue(
+            setup["systemInstruction"]!!.jsonObject["parts"]!!
+                .jsonArray.isNotEmpty()
+        )
+        val declarations = setup["tools"]!!.jsonArray[0].jsonObject[
+            "functionDeclarations"]!!.jsonArray
+        val names = declarations.map {
+            it.jsonObject["name"]!!.jsonPrimitive.content
+        }
+        assertEquals(
+            listOf(
+                "open_app", "go_home", "go_back", "scroll",
+                "tap_element", "type_text", "open_settings"
+            ),
+            names
+        )
+    }
+
+    @Test
+    fun `setup json strips models prefix and supports free tier model`() {
+        val setup = parse(
+            LiveProtocol.buildSetupJson("models/gemini-4-live", "Puck")
+        )["setup"]!!.jsonObject
+        assertEquals(
+            "models/gemini-4-live",
+            setup["model"]!!.jsonPrimitive.content
+        )
+    }
+
+    @Test
+    fun `audio chunk framing is base64 pcm 16k`() {
+        val pcm = ByteArray(3200) { (it % 251).toByte() }
+        val audio = parse(LiveProtocol.buildAudioChunkJson(pcm, pcm.size))[
+            "realtimeInput"]!!.jsonObject["audio"]!!.jsonObject
+        assertEquals(
+            "audio/pcm;rate=16000",
+            audio["mimeType"]!!.jsonPrimitive.content
+        )
+        val decoded = Base64.getDecoder()
+            .decode(audio["data"]!!.jsonPrimitive.content)
+        assertTrue(pcm.contentEquals(decoded))
+    }
+
+    @Test
+    fun `pcm framer emits fixed frames and keeps remainder`() {
+        val framer = PcmFramer(frameBytes = 100)
+        val first = framer.offer(ByteArray(250), 250)
+        assertEquals(2, first.size)
+        assertTrue(first.all { it.size == 100 })
+        val second = framer.offer(ByteArray(60), 60)
+        assertEquals(1, second.size)
+        assertEquals(10, framer.flush()!!.size)
+        assertEquals(null, framer.flush())
+    }
+
+    @Test
+    fun `text json uses realtimeInput text`() {
+        val root = parse(LiveProtocol.buildTextJson("WhatsApp kholo"))
+        assertEquals(
+            "WhatsApp kholo",
+            root["realtimeInput"]!!.jsonObject["text"]!!
+                .jsonPrimitive.content
+        )
+    }
+
+    @Test
+    fun `server message parsing covers setup audio transcripts barge-in`() {
+        assertEquals(
+            listOf(ServerEvent.SetupComplete),
+            LiveProtocol.parseServerMessage("""{"setupComplete":{}}""")
+        )
+        val events = LiveProtocol.parseServerMessage(
+            """{"serverContent":{"interrupted":true,""" +
+                """"inputTranscription":{"text":"hello "},""" +
+                """"outputTranscription":{"text":"namaste"},""" +
+                """"modelTurn":{"parts":[{"inlineData":{"data":"AAAA"}}]},""" +
+                """"turnComplete":true}}"""
+        )
+        assertTrue(events.contains(ServerEvent.Interrupted))
+        assertTrue(events.contains(ServerEvent.InputTranscript("hello ")))
+        assertTrue(events.contains(ServerEvent.OutputTranscript("namaste")))
+        assertTrue(events.contains(ServerEvent.AudioChunk("AAAA")))
+        assertTrue(events.contains(ServerEvent.TurnComplete))
+    }
+
+    @Test
+    fun `toolCall safetyGate toolResponse round trip`() {
+        val gate = SafetyGate()
+        // Safe: open YouTube executes.
+        val openCall = ToolCall("call-1", "open_app", mapOf("app_name" to "YouTube"))
+        val openPlanned = LiveProtocol.plannedActionFor(openCall)!!
+        val openVerdict = gate.evaluate(openPlanned, null, "com.example")
+        assertEquals(RiskLevel.SAFE, openVerdict.level)
+        val openOutcome = LiveProtocol.decideTool(openCall, openVerdict, true)
+        assertEquals(ToolDecision.EXECUTE, openOutcome.decision)
+        val response = parse(
+            LiveProtocol.buildToolResponseJson(openCall, openOutcome)
+        )["toolResponse"]!!.jsonObject["functionResponses"]!!
+            .jsonArray[0].jsonObject
+        assertEquals("call-1", response["id"]!!.jsonPrimitive.content)
+        assertEquals("open_app", response["name"]!!.jsonPrimitive.content)
+
+        // Blocked: typing an OTP never executes.
+        val otpCall = ToolCall(
+            "call-2", "type_text", mapOf("text" to "otp 123456")
+        )
+        val otpPlanned = LiveProtocol.plannedActionFor(otpCall)!!
+        val otpVerdict = gate.evaluate(
+            otpPlanned, null, "com.example", screenText = "enter otp"
+        )
+        assertEquals(RiskLevel.BLOCKED, otpVerdict.level)
+        assertEquals(
+            ToolDecision.BLOCKED,
+            LiveProtocol.decideTool(otpCall, otpVerdict, true).decision
+        )
+
+        // Confirm-required: payment app is not auto-executed.
+        val payCall = ToolCall(
+            "call-3", "open_app", mapOf("app_name" to "PhonePe")
+        )
+        val payVerdict = gate.evaluate(
+            LiveProtocol.plannedActionFor(payCall)!!, null, "com.example"
+        )
+        assertEquals(RiskLevel.CONFIRM_REQUIRED, payVerdict.level)
+        assertEquals(
+            ToolDecision.NEEDS_CONFIRMATION,
+            LiveProtocol.decideTool(payCall, payVerdict, true).decision
+        )
+
+        // Accessibility off: structured error, except open_settings.
+        assertEquals(
+            ToolDecision.ACCESSIBILITY_OFF,
+            LiveProtocol.decideTool(openCall, openVerdict, false).decision
+        )
+        val settingsCall = ToolCall(
+            "call-4", "open_settings", mapOf("setting" to "accessibility")
+        )
+        assertEquals(
+            ToolDecision.EXECUTE,
+            LiveProtocol.decideTool(settingsCall, null, false).decision
+        )
+
+        // Unknown tool.
+        assertEquals(
+            ToolDecision.UNKNOWN_TOOL,
+            LiveProtocol.decideTool(
+                ToolCall("call-5", "fly_to_moon", emptyMap()), null, true
+            ).decision
+        )
+    }
+
+    @Test
+    fun `toolCall server parsing keeps id name and args`() {
+        val events = LiveProtocol.parseServerMessage(
+            """{"toolCall":{"functionCalls":[{"id":"abc","name":"scroll",""" +
+                """"args":{"direction":"down"}}]}}"""
+        )
+        val calls = (events.single() as ServerEvent.ToolCalls).calls
+        assertEquals("abc", calls[0].id)
+        assertEquals("scroll", calls[0].name)
+        assertEquals("down", calls[0].args["direction"])
+    }
+
+    @Test
+    fun `connection state transitions`() {
+        var state = ConnectionState.DISCONNECTED
+        state = nextConnectionState(state, ConnectionEvent.CONNECT_REQUESTED)
+        assertEquals(ConnectionState.CONNECTING, state)
+        // Duplicate connect while connecting is a no-op.
+        state = nextConnectionState(state, ConnectionEvent.CONNECT_REQUESTED)
+        assertEquals(ConnectionState.CONNECTING, state)
+        state = nextConnectionState(state, ConnectionEvent.SETUP_COMPLETE)
+        assertEquals(ConnectionState.CONNECTED, state)
+        state = nextConnectionState(state, ConnectionEvent.IDLE_TIMEOUT)
+        assertEquals(ConnectionState.DISCONNECTED, state)
+        state = nextConnectionState(state, ConnectionEvent.CONNECT_REQUESTED)
+        state = nextConnectionState(state, ConnectionEvent.TRANSPORT_FAILURE)
+        assertEquals(ConnectionState.ERROR, state)
+        // Reconnect from error works.
+        state = nextConnectionState(state, ConnectionEvent.CONNECT_REQUESTED)
+        assertEquals(ConnectionState.CONNECTING, state)
+        state = nextConnectionState(state, ConnectionEvent.DISCONNECT_REQUESTED)
+        assertEquals(ConnectionState.DISCONNECTED, state)
+    }
+
+    @Test
+    fun `friendly errors are human readable`() {
+        assertTrue(LiveProtocol.friendlyError(403, null).contains("API key"))
+        assertTrue(LiveProtocol.friendlyError(400, null).contains("paid-tier"))
+        assertTrue(
+            LiveProtocol.friendlyError(null, "Unable to resolve host x")
+                .contains("No internet")
+        )
+    }
+}

@@ -37,7 +37,7 @@ data class ScreenSnapshot(
  * password fields are replaced with [REDACTED_PASSWORD], and editable
  * OTP/PIN fields have their entered value replaced as well. The snapshot
  * is capped at [MAX_ELEMENTS] elements, sorted top-to-bottom and
- * left-to-right, so a 1.5B model on an ECO phone gets a tight prompt.
+ * left-to-right, so tool targeting stays fast and bounded.
  */
 class UiTreeSerializer {
 

@@ -2,22 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Offline voice input. -->
+    <!-- Live voice input to Gemini Live. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Foreground voice service and its microphone type (Android 14+). -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-
-    <!-- Voice and download progress notifications. -->
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
-    <!-- Model and release downloads only; command execution stays on-device. -->
+    <!-- Gemini Live WebSocket (user's own API key). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
-    <!-- Lets the user exempt the voice service from battery optimisation. -->
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <uses-feature
         android:name="android.hardware.microphone"
@@ -27,8 +17,8 @@
         android:required="false" />
 
     <!--
-        Launcher visibility so Shadow can resolve installed apps by their
-        spoken name, using this scoped query instead of broad package access.
+        Launcher visibility so Shadow can resolve installed apps by name,
+        using this scoped query instead of broad package access.
     -->
     <queries>
         <intent>
@@ -75,12 +65,6 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/shadow_accessibility_config" />
         </service>
-
-        <service
-            android:name=".voice.ShadowVoiceService"
-            android:exported="false"
-            android:foregroundServiceType="microphone"
-            android:label="@string/voice_service_label" />
 
         <service
             android:name=".tile.ShadowQuickTileService"
