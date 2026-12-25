@@ -26,12 +26,14 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # The GitHub runner image already ships the Android SDK. The
+      # setup-android action is intentionally not used: v3 runs the
+      # obsolete `sdkmanager tools` package, which no longer exists.
       - name: Install Android platform, NDK and CMake
         run: |
-          sdkmanager --install \
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;26.3.11579264" \
