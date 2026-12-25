@@ -1,8 +1,12 @@
 package com.shadow.agent.ui.settings
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,16 +14,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -30,253 +42,378 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.shadow.agent.AppContainer
+import com.shadow.agent.live.ApiKeyVerification
+import com.shadow.agent.live.ApiKeyVerifier
 import com.shadow.agent.live.LiveProtocol
 import com.shadow.agent.overlay.CursorTheme
-import com.shadow.agent.ui.theme.ShadowAccent
+import com.shadow.agent.ui.common.ShadowBackdrop
+import com.shadow.agent.ui.common.SoftCard
+import com.shadow.agent.ui.common.isAccessibilityEnabled
+import com.shadow.agent.ui.common.openAccessibilitySettings
+import com.shadow.agent.ui.theme.ShadowAmber
 import com.shadow.agent.ui.theme.ShadowBackground
-import com.shadow.agent.ui.theme.ShadowBorder
 import com.shadow.agent.ui.theme.ShadowOfflineGreen
-import com.shadow.agent.ui.theme.ShadowSurface
+import com.shadow.agent.ui.theme.ShadowSurfaceRaised
+import com.shadow.agent.ui.theme.ShadowSurfaceSoft
 import com.shadow.agent.ui.theme.ShadowTextPrimary
 import com.shadow.agent.ui.theme.ShadowTextSecondary
 import kotlinx.coroutines.launch
 
 /**
- * Settings: Gemini API key (encrypted), Live model, voice preset,
- * SafetyGate strict mode, and cursor style.
+ * Settings: API key, Live model, voice preset, live permissions check,
+ * SafetyGate strict mode + recent decision log, cursor style.
  */
 @Composable
-fun SettingsScreen(container: AppContainer) {
-    val preferences by container.preferencesStore.preferences
-        .collectAsState(initial = null)
+fun SettingsScreen(
+    container: AppContainer,
+    onBack: (() -> Unit)? = null
+) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val prefs by container.preferencesStore.preferences
+        .collectAsState(initial = null)
+    val safetyLog by container.toolExecutor.safetyLog.collectAsState()
+    val accessibilityConnected by container.accessibilityConnected
+        .collectAsState()
     var keyDraft by remember { mutableStateOf("") }
-    var keySaved by remember { mutableStateOf(container.apiKeyStore.hasApiKey()) }
-    var savedNote by remember { mutableStateOf<String?>(null) }
+    var keySaved by remember {
+        mutableStateOf(container.apiKeyStore.hasApiKey())
+    }
+    var message by remember { mutableStateOf<String?>(null) }
+    var verifying by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ShadowBackground)
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp)
-    ) {
-        Text(
-            "Settings",
-            color = ShadowTextPrimary,
-            fontWeight = FontWeight.Bold,
-            fontSize = 22.sp
-        )
-        Spacer(Modifier.height(16.dp))
+    val micGranted = ContextCompat.checkSelfPermission(
+        context, Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
+    val notifGranted = if (Build.VERSION.SDK_INT >= 33) {
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+    val accessibilityOn = accessibilityConnected ||
+        isAccessibilityEnabled(context)
 
-        SectionCard("Gemini API Key") {
-            Text(
-                if (keySaved) {
-                    "A key is saved securely on this phone (Keystore). " +
-                        "Paste a new one to replace it."
-                } else {
-                    "Paste your Gemini API key from Google AI Studio. " +
-                        "It stays on this phone, encrypted — never shared."
-                },
-                color = ShadowTextSecondary,
-                fontSize = 13.sp
-            )
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(
-                value = keyDraft,
-                onValueChange = { keyDraft = it },
-                placeholder = {
-                    Text("AIza…", color = ShadowTextSecondary)
-                },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = fieldColors()
-            )
-            Spacer(Modifier.height(10.dp))
-            Row {
-                Button(
-                    onClick = {
-                        if (keyDraft.isNotBlank()) {
-                            container.apiKeyStore.saveApiKey(keyDraft)
-                            keyDraft = ""
-                            keySaved = true
-                            savedNote = "API key saved."
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ShadowAccent,
-                        contentColor = ShadowBackground
-                    ),
-                    shape = RoundedCornerShape(50)
-                ) { Text("Save Key") }
-                if (keySaved) {
-                    Spacer(Modifier.padding(horizontal = 6.dp))
-                    Button(
-                        onClick = {
-                            container.apiKeyStore.clearApiKey()
-                            keySaved = false
-                            savedNote = "API key removed."
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowSurface,
-                            contentColor = ShadowTextPrimary
-                        ),
-                        shape = RoundedCornerShape(50)
-                    ) { Text("Remove") }
-                }
-            }
-            savedNote?.let {
-                Spacer(Modifier.height(8.dp))
-                Text(it, color = ShadowOfflineGreen, fontSize = 13.sp)
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-        SectionCard("Live Model") {
-            Text(
-                "gemini-live-1 needs a paid-tier key. " +
-                    "gemini-4-live works on the free tier.",
-                color = ShadowTextSecondary,
-                fontSize = 13.sp
-            )
-            Spacer(Modifier.height(10.dp))
-            LiveProtocol.MODEL_OPTIONS.forEach { model ->
-                ChoiceRow(
-                    label = model,
-                    selected = preferences?.liveModel == model
-                ) {
-                    scope.launch {
-                        container.preferencesStore.setLiveModel(model)
-                    }
-                }
-            }
-            Text(
-                "Reconnect after changing model or voice.",
-                color = ShadowTextSecondary,
-                fontSize = 12.sp
-            )
-        }
-
-        Spacer(Modifier.height(14.dp))
-        SectionCard("Voice") {
-            LiveProtocol.VOICE_PRESETS.forEach { voice ->
-                ChoiceRow(
-                    label = voice,
-                    selected = preferences?.voicePreset == voice
-                ) {
-                    scope.launch {
-                        container.preferencesStore.setVoicePreset(voice)
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-        SectionCard("SafetyGate") {
+    ShadowBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 22.dp, vertical = 16.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "Strict mode",
-                        color = ShadowTextPrimary,
-                        fontSize = 15.sp
-                    )
-                    Text(
-                        "Ask before sending, posting, or granting " +
-                            "permissions. Payments and OTPs are always blocked.",
-                        color = ShadowTextSecondary,
-                        fontSize = 12.sp
-                    )
+                if (onBack != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .shadow(8.dp, CircleShape)
+                            .clip(CircleShape)
+                            .background(ShadowSurfaceSoft)
+                            .clickable { onBack() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = ShadowTextPrimary
+                        )
+                    }
+                    Spacer(Modifier.size(14.dp))
                 }
-                Switch(
-                    checked = preferences?.safetyStrictMode ?: true,
-                    onCheckedChange = { enabled ->
-                        scope.launch {
-                            container.preferencesStore
-                                .setSafetyStrictMode(enabled)
-                        }
-                    },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = ShadowBackground,
-                        checkedTrackColor = ShadowAccent,
-                        uncheckedThumbColor = ShadowTextSecondary,
-                        uncheckedTrackColor = ShadowSurface,
-                        uncheckedBorderColor = ShadowBorder
-                    )
+                Text(
+                    "Settings", color = ShadowTextPrimary,
+                    fontSize = 24.sp, fontWeight = FontWeight.Bold
                 )
             }
-        }
+            Spacer(Modifier.height(22.dp))
 
-        Spacer(Modifier.height(14.dp))
-        SectionCard("Cursor Style") {
-            CursorTheme.entries.forEach { theme ->
+            SectionCard("Gemini API Key") {
+                Text(
+                    if (keySaved) {
+                        "Key saved hai (encrypted). Nayi key dalne se " +
+                            "purani replace ho jayegi."
+                    } else {
+                        "Abhi koi key nahi hai. Free key Google AI " +
+                            "Studio se milti hai."
+                    },
+                    color = ShadowTextSecondary, fontSize = 14.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = keyDraft,
+                    onValueChange = { keyDraft = it },
+                    label = { Text("Gemini API Key") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    colors = fieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(
+                        onClick = {
+                            verifying = true; message = null
+                            scope.launch {
+                                when (val r =
+                                    ApiKeyVerifier.verify(keyDraft)) {
+                                    ApiKeyVerification.Verified -> {
+                                        container.apiKeyStore
+                                            .saveApiKey(keyDraft)
+                                        keySaved = true
+                                        keyDraft = ""
+                                        message = "Verified ✓ Key save " +
+                                            "ho gayi."
+                                    }
+                                    is ApiKeyVerification.Failed ->
+                                        message = r.message
+                                }
+                                verifying = false
+                            }
+                        },
+                        enabled = !verifying && keyDraft.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            if (verifying) "Verifying..."
+                            else "Verify & Save",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (keySaved) {
+                        TextButton(onClick = {
+                            container.apiKeyStore.clearApiKey()
+                            keySaved = false
+                            message = "Key remove ho gayi."
+                        }) {
+                            Text(
+                                "Remove",
+                                color = ShadowTextSecondary
+                            )
+                        }
+                    }
+                }
+                message?.let {
+                    Spacer(Modifier.height(10.dp))
+                    Text(it, color = ShadowAmber, fontSize = 13.sp)
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Live Model") {
                 ChoiceRow(
-                    label = theme.displayName,
-                    selected = preferences?.cursorTheme == theme.name
+                    label = "gemini-4-live · Free Tier — Default",
+                    selected = prefs?.liveModel ==
+                        LiveProtocol.FREE_TIER_MODEL
                 ) {
                     scope.launch {
-                        container.preferencesStore.setCursorTheme(theme.name)
+                        container.preferencesStore.setLiveModel(
+                            LiveProtocol.FREE_TIER_MODEL
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                ChoiceRow(
+                    label = "gemini-live-1 · Paid Tier",
+                    selected = prefs?.liveModel ==
+                        LiveProtocol.PAID_TIER_MODEL
+                ) {
+                    scope.launch {
+                        container.preferencesStore.setLiveModel(
+                            LiveProtocol.PAID_TIER_MODEL
+                        )
                     }
                 }
             }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Voice Preset") {
+                LiveProtocol.VOICE_PRESETS.forEach { voice ->
+                    ChoiceRow(
+                        label = voice,
+                        selected = prefs?.voicePreset == voice
+                    ) {
+                        scope.launch {
+                            container.preferencesStore
+                                .setVoicePreset(voice)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Permissions") {
+                PermissionRow("Microphone", micGranted)
+                PermissionRow("Notifications", notifGranted)
+                PermissionRow("Accessibility Control", accessibilityOn)
+                if (!accessibilityOn) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Accessibility on karo",
+                        color = ShadowAmber,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            openAccessibilitySettings(context)
+                        }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("SafetyGate") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Strict mode", color = ShadowTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            "Payment, OTP aur delete jaise actions " +
+                                "hamesha confirm/block.",
+                            color = ShadowTextSecondary, fontSize = 13.sp
+                        )
+                    }
+                    Switch(
+                        checked = prefs?.safetyStrictMode ?: true,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                container.preferencesStore
+                                    .setSafetyStrictMode(enabled)
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ShadowBackground,
+                            checkedTrackColor = ShadowAmber
+                        )
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Recent decisions", color = ShadowTextPrimary,
+                    fontWeight = FontWeight.SemiBold, fontSize = 14.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                if (safetyLog.isEmpty()) {
+                    Text(
+                        "Abhi koi tool decision nahi hua.",
+                        color = ShadowTextSecondary, fontSize = 13.sp
+                    )
+                } else {
+                    safetyLog.take(15).forEach { entry ->
+                        Text(
+                            entry, color = ShadowTextSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Cursor Style") {
+                CursorTheme.entries.forEach { theme ->
+                    ChoiceRow(
+                        label = theme.displayName,
+                        selected = prefs?.cursorTheme == theme.name
+                    ) {
+                        scope.launch {
+                            container.preferencesStore
+                                .setCursorTheme(theme.name)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
+            Spacer(Modifier.height(28.dp))
         }
-
-        Spacer(Modifier.height(18.dp))
-        Text(
-            "Shadow v1.1.0 · Gemini Live",
-            color = ShadowTextSecondary,
-            fontSize = 12.sp
-        )
     }
 }
 
 @Composable
-private fun SectionCard(title: String, content: @Composable () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(ShadowSurface)
-            .border(1.dp, ShadowBorder, RoundedCornerShape(18.dp))
-            .padding(16.dp)
-    ) {
-        Text(
-            title,
-            color = ShadowTextPrimary,
-            fontWeight = FontWeight.Bold,
-            fontSize = 16.sp
-        )
-        Spacer(Modifier.height(8.dp))
-        content()
+private fun SectionCard(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Text(
+                title, color = ShadowTextPrimary, fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(14.dp))
+            content()
+        }
     }
 }
 
 @Composable
-private fun ChoiceRow(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun ChoiceRow(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
     Row(
-        verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 9.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                if (selected) ShadowAmber.copy(alpha = 0.16f)
+                else ShadowSurfaceRaised
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(
-            if (selected) "●" else "○",
-            color = if (selected) ShadowOfflineGreen else ShadowTextSecondary,
-            fontSize = 13.sp
-        )
-        Spacer(Modifier.padding(horizontal = 6.dp))
         Text(
             label,
-            color = if (selected) ShadowTextPrimary else ShadowTextSecondary,
+            color = if (selected) ShadowTextPrimary
+            else ShadowTextSecondary,
             fontSize = 14.sp
+        )
+        if (selected) {
+            Icon(
+                Icons.Filled.Check, contentDescription = null,
+                tint = ShadowAmber, modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PermissionRow(label: String, granted: Boolean) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = ShadowTextPrimary, fontSize = 14.sp)
+        Text(
+            if (granted) "Verified ✓" else "Off",
+            color = if (granted) ShadowOfflineGreen
+            else ShadowTextSecondary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium
         )
     }
 }
@@ -285,9 +422,9 @@ private fun ChoiceRow(label: String, selected: Boolean, onClick: () -> Unit) {
 private fun fieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = ShadowTextPrimary,
     unfocusedTextColor = ShadowTextPrimary,
-    focusedBorderColor = ShadowBorder,
-    unfocusedBorderColor = ShadowBorder,
-    focusedContainerColor = ShadowBackground,
-    unfocusedContainerColor = ShadowBackground,
-    cursorColor = ShadowAccent
+    focusedBorderColor = ShadowAmber,
+    unfocusedBorderColor = ShadowSurfaceRaised,
+    focusedLabelColor = ShadowAmber,
+    unfocusedLabelColor = ShadowTextSecondary,
+    cursorColor = ShadowAmber
 )

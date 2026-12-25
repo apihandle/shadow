@@ -10,6 +10,10 @@ import com.shadow.agent.accessibility.UiElement
 import com.shadow.agent.safety.AgentActionType
 import com.shadow.agent.safety.PlannedAction
 import com.shadow.agent.safety.SafetyGate
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * Executes model tool calls on the device.
@@ -29,7 +33,24 @@ class ToolExecutor(
     private val onConfirmationNeeded: (String) -> Unit
 ) {
 
-    suspend fun execute(call: ToolCall): ToolOutcome {
+    /** Recent real SafetyGate decisions, newest first (Settings log). */
+    private val _safetyLog = MutableStateFlow<List<String>>(emptyList())
+    val safetyLog: StateFlow<List<String>> = _safetyLog.asStateFlow()
+
+    private fun logDecision(call: ToolCall, outcome: ToolOutcome) {
+        val entry = "${call.name} -> ${outcome.decision}: ${outcome.result}"
+        _safetyLog.update { (listOf(entry) + it).take(30) }
+    }
+
+    private fun logged(call: ToolCall, outcome: ToolOutcome): ToolOutcome {
+        logDecision(call, outcome)
+        return outcome
+    }
+
+    suspend fun execute(call: ToolCall): ToolOutcome =
+        logged(call, executeInternal(call))
+
+    private suspend fun executeInternal(call: ToolCall): ToolOutcome {
         val planned = LiveProtocol.plannedActionFor(call)
             ?: return LiveProtocol.decideTool(call, null, false)
 

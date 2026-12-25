@@ -14,6 +14,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -38,6 +41,21 @@ class AudioEngine(private val scope: CoroutineScope) {
     private val playbackLock = Any()
 
     val isMicRunning: Boolean get() = micRunning.get()
+
+    /** Live mic level 0f..1f for the Home orb animation. */
+    private val _micAmplitude = MutableStateFlow(0f)
+    val micAmplitude: StateFlow<Float> = _micAmplitude.asStateFlow()
+
+    /** Live TTS playback level 0f..1f for the Home orb animation. */
+    private val _playbackAmplitude = MutableStateFlow(0f)
+    val playbackAmplitude: StateFlow<Float> =
+        _playbackAmplitude.asStateFlow()
+
+    /** True while TTS audio chunks are actively arriving/playing. */
+    private val _isSpeaking = MutableStateFlow(false)
+    val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
+    @Volatile private var lastPlaybackAtMs: Long = 0L
 
     /**
      * Starts mic capture; [onFrame] receives 100 ms PCM frames.
@@ -75,6 +93,7 @@ class AudioEngine(private val scope: CoroutineScope) {
             while (isActive && micRunning.get()) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0) {
+                    _micAmplitude.value = pcmAmplitude(buffer, read)
                     framer.offer(buffer, read).forEach(onFrame)
                 } else if (read < 0) {
                     break
@@ -86,6 +105,7 @@ class AudioEngine(private val scope: CoroutineScope) {
     }
 
     fun stopMic() {
+        _micAmplitude.value = 0f
         micRunning.set(false)
         micJob?.cancel()
         micJob = null
@@ -115,6 +135,9 @@ class AudioEngine(private val scope: CoroutineScope) {
     fun playBase64Pcm(base64: String) {
         val bytes = runCatching { Base64.getDecoder().decode(base64) }
             .getOrNull() ?: return
+        _playbackAmplitude.value = pcmAmplitude(bytes, bytes.size)
+        _isSpeaking.value = true
+        lastPlaybackAtMs = System.currentTimeMillis()
         synchronized(playbackLock) {
             val track = ensureTrack() ?: return
             track.write(bytes, 0, bytes.size)
@@ -123,6 +146,8 @@ class AudioEngine(private val scope: CoroutineScope) {
 
     /** Barge-in: drop everything queued and restart the stream clean. */
     fun flushPlayback() {
+        _playbackAmplitude.value = 0f
+        _isSpeaking.value = false
         synchronized(playbackLock) {
             audioTrack?.let { track ->
                 runCatching {
@@ -175,6 +200,33 @@ class AudioEngine(private val scope: CoroutineScope) {
         track.play()
         audioTrack = track
         return track
+    }
+
+    /** Call periodically from UI: clears speaking after audio ends. */
+    fun refreshSpeakingState() {
+        if (_isSpeaking.value &&
+            System.currentTimeMillis() - lastPlaybackAtMs > 600L
+        ) {
+            _isSpeaking.value = false
+            _playbackAmplitude.value = 0f
+        }
+    }
+
+    /** RMS level of 16-bit little-endian PCM, normalised to 0f..1f. */
+    private fun pcmAmplitude(bytes: ByteArray, length: Int): Float {
+        val samples = length / 2
+        if (samples <= 0) return 0f
+        var sum = 0.0
+        var i = 0
+        while (i + 1 < length) {
+            val sample = (bytes[i].toInt() and 0xFF) or
+                (bytes[i + 1].toInt() shl 8)
+            val signed = if (sample > 32767) sample - 65536 else sample
+            sum += (signed / 32768.0) * (signed / 32768.0)
+            i += 2
+        }
+        val rms = kotlin.math.sqrt(sum / samples)
+        return (rms * 3.0).toFloat().coerceIn(0f, 1f)
     }
 
     companion object {

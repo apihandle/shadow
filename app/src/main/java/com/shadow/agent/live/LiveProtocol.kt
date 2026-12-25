@@ -87,13 +87,15 @@ sealed interface ServerEvent {
  */
 object LiveProtocol {
 
-    const val DEFAULT_MODEL = "gemini-live-1"
+    /** Free-tier default so AI Studio keys work out of the box. */
+    const val DEFAULT_MODEL = "gemini-4-live"
     const val FREE_TIER_MODEL = "gemini-4-live"
+    const val PAID_TIER_MODEL = "gemini-live-1"
     const val DEFAULT_VOICE = "Fola"
     val VOICE_PRESETS = listOf(
         "Fola", "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus"
     )
-    val MODEL_OPTIONS = listOf(DEFAULT_MODEL, FREE_TIER_MODEL)
+    val MODEL_OPTIONS = listOf(FREE_TIER_MODEL, PAID_TIER_MODEL)
 
     const val SYSTEM_INSTRUCTION =
         "You are Shadow, a concise Android assistant for Vikash. Reply in " +

@@ -30,7 +30,7 @@ class PreferencesStore(
             onboardingCompleted = stored[KEY_ONBOARDING_COMPLETED] ?: false,
             voicePreset = stored[KEY_VOICE_PRESET]
                 ?: LiveProtocol.DEFAULT_VOICE,
-            liveModel = stored[KEY_LIVE_MODEL] ?: LiveProtocol.DEFAULT_MODEL
+            liveModel = OnboardingLogic.sanitizeModel(stored[KEY_LIVE_MODEL])
         )
     }
 

@@ -5,6 +5,9 @@
     <!-- Live voice input to Gemini Live. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Active voice session and agent alerts (Android 13+ runtime). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Gemini Live WebSocket (user's own API key). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

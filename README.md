@@ -1,6 +1,6 @@
 # Shadow
 
-**Shadow** (`com.shadow.agent`) v1.1.0 is a real-time voice AI agent for
+**Shadow** (`com.shadow.agent`) v1.2.0 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -11,8 +11,14 @@ AccessibilityService.
 - **Voice:** 16 kHz PCM mic streaming up, 24 kHz native TTS playback
   down, with echo cancellation, barge-in (interrupt Shadow mid-reply),
   and live transcription bubbles for both sides.
-- **Model:** `gemini-live-1` by default (paid-tier key), selectable
-  `gemini-4-live` free-tier option and voice presets in Settings.
+- **Model:** `gemini-4-live` free-tier by default (Google AI Studio
+  keys work out of the box), selectable `gemini-live-1` paid-tier and
+  voice presets in onboarding and Settings.
+- **Experience (v1.2.0):** splash with smart routing, 2-step onboarding
+  (live API-key verification with Skip, then one-by-one Mic /
+  Notifications / Accessibility permissions with live Verified checks),
+  companion Home with living amber orb reacting to voice, quick pills,
+  real status cards, transcript sheet and 5-slot dock with raised mic.
 - **API key:** bring your own Gemini key (Google AI Studio). Stored in
   EncryptedSharedPreferences (Android Keystore), never hardcoded.
 - **Device tools:** `open_app`, `go_home`, `go_back`, `scroll`,
@@ -21,8 +27,9 @@ AccessibilityService.
   and device-admin are blocked; payments, deletions, sending and
   permission grants need your confirmation and are never auto-executed.
   Double Volume-Down is an instant kill switch (disconnects Live).
-- **Design:** matte monochrome (`#09090B` background, `#141416` cards,
-  `#26262A` hairline borders), micro-pointer cursor themes.
+- **Design:** soft-3D obsidian (`#0A0A0D`, warm amber `#F5A623`
+  accents, 22-28dp soft surfaces, no harsh borders), micro-pointer
+  cursor themes.
 
 ## Build
 
