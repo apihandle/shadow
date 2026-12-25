@@ -29,12 +29,12 @@ jobs:
       - name: Rename and checksum
         run: |
           ls -la
-          mv app-debug.apk Shadow-v1.2.1-universal.apk
-          sha256sum Shadow-v1.2.1-universal.apk
-          echo "Size (bytes): $(stat -c%s Shadow-v1.2.1-universal.apk)"
-          stat -c%s Shadow-v1.2.1-universal.apk
-      - name: Create GitHub Release v1.2.1
+          mv app-debug.apk Shadow-v1.3.0-universal.apk
+          sha256sum Shadow-v1.3.0-universal.apk
+          echo "Size (bytes): $(stat -c%s Shadow-v1.3.0-universal.apk)"
+          stat -c%s Shadow-v1.3.0-universal.apk
+      - name: Create GitHub Release v1.3.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.2.1 Shadow-v1.2.1-universal.apk --repo apihandle/shadow --title "Shadow v1.2.1" --notes "Shadow v1.2.1 - bugfix: binary WebSocket frames, 10s connection timeout with exact errors, text queue, Kore voice, Test Connection, UI clipping fixes. Gemini Live voice, universal APK Android 8.0+."
+          gh release create v1.3.0 Shadow-v1.3.0-universal.apk --repo apihandle/shadow --title "Shadow v1.3.0" --notes "Shadow v1.3.0 - in-app auto-update system. Signed API update checks, Ed25519 + SHA-256 verified downloads, one-tap installer. Gemini Live voice, universal APK Android 8.0+."
