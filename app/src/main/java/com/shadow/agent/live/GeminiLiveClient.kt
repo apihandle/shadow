@@ -18,6 +18,10 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class ChatRole { USER, SHADOW }
 
@@ -76,6 +80,16 @@ class GeminiLiveClient(
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var setupComplete = false
     private var idleJob: Job? = null
+    private var setupTimeoutJob: Job? = null
+
+    /** Last connect params, so Retry / queued text can reconnect. */
+    @Volatile private var lastApiKey: String? = null
+    @Volatile private var lastModel: String = LiveProtocol.DEFAULT_MODEL
+    @Volatile private var lastVoice: String = LiveProtocol.DEFAULT_VOICE
+    @Volatile private var speechConfigFallbackTried = false
+
+    /** Texts typed before setupComplete; flushed on setup. */
+    private val pendingTexts = PendingTextQueue()
     private val lastActivityAtMs = AtomicLong(0L)
 
     fun connect(apiKey: String, model: String, voiceName: String) {
@@ -87,14 +101,62 @@ class GeminiLiveClient(
                 "Add your Gemini API key first (Settings), then connect."
             return
         }
+        lastApiKey = apiKey.trim()
+        lastModel = model
+        lastVoice = LiveProtocol.sanitizeVoice(voiceName)
+        speechConfigFallbackTried = false
+        openSocket(includeSpeechConfig = true)
+    }
+
+    /** 1-tap Retry with the last connect params. */
+    fun retry() {
+        val key = lastApiKey
+        if (key.isNullOrBlank()) {
+            _errorMessage.value =
+                "Add your Gemini API key first (Settings), then connect."
+            return
+        }
+        if (_connectionState.value == ConnectionState.CONNECTING ||
+            _connectionState.value == ConnectionState.CONNECTED
+        ) return
+        speechConfigFallbackTried = false
+        openSocket(includeSpeechConfig = true)
+    }
+
+    private fun openSocket(includeSpeechConfig: Boolean) {
         _errorMessage.value = null
+        setupComplete = false
         transition(ConnectionEvent.CONNECT_REQUESTED)
         val request = Request.Builder()
-            .url("$ENDPOINT?key=${apiKey.trim()}")
+            .url("$ENDPOINT?key=$lastApiKey")
             .build()
         webSocket = httpClient.newWebSocket(
-            request, Listener(model, voiceName)
+            request,
+            Listener(lastModel, lastVoice, includeSpeechConfig)
         )
+        startSetupTimeout()
+    }
+
+    /**
+     * Never stuck on Connecting...: if setupComplete does not arrive
+     * within 10 s, close the socket and surface a visible Error.
+     */
+    private fun startSetupTimeout() {
+        setupTimeoutJob?.cancel()
+        setupTimeoutJob = scope.launch(Dispatchers.Default) {
+            delay(SETUP_TIMEOUT_MS)
+            if (!setupComplete &&
+                _connectionState.value == ConnectionState.CONNECTING
+            ) {
+                runCatching {
+                    webSocket?.close(1000, "setup timeout")
+                }
+                webSocket = null
+                stopMic()
+                transition(ConnectionEvent.SETUP_TIMEOUT)
+                _errorMessage.value = LiveProtocol.SETUP_TIMEOUT_MESSAGE
+            }
+        }
     }
 
     fun disconnect(reason: String? = null) {
@@ -104,23 +166,40 @@ class GeminiLiveClient(
         webSocket = null
         setupComplete = false
         idleJob?.cancel()
+        setupTimeoutJob?.cancel()
         transition(ConnectionEvent.DISCONNECT_REQUESTED)
         if (reason != null) _errorMessage.value = reason
     }
 
-    /** Typed text: bubble renders immediately, reply streams as TTS. */
+    /**
+     * Typed text: bubble renders immediately. Before setupComplete the
+     * text is QUEUED (never dropped) and auto-connects with the last
+     * params; the queue flushes the moment setup completes.
+     */
     fun sendText(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         finalizePartial(ChatRole.USER)
         _messages.update { it + ChatMessage(role = ChatRole.USER, text = trimmed) }
-        if (!setupComplete || webSocket == null) {
-            _errorMessage.value =
-                "Not connected yet — tap Connect, then send again."
+        touchActivity()
+        if (setupComplete && webSocket != null) {
+            webSocket?.send(LiveProtocol.buildClientContentJson(trimmed))
             return
         }
-        touchActivity()
-        webSocket?.send(LiveProtocol.buildTextJson(trimmed))
+        pendingTexts.enqueue(trimmed)
+        when (_connectionState.value) {
+            ConnectionState.CONNECTING -> Unit // flush on setupComplete
+            ConnectionState.CONNECTED -> flushPendingTexts()
+            else -> retry() // DISCONNECTED / ERROR: reconnect + flush
+        }
+    }
+
+    private fun flushPendingTexts() {
+        val socket = webSocket ?: return
+        if (!setupComplete) return
+        pendingTexts.drain().forEach { text ->
+            socket.send(LiveProtocol.buildClientContentJson(text))
+        }
     }
 
     /** Starts mic streaming. Caller ensures RECORD_AUDIO is granted. */
@@ -211,20 +290,45 @@ class GeminiLiveClient(
 
     private inner class Listener(
         private val model: String,
-        private val voiceName: String
+        private val voiceName: String,
+        private val includeSpeechConfig: Boolean
     ) : WebSocketListener() {
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            webSocket.send(LiveProtocol.buildSetupJson(model, voiceName))
+            webSocket.send(
+                LiveProtocol.buildSetupJson(
+                    model, voiceName, includeSpeechConfig
+                )
+            )
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            handleServerText(webSocket, text)
+        }
+
+        /**
+         * CRITICAL: Gemini Live sends BINARY WebSocket frames.
+         * Without this override every server message (setupComplete,
+         * audio, transcripts) is silently lost and the UI stays on
+         * Connecting... forever.
+         */
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            handleServerText(
+                webSocket,
+                LiveProtocol.decodeBinaryFrame(bytes.toByteArray())
+            )
+        }
+
+        private fun handleServerText(webSocket: WebSocket, text: String) {
             LiveProtocol.parseServerMessage(text).forEach { event ->
                 when (event) {
                     ServerEvent.SetupComplete -> {
                         setupComplete = true
+                        setupTimeoutJob?.cancel()
+                        _errorMessage.value = null
                         transition(ConnectionEvent.SETUP_COMPLETE)
                         startIdleWatchdog()
+                        flushPendingTexts()
                     }
                     is ServerEvent.AudioChunk -> {
                         touchActivity()
@@ -280,26 +384,186 @@ class GeminiLiveClient(
             t: Throwable,
             response: Response?
         ) {
+            if (webSocket !== this@GeminiLiveClient.webSocket) return
+            val wasSetup = setupComplete
             setupComplete = false
+            setupTimeoutJob?.cancel()
             stopMic()
+            if (!wasSetup && trySpeechConfigFallback()) return
             transition(ConnectionEvent.TRANSPORT_FAILURE)
             _errorMessage.value = LiveProtocol.friendlyError(
                 response?.code, t.message
             )
         }
 
+        override fun onClosing(
+            webSocket: WebSocket,
+            code: Int,
+            reason: String
+        ) {
+            // Acknowledge so onClosed fires promptly with the code.
+            runCatching { webSocket.close(code, reason) }
+        }
+
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (webSocket !== this@GeminiLiveClient.webSocket) return
+            val wasSetup = setupComplete
             setupComplete = false
+            setupTimeoutJob?.cancel()
             stopMic()
-            if (_connectionState.value == ConnectionState.CONNECTED ||
-                _connectionState.value == ConnectionState.CONNECTING
-            ) {
-                transition(ConnectionEvent.DISCONNECT_REQUESTED)
+            if (code == 1000) {
+                if (_connectionState.value == ConnectionState.CONNECTED ||
+                    _connectionState.value == ConnectionState.CONNECTING
+                ) {
+                    transition(ConnectionEvent.DISCONNECT_REQUESTED)
+                }
+                return
             }
+            // Setup rejected (e.g. invalid voice): one fallback retry
+            // without speechConfig before surfacing the exact error.
+            if (!wasSetup && (code == 1007 || code == 1008) &&
+                trySpeechConfigFallback()
+            ) return
+            transition(ConnectionEvent.SOCKET_CLOSED)
+            _errorMessage.value =
+                LiveProtocol.closeErrorMessage(code, reason)
+        }
+
+        /** Returns true if a no-speechConfig retry was started. */
+        private fun trySpeechConfigFallback(): Boolean {
+            if (!includeSpeechConfig || speechConfigFallbackTried) {
+                return false
+            }
+            speechConfigFallbackTried = true
+            this@GeminiLiveClient.webSocket = null
+            openSocket(includeSpeechConfig = false)
+            return true
         }
     }
 
+    /**
+     * Settings "Test Connection": real WebSocket handshake with the
+     * saved key/model. Returns "Connected ✓ (setupComplete in X ms)"
+     * or the exact code + reason. Always closes its socket.
+     */
+    suspend fun testConnection(
+        apiKey: String,
+        model: String,
+        voiceName: String
+    ): Result<String> {
+        if (apiKey.isBlank()) {
+            return Result.failure(
+                IllegalStateException("API key missing hai.")
+            )
+        }
+        val startedAt = System.currentTimeMillis()
+        val result = withTimeoutOrNull(SETUP_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                val request = Request.Builder()
+                    .url("$ENDPOINT?key=${apiKey.trim()}")
+                    .build()
+                lateinit var socket: WebSocket
+                socket = httpClient.newWebSocket(
+                    request,
+                    object : WebSocketListener() {
+                        override fun onOpen(
+                            webSocket: WebSocket,
+                            response: Response
+                        ) {
+                            webSocket.send(
+                                LiveProtocol.buildSetupJson(
+                                    model,
+                                    LiveProtocol.sanitizeVoice(voiceName)
+                                )
+                            )
+                        }
+
+                        private fun onText(text: String) {
+                            val events =
+                                LiveProtocol.parseServerMessage(text)
+                            if (events.contains(
+                                    ServerEvent.SetupComplete
+                                )
+                            ) {
+                                val ms = System.currentTimeMillis() -
+                                    startedAt
+                                if (cont.isActive) {
+                                    cont.resume(
+                                        Result.success(
+                                            "Connected ✓ " +
+                                                "(setupComplete in " +
+                                                "$ms ms)"
+                                        )
+                                    )
+                                }
+                                socket.close(1000, "test done")
+                            }
+                        }
+
+                        override fun onMessage(
+                            webSocket: WebSocket,
+                            text: String
+                        ) = onText(text)
+
+                        override fun onMessage(
+                            webSocket: WebSocket,
+                            bytes: ByteString
+                        ) = onText(
+                            LiveProtocol.decodeBinaryFrame(
+                                bytes.toByteArray()
+                            )
+                        )
+
+                        override fun onClosed(
+                            webSocket: WebSocket,
+                            code: Int,
+                            reason: String
+                        ) {
+                            if (code != 1000 && cont.isActive) {
+                                cont.resume(
+                                    Result.failure(
+                                        IllegalStateException(
+                                            LiveProtocol
+                                                .closeErrorMessage(
+                                                    code, reason
+                                                )
+                                        )
+                                    )
+                                )
+                            }
+                        }
+
+                        override fun onFailure(
+                            webSocket: WebSocket,
+                            t: Throwable,
+                            response: Response?
+                        ) {
+                            if (cont.isActive) {
+                                cont.resume(
+                                    Result.failure(
+                                        IllegalStateException(
+                                            LiveProtocol.friendlyError(
+                                                response?.code, t.message
+                                            )
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+                cont.invokeOnCancellation {
+                    runCatching { socket.cancel() }
+                }
+            }
+        }
+        return result ?: Result.failure(
+            IllegalStateException(LiveProtocol.SETUP_TIMEOUT_MESSAGE)
+        )
+    }
+
     companion object {
+        private const val SETUP_TIMEOUT_MS = 10_000L
         private const val ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/" +
                 "google.ai.generativelanguage.v1beta." +

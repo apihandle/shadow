@@ -3,6 +3,7 @@ package com.shadow.agent
 import com.shadow.agent.live.ConnectionEvent
 import com.shadow.agent.live.ConnectionState
 import com.shadow.agent.live.LiveProtocol
+import com.shadow.agent.live.PendingTextQueue
 import com.shadow.agent.live.PcmFramer
 import com.shadow.agent.live.ServerEvent
 import com.shadow.agent.live.ToolCall
@@ -27,7 +28,7 @@ class LiveProtocolTest {
     @Test
     fun `setup json has model audio modality transcriptions and tools`() {
         val setup = parse(
-            LiveProtocol.buildSetupJson("gemini-live-1", "Fola")
+            LiveProtocol.buildSetupJson("gemini-live-1", "Kore")
         )["setup"]!!.jsonObject
         assertEquals(
             "models/gemini-live-1",
@@ -40,7 +41,7 @@ class LiveProtocolTest {
                 .jsonPrimitive.content
         )
         assertEquals(
-            "Fola",
+            "Kore",
             generation["speechConfig"]!!.jsonObject["voiceConfig"]!!
                 .jsonObject["prebuiltVoiceConfig"]!!.jsonObject["voiceName"]!!
                 .jsonPrimitive.content
@@ -239,6 +240,103 @@ class LiveProtocolTest {
         assertTrue(
             LiveProtocol.friendlyError(null, "Unable to resolve host x")
                 .contains("No internet")
+        )
+    }
+
+    @Test
+    fun `setup json exact fields no unsupported keys`() {
+        val setup = parse(
+            LiveProtocol.buildSetupJson("gemini-4-live", "Kore")
+        )["setup"]!!.jsonObject
+        assertEquals(
+            setOf(
+                "model", "generationConfig", "systemInstruction",
+                "inputAudioTranscription", "outputAudioTranscription",
+                "tools"
+            ),
+            setup.keys
+        )
+        assertEquals(
+            setOf("responseModalities", "speechConfig"),
+            setup["generationConfig"]!!.jsonObject.keys
+        )
+        // Fallback retry omits speechConfig entirely.
+        val fallback = parse(
+            LiveProtocol.buildSetupJson(
+                "gemini-4-live", "Kore", includeSpeechConfig = false
+            )
+        )["setup"]!!.jsonObject
+        assertEquals(
+            setOf("responseModalities"),
+            fallback["generationConfig"]!!.jsonObject.keys
+        )
+        assertEquals("Kore", LiveProtocol.DEFAULT_VOICE)
+        assertEquals("Kore", LiveProtocol.sanitizeVoice("Fola"))
+        assertEquals("Puck", LiveProtocol.sanitizeVoice("Puck"))
+    }
+
+    @Test
+    fun `timeout and socket close never stay connecting`() {
+        assertEquals(
+            ConnectionState.ERROR,
+            nextConnectionState(
+                ConnectionState.CONNECTING,
+                ConnectionEvent.SETUP_TIMEOUT
+            )
+        )
+        assertEquals(
+            ConnectionState.ERROR,
+            nextConnectionState(
+                ConnectionState.CONNECTING,
+                ConnectionEvent.SOCKET_CLOSED
+            )
+        )
+        assertEquals(
+            "Error 1008: invalid voice",
+            LiveProtocol.closeErrorMessage(1008, "invalid voice")
+        )
+        assertTrue(
+            LiveProtocol.SETUP_TIMEOUT_MESSAGE.contains("timeout")
+        )
+    }
+
+    @Test
+    fun `pending text queue flushes in order once`() {
+        val queue = PendingTextQueue()
+        queue.enqueue("hi")
+        queue.enqueue("  ")
+        queue.enqueue("h")
+        assertEquals(2, queue.size())
+        assertEquals(listOf("hi", "h"), queue.drain())
+        assertEquals(0, queue.size())
+        assertEquals(emptyList<String>(), queue.drain())
+    }
+
+    @Test
+    fun `binary frame decodes utf8 json and clientContent turn`() {
+        val frame = """{"setupComplete":{}}"""
+        assertEquals(
+            frame,
+            LiveProtocol.decodeBinaryFrame(frame.toByteArray(Charsets.UTF_8))
+        )
+        val events = LiveProtocol.parseServerMessage(
+            LiveProtocol.decodeBinaryFrame(frame.toByteArray(Charsets.UTF_8))
+        )
+        assertEquals(listOf(ServerEvent.SetupComplete), events)
+
+        val content = parse(
+            LiveProtocol.buildClientContentJson("hi")
+        )["clientContent"]!!.jsonObject
+        assertEquals(
+            "true",
+            content["turnComplete"]!!.jsonPrimitive.content
+        )
+        val turn = content["turns"]!!.jsonArray[0].jsonObject
+        assertEquals("user", turn["role"]!!.jsonPrimitive.content)
+        assertEquals(
+            "hi",
+            turn["parts"]!!.jsonArray[0].jsonObject["text"]!!
+                .jsonPrimitive.content
         )
     }
 }

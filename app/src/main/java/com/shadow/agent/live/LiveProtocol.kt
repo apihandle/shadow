@@ -27,7 +27,8 @@ enum class ConnectionState { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
 /** Events that drive [ConnectionState] transitions (pure, unit-tested). */
 enum class ConnectionEvent {
     CONNECT_REQUESTED, SETUP_COMPLETE, DISCONNECT_REQUESTED,
-    IDLE_TIMEOUT, TRANSPORT_FAILURE, FATAL_ERROR
+    IDLE_TIMEOUT, TRANSPORT_FAILURE, FATAL_ERROR,
+    SETUP_TIMEOUT, SOCKET_CLOSED
 }
 
 /** Pure reducer: next connection state for an event. */
@@ -46,7 +47,9 @@ fun nextConnectionState(
     ConnectionEvent.DISCONNECT_REQUESTED,
     ConnectionEvent.IDLE_TIMEOUT -> ConnectionState.DISCONNECTED
     ConnectionEvent.TRANSPORT_FAILURE,
-    ConnectionEvent.FATAL_ERROR -> ConnectionState.ERROR
+    ConnectionEvent.FATAL_ERROR,
+    ConnectionEvent.SETUP_TIMEOUT,
+    ConnectionEvent.SOCKET_CLOSED -> ConnectionState.ERROR
 }
 
 /** One function call requested by the model. */
@@ -91,10 +94,16 @@ object LiveProtocol {
     const val DEFAULT_MODEL = "gemini-4-live"
     const val FREE_TIER_MODEL = "gemini-4-live"
     const val PAID_TIER_MODEL = "gemini-live-1"
-    const val DEFAULT_VOICE = "Fola"
+    const val DEFAULT_VOICE = "Kore"
+    // Widely-valid prebuilt voices only (Fola is rejected by
+    // gemini-4-live setups on some keys, so it is not offered).
     val VOICE_PRESETS = listOf(
-        "Fola", "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus"
+        "Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus"
     )
+
+    /** Sanitizes a persisted voice; unknown/legacy values -> Kore. */
+    fun sanitizeVoice(stored: String?): String =
+        stored?.takeIf { it in VOICE_PRESETS } ?: DEFAULT_VOICE
     val MODEL_OPTIONS = listOf(FREE_TIER_MODEL, PAID_TIER_MODEL)
 
     const val SYSTEM_INSTRUCTION =
@@ -161,8 +170,16 @@ object LiveProtocol {
         }
     }
 
-    /** BidiGenerateContentSetup message. */
-    fun buildSetupJson(model: String, voiceName: String): String =
+    /**
+     * BidiGenerateContentSetup message — exact supported fields only.
+     * [includeSpeechConfig] = false is the one-shot fallback retry if
+     * the server rejects the voice preset (close 1007/1008).
+     */
+    fun buildSetupJson(
+        model: String,
+        voiceName: String,
+        includeSpeechConfig: Boolean = true
+    ): String =
         buildJsonObject {
             putJsonObject("setup") {
                 put("model", "models/${model.removePrefix("models/")}")
@@ -170,10 +187,12 @@ object LiveProtocol {
                     putJsonArray("responseModalities") {
                         add(JsonPrimitive("AUDIO"))
                     }
-                    putJsonObject("speechConfig") {
-                        putJsonObject("voiceConfig") {
-                            putJsonObject("prebuiltVoiceConfig") {
-                                put("voiceName", voiceName)
+                    if (includeSpeechConfig) {
+                        putJsonObject("speechConfig") {
+                            putJsonObject("voiceConfig") {
+                                putJsonObject("prebuiltVoiceConfig") {
+                                    put("voiceName", voiceName)
+                                }
                             }
                         }
                     }
@@ -211,6 +230,38 @@ object LiveProtocol {
     fun buildTextJson(text: String): String = buildJsonObject {
         putJsonObject("realtimeInput") { put("text", text) }
     }.toString()
+
+    /**
+     * Typed text as a completed user turn (clientContent). This is
+     * what triggers a spoken reply + output transcription for chat.
+     */
+    fun buildClientContentJson(text: String): String = buildJsonObject {
+        putJsonObject("clientContent") {
+            putJsonArray("turns") {
+                add(buildJsonObject {
+                    put("role", "user")
+                    putJsonArray("parts") {
+                        add(buildJsonObject { put("text", text) })
+                    }
+                })
+            }
+            put("turnComplete", true)
+        }
+    }.toString()
+
+    /** Gemini Live sends BINARY frames; decode UTF-8 JSON payload. */
+    fun decodeBinaryFrame(bytes: ByteArray): String =
+        String(bytes, Charsets.UTF_8)
+
+    /** Visible exact close error, e.g. "Error 1008: reason". */
+    fun closeErrorMessage(code: Int, reason: String): String =
+        "Error $code: " + reason.ifBlank {
+            "connection closed by server"
+        }
+
+    const val SETUP_TIMEOUT_MESSAGE =
+        "Error: connection timeout (10s) — setupComplete nahi " +
+            "aaya. Retry karo." 
 
     /** toolResponse matched to the originating call by id. */
     fun buildToolResponseJson(call: ToolCall, outcome: ToolOutcome): String =
@@ -401,4 +452,32 @@ class PcmFramer(private val frameBytes: Int = DEFAULT_FRAME_BYTES) {
     companion object {
         const val DEFAULT_FRAME_BYTES = 3_200
     }
+}
+
+
+/**
+ * Texts typed before setupComplete. Queued, never silently dropped;
+ * flushed in order the moment setup completes.
+ */
+class PendingTextQueue {
+    private val queue = ArrayDeque<String>()
+
+    @Synchronized
+    fun enqueue(text: String) {
+        if (text.isNotBlank()) queue.addLast(text)
+    }
+
+    /** Removes and returns all queued texts in send order. */
+    @Synchronized
+    fun drain(): List<String> {
+        val out = queue.toList()
+        queue.clear()
+        return out
+    }
+
+    @Synchronized
+    fun size(): Int = queue.size
+
+    @Synchronized
+    fun clear() = queue.clear()
 }

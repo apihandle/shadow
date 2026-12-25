@@ -89,6 +89,8 @@ fun SettingsScreen(
     }
     var message by remember { mutableStateOf<String?>(null) }
     var verifying by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<String?>(null) }
 
     val micGranted = ContextCompat.checkSelfPermission(
         context, Manifest.permission.RECORD_AUDIO
@@ -236,6 +238,54 @@ fun SettingsScreen(
                             LiveProtocol.PAID_TIER_MODEL
                         )
                     }
+                }
+                Spacer(Modifier.height(14.dp))
+                Button(
+                    onClick = {
+                        testing = true; testResult = null
+                        scope.launch {
+                            val result = container.geminiLiveClient
+                                .testConnection(
+                                    apiKey = container.apiKeyStore
+                                        .apiKey().orEmpty(),
+                                    model = prefs?.liveModel
+                                        ?: LiveProtocol.DEFAULT_MODEL,
+                                    voiceName = prefs?.voicePreset
+                                        ?: LiveProtocol.DEFAULT_VOICE
+                                )
+                            testResult = result.fold(
+                                onSuccess = { it },
+                                onFailure = {
+                                    it.message ?: "Test failed"
+                                }
+                            )
+                            testing = false
+                        }
+                    },
+                    enabled = !testing,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ShadowAmber,
+                        contentColor = ShadowBackground
+                    ),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(
+                        if (testing) "Testing..."
+                        else "Test Connection",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                testResult?.let {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        it,
+                        color = if (it.startsWith("Connected")) {
+                            ShadowOfflineGreen
+                        } else {
+                            ShadowAmber
+                        },
+                        fontSize = 13.sp
+                    )
                 }
             }
 

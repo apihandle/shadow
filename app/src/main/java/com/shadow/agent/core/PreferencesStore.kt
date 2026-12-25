@@ -28,8 +28,9 @@ class PreferencesStore(
             cursorTheme = stored[KEY_CURSOR_THEME] ?: DEFAULT_CURSOR_THEME,
             safetyStrictMode = stored[KEY_SAFETY_STRICT_MODE] ?: true,
             onboardingCompleted = stored[KEY_ONBOARDING_COMPLETED] ?: false,
-            voicePreset = stored[KEY_VOICE_PRESET]
-                ?: LiveProtocol.DEFAULT_VOICE,
+            voicePreset = LiveProtocol.sanitizeVoice(
+                stored[KEY_VOICE_PRESET]
+            ),
             liveModel = OnboardingLogic.sanitizeModel(stored[KEY_LIVE_MODEL])
         )
     }

@@ -245,6 +245,11 @@ fun HomeScreen(
                         },
                         onApiKeyCard = onOpenApiKeySettings,
                         onDismissError = { client.clearError() },
+                        onRetryError = {
+                            client.clearError()
+                            container.connectLive()
+                            client.retry()
+                        },
                         onDismissAccessibility = {
                             client.clearAccessibilityBanner()
                             openAccessibilitySettings(context)
@@ -265,14 +270,18 @@ safetyLog = safetyLog
                     )
                 }
             }
-            InputBar(
-                value = input,
-                onValueChange = {
-                    input = it
-                    if (it.isNotEmpty()) sheetOpen = true
-                },
-                onSend = { sendInput() }
-            )
+            if (section == HomeSection.HOME ||
+                section == HomeSection.HISTORY
+            ) {
+                InputBar(
+                    value = input,
+                    onValueChange = {
+                        input = it
+                        if (it.isNotEmpty()) sheetOpen = true
+                    },
+                    onSend = { sendInput() }
+                )
+            }
             BottomDock(
                 section = section,
                 micActive = micActive,
@@ -292,6 +301,21 @@ safetyLog = safetyLog
             sheetState = rememberModalBottomSheetState(),
             containerColor = ShadowSurfaceSoft
         ) {
+            error?.let { err ->
+                Box(Modifier.padding(horizontal = 20.dp)) {
+                    BannerCard(
+                        text = err,
+                    actionLabel = "Retry",
+                    onAction = {
+                        client.clearError()
+                        container.connectLive()
+                        client.retry()
+                    },
+                        onDismiss = { client.clearError() }
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+            }
             TranscriptList(
                 messages = messages,
                 modifier = Modifier
@@ -363,6 +387,7 @@ private fun HomeContent(
     onControlCard: () -> Unit,
     onApiKeyCard: () -> Unit,
     onDismissError: () -> Unit,
+    onRetryError: () -> Unit,
     onDismissAccessibility: () -> Unit,
     onDismissConfirmation: () -> Unit,
     onDismissKeyPrompt: () -> Unit,
@@ -392,7 +417,7 @@ private fun HomeContent(
             amplitude = amplitude,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(270.dp)
+                .height(205.dp)
         )
         Text(
             when {
@@ -405,7 +430,7 @@ private fun HomeContent(
             color = ShadowTextSecondary, fontSize = 14.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(12.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -418,7 +443,7 @@ private fun HomeContent(
             QuickPill(Icons.Filled.Mic, "Voice", Modifier.weight(1f),
                 onVoicePill)
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -461,7 +486,7 @@ private fun HomeContent(
         }
         error?.let {
             Spacer(Modifier.height(16.dp))
-            BannerCard(it, "OK", onDismissError, onDismissError)
+            BannerCard(it, "Retry", onRetryError, onDismissError)
         }
         if (accessibilityNeeded) {
             Spacer(Modifier.height(16.dp))
@@ -481,7 +506,9 @@ private fun HomeContent(
                 onDismiss = onDismissConfirmation
             )
         }
-        Spacer(Modifier.height(20.dp))
+        // Clearance so cards/banners never clip behind the
+        // floating input bar + dock on short screens.
+        Spacer(Modifier.height(110.dp))
     }
 }
 
@@ -497,6 +524,8 @@ private fun StatusPill(
             "Live Ready" to ShadowOfflineGreen
         connection == ConnectionState.CONNECTING ->
             "Connecting..." to ShadowAmber
+        connection == ConnectionState.ERROR ->
+            "Error — Retry" to ShadowCoral
         else -> "Live Ready" to ShadowTextSecondary
     }
     Row(
@@ -1005,6 +1034,7 @@ private fun ToolsContent(
                 )
             }
         }
-        Spacer(Modifier.height(20.dp))
+        // Clearance above the bottom dock; every card scrolls free.
+        Spacer(Modifier.height(110.dp))
     }
 }
