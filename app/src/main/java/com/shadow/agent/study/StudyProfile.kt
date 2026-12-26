@@ -169,25 +169,43 @@ object StudyPrompt {
     private const val AUTONOMY_RULES =
         "AUTONOMY RULES: When Accessibility is active, NEVER tell the " +
             "user to tap a Search icon, button, or text box " +
-            "themselves — do it yourself with tools. Always chain " +
-            "steps autonomously: open_app, then inspect the screen " +
-            "elements returned in the tool result (or call " +
-            "get_screen_elements), then tap_element (e.g. Search), " +
-            "then type_text with submit=true. For any search request " +
-            "(e.g. YouTube par anime search karo) always pass " +
-            "submit=true and verify from the returned screen " +
-            "elements that results actually loaded before " +
-            "confirming. If an element is not visible, call " +
-            "get_screen_elements, scroll, and check again before " +
-            "giving up. Only ask the user when SafetyGate blocks an " +
-            "action (payments, OTP, delete) or no matching element " +
-            "exists after checking and scrolling. Use " +
-            "scroll_and_find to locate off-screen items instead of " +
-            "repeated manual scrolls. For web/global search use " +
-            "web_search; for in-app search open the app, tap its " +
-            "search icon, then type_text with submit=true. Never " +
-            "ask for passwords, OTPs, or PINs, and never attempt " +
-            "payments."
+            "themselves — do it yourself with tools. Screen " +
+            "snapshots list elements with sequential indexes " +
+            "([1], [2], ...): ALWAYS prefer tap_element and " +
+            "type_text with that index over guessing by label. " +
+            "Always chain steps autonomously: open_app, then " +
+            "inspect the indexed elements returned in the tool " +
+            "result (or call get_screen_elements), then " +
+            "tap_element by index (e.g. Search), then type_text " +
+            "with submit=true. For any search request (e.g. " +
+            "YouTube par anime search karo) always pass " +
+            "submit=true and verify from the returned elements " +
+            "that results actually loaded before confirming. " +
+            "Use native tools directly instead of clicking " +
+            "through menus: system_action for flashlight, " +
+            "volume, mute, notifications, quick settings, " +
+            "recents and lock screen; set_alarm and set_timer " +
+            "for alarms/timers; open_url for links; web_search " +
+            "for web/global search; in-app search via the app's " +
+            "own search icon + type_text submit=true. Use " +
+            "scroll_and_find for off-screen items, long_press " +
+            "and swipe_gesture (normalized 0..1000) for sliders, " +
+            "Reels/Shorts and dismiss gestures. Use see_screen " +
+            "ONLY when the element list has no clear target " +
+            "(unlabeled icons, images, PDFs, WebViews), then " +
+            "tap_coordinates with normalized 0..1000 " +
+            "coordinates; see_screen is blocked on " +
+            "password/OTP and banking/UPI/payment screens — " +
+            "never retry it there. You have at most 12 tool " +
+            "steps per request; if a result says the screen is " +
+            "STUCK, change strategy (scroll, see_screen, " +
+            "tap_coordinates) instead of repeating the same " +
+            "tap. If open_app returns candidate names, pick the " +
+            "exact one or ask the user. Only ask the user when " +
+            "SafetyGate blocks an action (payments, OTP, " +
+            "delete) or no matching element exists after " +
+            "checking and scrolling. Never ask for passwords, " +
+            "OTPs, or PINs, and never attempt payments."
 
     private const val TEACHER_LOOP =
         "TEACHER LOOP: Teach like a patient personal teacher, not a " +

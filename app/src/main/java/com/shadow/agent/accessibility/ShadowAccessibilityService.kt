@@ -2,14 +2,24 @@ package com.shadow.agent.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Rect
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.shadow.agent.ShadowApplication
 import com.shadow.agent.overlay.CursorOverlayManager
 import com.shadow.agent.safety.ConfirmationOverlay
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executor
+import kotlin.coroutines.resume
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -33,6 +43,12 @@ class ShadowAccessibilityService : AccessibilityService() {
         private set
 
     private val uiTreeSerializer = UiTreeSerializer()
+
+    /**
+     * Indexed element map of the last snapshot shown to the model
+     * ([1], [2], ...). tap_element/type_text resolve index here.
+     */
+    val indexedCache = IndexedElementCache()
     private var lastVolumeDownAtMs: Long = 0L
 
     override fun onServiceConnected() {
@@ -101,6 +117,83 @@ class ShadowAccessibilityService : AccessibilityService() {
         )
     }
 
+    /** Caches a snapshot that was shown to the model by index. */
+    fun rememberSnapshot(snapshot: ScreenSnapshot) {
+        indexedCache.update(
+            snapshot.packageName,
+            snapshot.elements.map { it.toRawNode() }
+        )
+    }
+
+    /**
+     * On-demand screen vision (v1.5.0): one screenshot via
+     * AccessibilityService.takeScreenshot (API 30+, no
+     * MediaProjection popup), downscaled to max 720px height,
+     * JPEG quality 60. Null on API 26-29 or capture failure.
+     * Callers MUST run the SafetyGate privacy guard first.
+     */
+    suspend fun takeScreenshotJpeg(): ByteArray? {
+        if (Build.VERSION.SDK_INT < 30) return null
+        val result = withTimeoutOrNull(5_000L) {
+            suspendCancellableCoroutine<ScreenshotResult?> { cont ->
+                val executor = Executor { runnable ->
+                    Handler(Looper.getMainLooper()).post(runnable)
+                }
+                runCatching {
+                    takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        executor,
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(
+                                screenshot: ScreenshotResult
+                            ) {
+                                if (cont.isActive) {
+                                    cont.resume(screenshot)
+                                }
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                if (cont.isActive) cont.resume(null)
+                            }
+                        }
+                    )
+                }.onFailure {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        } ?: return null
+        val buffer = result.hardwareBuffer
+        return try {
+            val bitmap = Bitmap.wrapHardwareBuffer(
+                buffer, result.colorSpace
+            ) ?: return null
+            val software = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            bitmap.recycle()
+            if (software == null) return null
+            val scaled = if (software.height > MAX_SCREENSHOT_HEIGHT) {
+                val ratio = MAX_SCREENSHOT_HEIGHT.toFloat() /
+                    software.height
+                Bitmap.createScaledBitmap(
+                    software,
+                    (software.width * ratio).toInt().coerceAtLeast(1),
+                    MAX_SCREENSHOT_HEIGHT,
+                    true
+                )
+            } else {
+                software
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 60, out)
+            if (scaled !== software) scaled.recycle()
+            software.recycle()
+            out.toByteArray()
+        } catch (error: Exception) {
+            null
+        } finally {
+            runCatching { buffer.close() }
+        }
+    }
+
     /**
      * Finds the live editable node at a screen point, for ACTION_SET_TEXT.
      * The caller owns the returned node and must recycle it.
@@ -164,6 +257,7 @@ class ShadowAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val DOUBLE_PRESS_WINDOW_MS = 600L
+        private const val MAX_SCREENSHOT_HEIGHT = 720
 
         @Volatile
         var instance: ShadowAccessibilityService? = null

@@ -12,6 +12,15 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- Optional tap/swipe pulse overlay (user-granted in Settings;
+         accessibility overlay is used when this is not granted). -->
+    <uses-permission
+        android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Native set_alarm / set_timer tools (AlarmClock intents). -->
+    <uses-permission
+        android:name="com.android.alarm.permission.SET_ALARM" />
+
     <!-- In-app auto-update installer (user-approved per install). -->
     <uses-permission
         android:name="android.permission.REQUEST_INSTALL_PACKAGES" />

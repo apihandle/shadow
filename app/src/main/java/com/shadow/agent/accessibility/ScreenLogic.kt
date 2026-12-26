@@ -42,7 +42,7 @@ data class RawNode(
 
 object ScreenLogic {
 
-    const val MAX_ELEMENTS = 50
+    const val MAX_ELEMENTS = 60
     const val REDACTED_PASSWORD = "[REDACTED_PASSWORD]"
     const val REDACTED_CODE = "[REDACTED_CODE]"
     private val SENSITIVE_WORDS = listOf(
@@ -98,6 +98,7 @@ object ScreenLogic {
             putJsonArray("elements") {
                 elements.forEach { node ->
                     add(buildJsonObject {
+                        put("index", node.id)
                         put("id", node.id)
                         if (node.text.isNotBlank()) put("text", node.text)
                         if (node.contentDescription.isNotBlank()) {

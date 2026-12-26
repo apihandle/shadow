@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.dynamicanimation.animation.FloatPropertyCompat
@@ -38,6 +40,10 @@ class CursorOverlayManager(context: Context) {
     private var springX: SpringAnimation? = null
     private var springY: SpringAnimation? = null
 
+    /** Selected Cursor Style; styles the tap/swipe pulse too. */
+    @Volatile
+    private var currentTheme: CursorTheme = CursorTheme.MINIMAL_WHITE
+
     private var currentX: Int = 0
     private var currentY: Int = 0
     private var cursorFps: Int = 60
@@ -46,6 +52,7 @@ class CursorOverlayManager(context: Context) {
     var onStopRequested: (() -> Unit)? = null
 
     fun show(theme: CursorTheme, fps: Int) {
+        currentTheme = theme
         cursorFps = fps
         if (cursorView != null) {
             cursorView?.setTheme(theme)
@@ -74,7 +81,66 @@ class CursorOverlayManager(context: Context) {
     }
 
     fun setTheme(theme: CursorTheme) {
+        currentTheme = theme
         cursorView?.setTheme(theme)
+    }
+
+    /**
+     * Subtle non-blocking tap/swipe pulse at ([x], [y]), styled by
+     * the selected Cursor Style. Uses the accessibility overlay
+     * (no permission needed from the service); if that is refused
+     * and SYSTEM_ALERT_WINDOW is granted, falls back to an
+     * application overlay. No overlay permission at all = silently
+     * skipped, the gesture itself still lands.
+     */
+    fun showPulse(x: Int, y: Int) {
+        val sizePx = dp(56)
+        val ring = View(appContext).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x00000000)
+                setStroke(dp(2), currentTheme.ringColor)
+            }
+            alpha = 0.9f
+            scaleX = 0.4f
+            scaleY = 0.4f
+        }
+        fun params(type: Int) = WindowManager.LayoutParams(
+            sizePx, sizePx, type,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            this.x = x - sizePx / 2
+            this.y = y - sizePx / 2
+        }
+        val added = runCatching {
+            windowManager.addView(ring, params(overlayWindowType()))
+            true
+        }.getOrDefault(false) || (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                Settings.canDrawOverlays(appContext) &&
+                runCatching {
+                    windowManager.addView(
+                        ring,
+                        params(
+                            WindowManager.LayoutParams
+                                .TYPE_APPLICATION_OVERLAY
+                        )
+                    )
+                    true
+                }.getOrDefault(false)
+            )
+        if (!added) return
+        ring.animate()
+            .scaleX(1.15f).scaleY(1.15f).alpha(0f)
+            .setDuration(450L)
+            .withEndAction {
+                runCatching { windowManager.removeView(ring) }
+            }
+            .start()
     }
 
     fun setThinking(thinking: Boolean) {

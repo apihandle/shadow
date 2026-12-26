@@ -52,6 +52,13 @@ class AppLauncherResolver(context: Context) {
     fun resolve(spokenName: String): LaunchableApp? =
         matchApp(spokenName, launchableApps())
 
+    /**
+     * Ranked close matches. When several apps are equally close the
+     * caller returns these candidate names instead of guessing.
+     */
+    fun candidates(spokenName: String): List<LaunchableApp> =
+        rankedCandidates(spokenName, launchableApps())
+
     /** Launches [app] as a new task. Returns false when Android refuses. */
     fun launch(app: LaunchableApp): Boolean {
         val intent = appContext.packageManager
@@ -72,32 +79,64 @@ class AppLauncherResolver(context: Context) {
          * Pure matching core, separated from PackageManager so it can be
          * unit-tested against a sample installed-app list.
          */
+        internal fun scoreApp(
+            normalized: String,
+            aliasTarget: String?,
+            app: LaunchableApp
+        ): Int {
+            val label = normalize(app.label)
+            val compactLabel = label.replace(" ", "")
+            val compactQuery = normalized.replace(" ", "")
+            return when {
+                label == normalized || compactLabel == compactQuery -> 0
+                aliasTarget != null && label == aliasTarget -> 0
+                aliasTarget != null && label.contains(aliasTarget) -> 1
+                label.startsWith(normalized) -> 1
+                label.contains(normalized) ||
+                    normalized.contains(label) -> 2
+                else -> minOf(
+                    levenshtein(normalized, label),
+                    levenshtein(compactQuery, compactLabel)
+                )
+            }
+        }
+
         internal fun matchApp(
             spokenName: String,
             apps: List<LaunchableApp>
         ): LaunchableApp? {
+            val ranked = rankedCandidates(spokenName, apps)
+            return ranked.firstOrNull()
+        }
+
+        /**
+         * Close matches ranked by score. A unique exact/alias match
+         * returns just that app; ties within the acceptance
+         * threshold return every tied candidate (max 5) so the
+         * model can ask/choose instead of failing.
+         */
+        internal fun rankedCandidates(
+            spokenName: String,
+            apps: List<LaunchableApp>
+        ): List<LaunchableApp> {
             val normalized = normalize(spokenName)
-            if (normalized.isBlank() || apps.isEmpty()) return null
+            if (normalized.isBlank() || apps.isEmpty()) return emptyList()
             val aliasTarget = ALIASES[normalized]
-            var best: LaunchableApp? = null
-            var bestScore = Int.MAX_VALUE
-            for (app in apps) {
-                val label = normalize(app.label)
-                val score = when {
-                    label == normalized -> 0
-                    aliasTarget != null && label == aliasTarget -> 0
-                    aliasTarget != null && label.contains(aliasTarget) -> 1
-                    label.contains(normalized) ||
-                        normalized.contains(label) -> 2
-                    else -> levenshtein(normalized, label)
-                }
-                if (score < bestScore) {
-                    bestScore = score
-                    best = app
-                }
-            }
             val threshold = maxOf(2, normalized.length / 3)
-            return if (bestScore <= threshold) best else null
+            val scored = apps
+                .map { it to scoreApp(normalized, aliasTarget, it) }
+                .filter { it.second <= threshold }
+                .sortedWith(
+                    compareBy({ it.second }, { it.first.label })
+                )
+            if (scored.isEmpty()) return emptyList()
+            val bestScore = scored.first().second
+            val tied = scored.filter { it.second == bestScore }
+            return if (tied.size == 1) {
+                listOf(tied.first().first)
+            } else {
+                tied.take(5).map { it.first }
+            }
         }
 
         internal fun normalize(value: String): String =
@@ -155,8 +194,14 @@ class AppLauncherResolver(context: Context) {
             "sangeet" to "music",
             "video" to "youtube",
             "whats app" to "whatsapp",
+            "wa" to "whatsapp",
             "insta" to "instagram",
-            "fb" to "facebook"
+            "fb" to "facebook",
+            "yt" to "youtube",
+            "maps" to "maps",
+            "google maps" to "maps",
+            "mail" to "gmail",
+            "email" to "gmail",
         )
     }
 }

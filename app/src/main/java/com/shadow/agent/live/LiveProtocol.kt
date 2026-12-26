@@ -138,9 +138,20 @@ object LiveProtocol {
             ),
             required = listOf("direction")
         ))
-        add(declaration(
-            "tap_element", "Tap a visible element by its text or label.",
-            mapOf("text_or_id" to "Visible text or label of the element.")
+        add(typedDeclaration(
+            "tap_element",
+            "Tap a visible element. Prefer index from the latest " +
+                "get_screen_elements snapshot ([1], [2], ...); " +
+                "query text/label also works.",
+            listOf(
+                Triple("index", "INTEGER",
+                    "Element index from the latest snapshot."),
+                Triple("text_or_id", "STRING",
+                    "Visible text/label (if no index)."),
+                Triple("query", "STRING",
+                    "Alias of text_or_id.")
+            ),
+            required = emptyList()
         ))
         add(typedDeclaration(
             "type_text",
@@ -150,6 +161,9 @@ object LiveProtocol {
                 Triple("text", "STRING", "The exact text to type."),
                 Triple("target", "STRING",
                     "Optional hint/label/id of the input box."),
+                Triple("index", "INTEGER",
+                    "Optional index of the input box from the " +
+                        "latest snapshot (preferred)."),
                 Triple("submit", "BOOLEAN",
                     "Press Enter/Search after typing. Default true.")
             ),
@@ -158,8 +172,9 @@ object LiveProtocol {
         add(declaration(
             "get_screen_elements",
             "Inspect the current screen: package name and visible " +
-                "interactive elements (id, text, description, bounds). " +
-                "Call this before tapping when unsure what is on screen.",
+                "interactive elements, each with a sequential index " +
+                "([1], [2], ... up to 60), text, description, bounds. " +
+                "Call this before tapping, then tap_element by index.",
             emptyMap()
         ))
         add(declaration(
@@ -193,6 +208,81 @@ object LiveProtocol {
             "open_settings", "Open Android Settings, optionally a section.",
             mapOf("setting" to "Section: accessibility, wifi, bluetooth, " +
                 "display, sound, apps, battery, or empty for main settings.")
+        ))
+        add(declaration(
+            "see_screen",
+            "Look at the screen visually (one screenshot). Use only " +
+                "when the element list has no clear target: unlabeled " +
+                "icons, images, PDFs, WebViews. Blocked on " +
+                "password/OTP and banking/UPI/payment screens.",
+            emptyMap()
+        ))
+        add(typedDeclaration(
+            "tap_coordinates",
+            "Tap exact screen coordinates, normalized 0..1000 " +
+                "(0,0 top-left; 1000,1000 bottom-right). Use after " +
+                "see_screen when no element index fits.",
+            listOf(
+                Triple("x_norm", "NUMBER", "X, 0..1000."),
+                Triple("y_norm", "NUMBER", "Y, 0..1000.")
+            ),
+            required = listOf("x_norm", "y_norm")
+        ))
+        add(typedDeclaration(
+            "long_press",
+            "Long-press an element by index (preferred) or query.",
+            listOf(
+                Triple("index", "INTEGER",
+                    "Element index from the latest snapshot."),
+                Triple("query", "STRING", "Visible text/label.")
+            ),
+            required = emptyList()
+        ))
+        add(typedDeclaration(
+            "swipe_gesture",
+            "Swipe between normalized 0..1000 points. For sliders, " +
+                "Reels/Shorts next-video, dismiss gestures.",
+            listOf(
+                Triple("x1", "NUMBER", "Start X, 0..1000."),
+                Triple("y1", "NUMBER", "Start Y, 0..1000."),
+                Triple("x2", "NUMBER", "End X, 0..1000."),
+                Triple("y2", "NUMBER", "End Y, 0..1000."),
+                Triple("durationMs", "INTEGER",
+                    "Optional duration, default 350.")
+            ),
+            required = listOf("x1", "y1", "x2", "y2")
+        ))
+        add(declaration(
+            "system_action",
+            "Instant native system shortcut. action: flashlight_on, " +
+                "flashlight_off, volume_up, volume_down, mute, " +
+                "notifications, quick_settings, recents, lock_screen. " +
+                "Use this instead of clicking through Settings menus.",
+            mapOf("action" to "One of the listed actions.")
+        ))
+        add(typedDeclaration(
+            "set_alarm",
+            "Set an alarm natively (opens the clock app to confirm).",
+            listOf(
+                Triple("hour", "INTEGER", "Hour, 0..23."),
+                Triple("minute", "INTEGER", "Minute, 0..59."),
+                Triple("label", "STRING", "Optional label.")
+            ),
+            required = listOf("hour", "minute")
+        ))
+        add(typedDeclaration(
+            "set_timer",
+            "Set a countdown timer natively.",
+            listOf(
+                Triple("seconds", "INTEGER", "Duration in seconds."),
+                Triple("label", "STRING", "Optional label.")
+            ),
+            required = listOf("seconds")
+        ))
+        add(declaration(
+            "open_url",
+            "Open a verified http/https URL in the browser.",
+            mapOf("url" to "Full https:// URL.")
         ))
         add(typedDeclaration(
             "save_study_profile",
@@ -332,6 +422,22 @@ object LiveProtocol {
         }.toString()
     }
 
+    /**
+     * realtimeInput single video/image frame (see_screen JPEG).
+     * One frame only; the model reads it in the current turn.
+     */
+    fun buildImageJson(jpegBytes: ByteArray): String {
+        val encoded = Base64.getEncoder().encodeToString(jpegBytes)
+        return buildJsonObject {
+            putJsonObject("realtimeInput") {
+                putJsonObject("video") {
+                    put("data", encoded)
+                    put("mimeType", "image/jpeg")
+                }
+            }
+        }.toString()
+    }
+
     /** realtimeInput typed-text message. */
     fun buildTextJson(text: String): String = buildJsonObject {
         putJsonObject("realtimeInput") { put("text", text) }
@@ -407,7 +513,9 @@ object LiveProtocol {
             }
         )
         "tap_element" -> PlannedAction(
-            AgentActionType.TAP, text = call.args["text_or_id"].orEmpty()
+            AgentActionType.TAP,
+            text = call.args["text_or_id"] ?: call.args["query"]
+                ?: call.args["index"].orEmpty()
         )
         "type_text" -> PlannedAction(
             AgentActionType.TYPE, text = call.args["text"].orEmpty()
@@ -431,6 +539,34 @@ object LiveProtocol {
         "open_settings" -> PlannedAction(
             AgentActionType.OPEN_APP,
             text = "settings ${call.args["setting"].orEmpty()}".trim()
+        )
+        "see_screen" -> PlannedAction(
+            AgentActionType.WAIT, text = "see screen"
+        )
+        "tap_coordinates" -> PlannedAction(
+            AgentActionType.TAP,
+            text = "coordinates " + call.args["x_norm"].orEmpty() +
+                " " + call.args["y_norm"].orEmpty()
+        )
+        "long_press" -> PlannedAction(
+            AgentActionType.LONG_PRESS,
+            text = call.args["query"] ?: call.args["index"].orEmpty()
+        )
+        "swipe_gesture" -> PlannedAction(AgentActionType.SWIPE)
+        "system_action" -> PlannedAction(
+            AgentActionType.WAIT,
+            text = "system " + call.args["action"].orEmpty()
+        )
+        "set_alarm" -> PlannedAction(
+            AgentActionType.WAIT,
+            text = "alarm " + call.args["label"].orEmpty()
+        )
+        "set_timer" -> PlannedAction(
+            AgentActionType.WAIT,
+            text = "timer " + call.args["label"].orEmpty()
+        )
+        "open_url" -> PlannedAction(
+            AgentActionType.OPEN_APP, text = call.args["url"].orEmpty()
         )
         // Local-only save: no screen action, WAIT keeps SafetyGate
         // in the loop without matching any blocked/confirm phrase.
@@ -465,9 +601,8 @@ object LiveProtocol {
                     "Ask the user to confirm, do not retry automatically."
             )
         }
-        if (!accessibilityAvailable && call.name != "open_settings" &&
-            call.name != "web_search" &&
-            call.name != "save_study_profile") {
+        if (!accessibilityAvailable && call.name !in
+            ACCESSIBILITY_OPTIONAL_TOOLS) {
             return ToolOutcome(
                 ToolDecision.ACCESSIBILITY_OFF,
                 "Nova's Accessibility Service is off, so device control " +
@@ -477,6 +612,12 @@ object LiveProtocol {
         }
         return ToolOutcome(ToolDecision.EXECUTE, "Executing ${call.name}")
     }
+
+    /** Tools that work without the accessibility service. */
+    val ACCESSIBILITY_OPTIONAL_TOOLS = setOf(
+        "open_settings", "web_search", "save_study_profile",
+        "system_action", "set_alarm", "set_timer", "open_url"
+    )
 
     /** Parses one server text frame into zero or more events. */
     fun parseServerMessage(text: String): List<ServerEvent> {

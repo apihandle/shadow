@@ -63,6 +63,9 @@ class LiveProtocolTest {
                 "tap_element", "type_text",
                 "get_screen_elements", "press_enter",
                 "scroll_and_find", "web_search", "open_settings",
+                "see_screen", "tap_coordinates", "long_press",
+                "swipe_gesture", "system_action", "set_alarm",
+                "set_timer", "open_url",
                 "save_study_profile"
             ),
             names

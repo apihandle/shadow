@@ -1167,7 +1167,16 @@ private fun ToolsContent(
         "press_enter" to "Enter/Search dabao",
         "scroll_and_find" to "Scroll karke item dhundho",
         "web_search" to "Web par search karo",
-        "open_settings" to "Settings kholo"
+        "see_screen" to "Screen ko visually dekho",
+        "tap_coordinates" to "Exact jagah tap karo",
+        "long_press" to "Item long-press karo",
+        "swipe_gesture" to "Swipe gesture karo",
+        "system_action" to "Flashlight, volume, notifications",
+        "set_alarm" to "Alarm lagao",
+        "set_timer" to "Timer lagao",
+        "open_url" to "Link browser me kholo",
+        "open_settings" to "Settings kholo",
+        "save_study_profile" to "Study profile yaad rakho"
     )
     Column(
         modifier = Modifier

@@ -1,6 +1,6 @@
 # Shadow
 
-**Shadow** (`com.shadow.agent`) v1.3.2 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.0 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -21,8 +21,12 @@ AccessibilityService.
   real status cards, transcript sheet and 5-slot dock with raised mic.
 - **API key:** bring your own Gemini key (Google AI Studio). Stored in
   EncryptedSharedPreferences (Android Keystore), never hardcoded.
-- **Device tools:** `open_app`, `go_home`, `go_back`, `scroll`,
-  `tap_element`, `type_text`, `open_settings` — every call passes the
+- **Device tools (20):** indexed element map (`[1]`, `[2]`, ...),
+  `see_screen` vision (Android 11+, SafetyGate-blocked on
+  password/OTP/payment screens), `tap_coordinates`, `long_press`,
+  `swipe_gesture`, native `system_action` / `set_alarm` /
+  `set_timer` / `open_url`, fuzzy `open_app`, plus the v1.4.0 set —
+  every call passes the
   deterministic `SafetyGate` first: password/OTP entry, factory reset
   and device-admin are blocked; payments, deletions, sending and
   permission grants need your confirmation and are never auto-executed.

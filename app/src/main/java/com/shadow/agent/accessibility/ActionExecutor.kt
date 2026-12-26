@@ -235,6 +235,7 @@ class ActionExecutor(
     /** Tap a snapshot element reliably (parent click -> gesture). */
     suspend fun tapElement(element: UiElement, raw: List<RawNode>): Boolean {
         cursorOverlayManager.moveTo(element.centerX, element.centerY)
+        cursorOverlayManager.showPulse(element.centerX, element.centerY)
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
         val ancestor = ScreenLogic.clickableAncestor(
@@ -267,14 +268,40 @@ class ActionExecutor(
     suspend fun typeTextAdvanced(
         text: String,
         targetHint: String?,
-        submit: Boolean
+        submit: Boolean,
+        index: Int? = null
     ): Boolean {
         val snapshot = service.captureSnapshot()
         val raw = snapshot.elements.map { it.toRawNode() }
-        val editable = ScreenLogic.matchEditable(raw, targetHint)
-            ?: return false
+        val indexed = AgentLogic.resolveIndexedOrQuery(
+            service.indexedCache, raw, index, null
+        )?.takeIf { it.isEditable }
+        val editable = if (indexed != null) {
+            raw.firstOrNull { it.id == indexed.index }
+                ?: RawNode(
+                    id = indexed.index, isEditable = true,
+                    isPassword = indexed.isPassword,
+                    boundsLeft = indexed.boundsLeft,
+                    boundsTop = indexed.boundsTop,
+                    boundsRight = indexed.boundsRight,
+                    boundsBottom = indexed.boundsBottom
+                )
+        } else {
+            ScreenLogic.matchEditable(raw, targetHint)
+        } ?: return false
         if (editable.isPassword) return false
-        val element = snapshot.elementById(editable.id) ?: return false
+        val element = snapshot.elementById(editable.id) ?: UiElement(
+            id = editable.id, className = "EditText", text = "",
+            contentDesc = "",
+            bounds = android.graphics.Rect(
+                editable.boundsLeft, editable.boundsTop,
+                editable.boundsRight, editable.boundsBottom
+            ),
+            centerX = editable.centerX, centerY = editable.centerY,
+            isClickable = editable.isClickable, isEditable = true,
+            isScrollable = false, isCheckable = false,
+            isPassword = editable.isPassword
+        )
         if (!editable.isFocused) {
             tapElement(element, raw)
             delay(FOCUS_WAIT_MS)
@@ -492,6 +519,130 @@ class ActionExecutor(
                 else -> return Triple(false, false, scrolls)
             }
         }
+    }
+
+
+    // ---- v1.5.0 indexed / coordinate / native control -------------
+
+    /**
+     * Tap the exact indexed element from the last shown snapshot:
+     * ACTION_CLICK on it or nearest clickable parent, else gesture
+     * at the exact bounds center. Long-press variant included.
+     */
+    suspend fun tapIndexed(
+        index: Int?,
+        query: String?,
+        longPress: Boolean = false
+    ): Boolean {
+        val snapshot = service.captureSnapshot()
+        val raw = snapshot.elements.map { it.toRawNode() }
+        val target = AgentLogic.resolveIndexedOrQuery(
+            service.indexedCache, raw, index, query
+        ) ?: return false
+        if (target.isPassword) return false
+        cursorOverlayManager.moveTo(target.centerX, target.centerY)
+        cursorOverlayManager.showPulse(target.centerX, target.centerY)
+        delay(CURSOR_SETTLE_MS)
+        cursorOverlayManager.triggerRipple()
+        if (!longPress) {
+            val rawMatch = raw.firstOrNull { it.id == target.index }
+            val ancestor = rawMatch?.let {
+                ScreenLogic.clickableAncestor(raw, it)
+            }
+            val clickX = ancestor?.centerX ?: target.centerX
+            val clickY = ancestor?.centerY ?: target.centerY
+            val node = findLiveNodeAt(clickX, clickY) { it.isClickable }
+            if (node != null) {
+                val clicked = runCatching {
+                    node.performAction(
+                        AccessibilityNodeInfo.ACTION_CLICK
+                    )
+                }.getOrDefault(false)
+                @Suppress("DEPRECATION")
+                runCatching { node.recycle() }
+                if (clicked) return true
+            }
+        } else {
+            val node = findLiveNodeAt(
+                target.centerX, target.centerY
+            ) { it.isLongClickable }
+            if (node != null) {
+                val pressed = runCatching {
+                    node.performAction(
+                        AccessibilityNodeInfo.ACTION_LONG_CLICK
+                    )
+                }.getOrDefault(false)
+                @Suppress("DEPRECATION")
+                runCatching { node.recycle() }
+                if (pressed) return true
+            }
+        }
+        val path = Path().apply {
+            moveTo(target.centerX.toFloat(), target.centerY.toFloat())
+        }
+        return dispatchGesture(
+            path, if (longPress) LONG_PRESS_MS else TAP_MS
+        )
+    }
+
+    /** Tap normalized 0..1000 coordinates (vision fallback). */
+    suspend fun tapCoordinates(xNorm: Double, yNorm: Double): Boolean {
+        val metrics = service.resources.displayMetrics
+        val x = AgentLogic.normToPx(xNorm, metrics.widthPixels)
+        val y = AgentLogic.normToPx(yNorm, metrics.heightPixels)
+        cursorOverlayManager.moveTo(x, y)
+        cursorOverlayManager.showPulse(x, y)
+        delay(CURSOR_SETTLE_MS)
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        return dispatchGesture(path, TAP_MS)
+    }
+
+    /** Swipe between normalized 0..1000 endpoints. */
+    suspend fun swipeGesture(
+        x1: Double, y1: Double, x2: Double, y2: Double,
+        durationMs: Long
+    ): Boolean {
+        val metrics = service.resources.displayMetrics
+        val plan = AgentLogic.swipeGesturePlan(
+            x1, y1, x2, y2, durationMs,
+            metrics.widthPixels, metrics.heightPixels
+        )
+        cursorOverlayManager.moveTo(
+            plan.startX.toInt(), plan.startY.toInt()
+        )
+        cursorOverlayManager.showPulse(
+            plan.startX.toInt(), plan.startY.toInt()
+        )
+        delay(CURSOR_SETTLE_MS)
+        val path = Path().apply {
+            moveTo(plan.startX, plan.startY)
+            lineTo(plan.endX, plan.endY)
+        }
+        val done = dispatchGesture(path, plan.durationMs)
+        cursorOverlayManager.moveTo(
+            plan.endX.toInt(), plan.endY.toInt()
+        )
+        cursorOverlayManager.showPulse(
+            plan.endX.toInt(), plan.endY.toInt()
+        )
+        return done
+    }
+
+    /** Global-action system shortcuts (notifications, recents...). */
+    fun globalSystemAction(action: String): Boolean {
+        val global = when (action) {
+            "notifications" ->
+                AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
+            "quick_settings" ->
+                AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
+            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
+            "lock_screen" -> {
+                if (Build.VERSION.SDK_INT < 28) return false
+                AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN
+            }
+            else -> return false
+        }
+        return service.performGlobalAction(global)
     }
 
     private fun findLiveNodeAt(

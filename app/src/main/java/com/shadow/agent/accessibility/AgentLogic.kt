@@ -1,0 +1,306 @@
+package com.shadow.agent.accessibility
+
+/**
+ * Pure v1.5.0 agent-control logic (no Android APIs, JVM unit-tested):
+ * indexed element resolution, normalized 0..1000 coordinates,
+ * screenshot privacy guard, step budget / stuck-loop guard, and
+ * native-tool argument validation.
+ */
+
+/** One element of the indexed map shown to the model as [index]. */
+data class IndexedElement(
+    val index: Int,
+    val label: String,
+    val centerX: Int,
+    val centerY: Int,
+    val boundsLeft: Int,
+    val boundsTop: Int,
+    val boundsRight: Int,
+    val boundsBottom: Int,
+    val isClickable: Boolean,
+    val isEditable: Boolean,
+    val isPassword: Boolean
+)
+
+/**
+ * Cache of the last snapshot actually shown to the model, keyed by
+ * the sequential index (1..60) printed in that snapshot. Bounds are
+ * cached; the live node is re-resolved at tap time (holding raw
+ * AccessibilityNodeInfo references across snapshots goes stale).
+ */
+class IndexedElementCache {
+    @Volatile
+    private var elements: Map<Int, IndexedElement> = emptyMap()
+
+    @Volatile
+    var packageName: String = ""
+        private set
+
+    fun update(packageName: String, nodes: List<RawNode>) {
+        val filtered = ScreenLogic.filterElements(nodes)
+        this.packageName = packageName
+        elements = filtered.associate { node ->
+            node.id to IndexedElement(
+                index = node.id,
+                label = listOf(
+                    node.text, node.contentDescription,
+                    node.hintText, node.viewId
+                ).firstOrNull { it.isNotBlank() }.orEmpty(),
+                centerX = node.centerX,
+                centerY = node.centerY,
+                boundsLeft = node.boundsLeft,
+                boundsTop = node.boundsTop,
+                boundsRight = node.boundsRight,
+                boundsBottom = node.boundsBottom,
+                isClickable = node.isClickable,
+                isEditable = node.isEditable,
+                isPassword = node.isPassword
+            )
+        }
+    }
+
+    fun resolve(index: Int?): IndexedElement? =
+        index?.let { elements[it] }
+
+    fun size(): Int = elements.size
+
+    fun clear() {
+        elements = emptyMap()
+        packageName = ""
+    }
+}
+
+object AgentLogic {
+
+    const val MAX_INDEX = 60
+    const val MAX_STEPS_PER_REQUEST = 12
+
+    /** Parses an index arg ("3", "[3]", 3.0 from JSON) or null. */
+    fun parseIndex(value: String?): Int? {
+        val cleaned = value?.trim()
+            ?.removeSurrounding("[", "]")?.trim().orEmpty()
+        val parsed = cleaned.toIntOrNull()
+            ?: cleaned.toDoubleOrNull()?.toInt()
+        return parsed?.takeIf { it in 1..MAX_INDEX }
+    }
+
+    /**
+     * Resolves a tap/type target: explicit index first (from the
+     * cached indexed map), then query matching on the fresh nodes.
+     */
+    fun resolveIndexedOrQuery(
+        cache: IndexedElementCache,
+        freshNodes: List<RawNode>,
+        index: Int?,
+        query: String?
+    ): IndexedElement? {
+        cache.resolve(index)?.let { return it }
+        if (index != null) {
+            // Cache miss (stale snapshot): same index on fresh screen.
+            ScreenLogic.filterElements(freshNodes)
+                .firstOrNull { it.id == index }
+                ?.let { node ->
+                    return IndexedElement(
+                        index = node.id,
+                        label = node.text.ifBlank {
+                            node.contentDescription
+                        },
+                        centerX = node.centerX,
+                        centerY = node.centerY,
+                        boundsLeft = node.boundsLeft,
+                        boundsTop = node.boundsTop,
+                        boundsRight = node.boundsRight,
+                        boundsBottom = node.boundsBottom,
+                        isClickable = node.isClickable,
+                        isEditable = node.isEditable,
+                        isPassword = node.isPassword
+                    )
+                }
+        }
+        if (!query.isNullOrBlank()) {
+            val match = ScreenLogic.matchTapTarget(freshNodes, query)
+                ?: return null
+            return IndexedElement(
+                index = match.id,
+                label = match.text.ifBlank { match.contentDescription },
+                centerX = match.centerX,
+                centerY = match.centerY,
+                boundsLeft = match.boundsLeft,
+                boundsTop = match.boundsTop,
+                boundsRight = match.boundsRight,
+                boundsBottom = match.boundsBottom,
+                isClickable = match.isClickable,
+                isEditable = match.isEditable,
+                isPassword = match.isPassword
+            )
+        }
+        return null
+    }
+
+    // ---- Normalized 0..1000 coordinates -----------------------------
+
+    /** 0..1000 normalized -> pixels, clamped inside the screen. */
+    fun normToPx(norm: Double, sizePx: Int): Int {
+        if (sizePx <= 0) return 0
+        val clamped = norm.coerceIn(0.0, 1000.0)
+        return (clamped / 1000.0 * sizePx).toInt()
+            .coerceIn(0, sizePx - 1)
+    }
+
+    fun parseNorm(value: String?): Double? =
+        value?.trim()?.toDoubleOrNull()?.takeIf { it in 0.0..1000.0 }
+
+    /** Swipe plan from normalized endpoints + real screen size. */
+    fun swipeGesturePlan(
+        x1: Double, y1: Double, x2: Double, y2: Double,
+        durationMs: Long,
+        widthPx: Int, heightPx: Int
+    ): SwipePlan = SwipePlan(
+        startX = normToPx(x1, widthPx).toFloat(),
+        startY = normToPx(y1, heightPx).toFloat(),
+        endX = normToPx(x2, widthPx).toFloat(),
+        endY = normToPx(y2, heightPx).toFloat(),
+        durationMs = durationMs.coerceIn(50L, 3_000L)
+    )
+
+    // ---- Screenshot privacy guard -----------------------------------
+
+    private val PAYMENT_PACKAGE_MARKERS = listOf(
+        "paytm", "phonepe", "bhim", "mobikwik", "freecharge",
+        "razorpay", "nbu.paisa", "googlepay", "amazonpay",
+        "cred.club", "upi", "bank", "wallet"
+    )
+
+    fun isPaymentPackage(packageName: String): Boolean {
+        val pkg = packageName.lowercase()
+        return PAYMENT_PACKAGE_MARKERS.any { pkg.contains(it) }
+    }
+
+    /**
+     * True when see_screen must be blocked: banking/UPI/payment app
+     * in foreground, or a password/OTP/PIN field is focused/visible
+     * as the focused editable.
+     */
+    fun screenshotBlocked(
+        packageName: String,
+        nodes: List<RawNode>
+    ): Boolean {
+        if (isPaymentPackage(packageName)) return true
+        return nodes.any { node ->
+            node.isFocused && (node.isPassword ||
+                (node.isEditable &&
+                    ScreenLogic.isSensitiveLabel(node)))
+        }
+    }
+
+    const val SCREENSHOT_BLOCKED_MESSAGE =
+        "Blocked by SafetyGate for privacy"
+
+    // ---- Native tool validation -------------------------------------
+
+    val SYSTEM_ACTIONS = setOf(
+        "flashlight_on", "flashlight_off",
+        "volume_up", "volume_down", "mute",
+        "notifications", "quick_settings", "recents", "lock_screen"
+    )
+
+    fun parseSystemAction(value: String?): String? =
+        value?.lowercase()?.trim()
+            ?.replace(' ', '_')?.replace('-', '_')
+            ?.takeIf { it in SYSTEM_ACTIONS }
+
+    /** Only verified http/https URLs may be opened. */
+    fun validHttpUrl(value: String?): String? {
+        val url = value?.trim().orEmpty()
+        val lower = url.lowercase()
+        if (!lower.startsWith("https://") &&
+            !lower.startsWith("http://")
+        ) return null
+        val host = url.substringAfter("://")
+            .substringBefore('/').substringBefore('?')
+        return if (host.contains('.') && !host.contains(' ')) {
+            url
+        } else {
+            null
+        }
+    }
+
+    fun validAlarm(hour: String?, minute: String?): Pair<Int, Int>? {
+        val h = hour?.trim()?.toDoubleOrNull()?.toInt() ?: return null
+        val m = minute?.trim()?.toDoubleOrNull()?.toInt() ?: return null
+        return if (h in 0..23 && m in 0..59) h to m else null
+    }
+
+    fun validTimerSeconds(value: String?): Int? =
+        value?.trim()?.toDoubleOrNull()?.toInt()
+            ?.takeIf { it in 1..86_400 }
+}
+
+/**
+ * Per-request autonomous step budget: at most [maxSteps] tool steps,
+ * then the model must stop and report/ask instead of looping.
+ * A long idle gap starts a fresh request window.
+ */
+class StepBudget(
+    private val maxSteps: Int = AgentLogic.MAX_STEPS_PER_REQUEST,
+    private val resetGapMs: Long = 30_000L
+) {
+    private var steps = 0
+    private var lastStepAtMs = 0L
+
+    /** Records one step; false when the budget is exhausted. */
+    @Synchronized
+    fun tryStep(nowMs: Long): Boolean {
+        if (lastStepAtMs != 0L && nowMs - lastStepAtMs > resetGapMs) {
+            steps = 0
+        }
+        lastStepAtMs = nowMs
+        if (steps >= maxSteps) return false
+        steps++
+        return true
+    }
+
+    @Synchronized
+    fun stepsUsed(): Int = steps
+
+    @Synchronized
+    fun reset() {
+        steps = 0
+        lastStepAtMs = 0L
+    }
+}
+
+/**
+ * Stuck-loop detector: two consecutive actions that leave the screen
+ * hash identical mean the strategy is not working.
+ */
+class StuckLoopDetector {
+    private var lastHash: String? = null
+    private var identicalStreak = 0
+
+    /** Feed the post-action hash; true when stuck (2 identical). */
+    @Synchronized
+    fun record(hash: String): Boolean {
+        identicalStreak = if (hash == lastHash) {
+            identicalStreak + 1
+        } else {
+            1
+        }
+        lastHash = hash
+        return identicalStreak >= 2
+    }
+
+    @Synchronized
+    fun reset() {
+        lastHash = null
+        identicalStreak = 0
+    }
+
+    companion object {
+        const val STUCK_HINT =
+            " | STUCK: the screen did not change after repeated " +
+                "actions. Try a different strategy: scroll, " +
+                "see_screen to look visually, or tap_coordinates " +
+                "on the exact spot. Do not repeat the same tap."
+    }
+}

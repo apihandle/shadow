@@ -34,6 +34,8 @@ class ShadowApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         ShadowAccessibilityService.killSwitchCallback = {
+            // Double Volume-Down: emergency stop + disconnect.
+            container.toolExecutor.emergencyStop()
             container.geminiLiveClient.disconnect()
         }
     }
@@ -81,6 +83,11 @@ class AppContainer(application: ShadowApplication) {
         applicationScope.launch {
             preferencesStore.preferences.collect { prefs ->
                 safetyStrictMode = prefs.safetyStrictMode
+                ShadowAccessibilityService.instance
+                    ?.cursorOverlayManager?.setTheme(
+                        com.shadow.agent.overlay.CursorTheme
+                            .fromName(prefs.cursorTheme)
+                    )
             }
         }
     }
@@ -97,6 +104,9 @@ class AppContainer(application: ShadowApplication) {
             },
             onConfirmationNeeded = { text ->
                 geminiLiveClient.showConfirmation(text)
+            },
+            onScreenImage = { jpeg ->
+                geminiLiveClient.sendScreenImage(jpeg)
             }
         )
     }
@@ -106,7 +116,8 @@ class AppContainer(application: ShadowApplication) {
         GeminiLiveClient(
             scope = applicationScope,
             audioEngine = audioEngine,
-            toolExecutor = { call -> toolExecutor.execute(call) }
+            toolExecutor = { call -> toolExecutor.execute(call) },
+            onEmergencyStop = { toolExecutor.emergencyStop() }
         )
     }
 

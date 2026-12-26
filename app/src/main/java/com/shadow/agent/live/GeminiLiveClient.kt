@@ -47,7 +47,9 @@ data class ChatMessage(
 class GeminiLiveClient(
     private val scope: CoroutineScope,
     private val audioEngine: AudioEngine,
-    private val toolExecutor: suspend (ToolCall) -> ToolOutcome
+    private val toolExecutor: suspend (ToolCall) -> ToolOutcome,
+    /** Voice barge-in while tools run = emergency stop. */
+    private val onEmergencyStop: () -> Unit = {}
 ) {
 
     private val _connectionState =
@@ -81,6 +83,7 @@ class GeminiLiveClient(
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var setupComplete = false
     private var idleJob: Job? = null
+    private val toolJobs = mutableSetOf<Job>()
     private var setupTimeoutJob: Job? = null
 
     /** Last connect params, so Retry / queued text can reconnect. */
@@ -216,7 +219,25 @@ class GeminiLiveClient(
         }
     }
 
+    /** Streams one see_screen JPEG frame into the Live session. */
+    fun sendScreenImage(jpegBytes: ByteArray): Boolean {
+        if (!setupComplete) return false
+        touchActivity()
+        return webSocket?.send(
+            LiveProtocol.buildImageJson(jpegBytes)
+        ) ?: false
+    }
+
+    /** Cancels queued/running tool actions (emergency stop). */
+    fun cancelActiveTools() {
+        synchronized(toolJobs) {
+            toolJobs.forEach { it.cancel() }
+            toolJobs.clear()
+        }
+    }
+
     fun disconnect(reason: String? = null) {
+        cancelActiveTools()
         stopMic()
         audioEngine.flushPlayback()
         runCatching { webSocket?.close(1000, "client disconnect") }
@@ -404,7 +425,24 @@ class GeminiLiveClient(
                         appendTranscript(ChatRole.SHADOW, event.text)
                     }
                     ServerEvent.Interrupted -> {
-                        // Barge-in: user spoke over Nova.
+                        // Barge-in: user spoke over Nova. If tools
+                        // were running this is an emergency stop:
+                        // cancel queued actions/settle waits and
+                        // confirm visibly.
+                        val hadActiveTools = synchronized(toolJobs) {
+                            toolJobs.any { it.isActive }
+                        }
+                        if (hadActiveTools) {
+                            cancelActiveTools()
+                            onEmergencyStop()
+                            _messages.update { list ->
+                                list + ChatMessage(
+                                    role = ChatRole.SHADOW,
+                                    text = "Theek hai, ruk gaya. " +
+                                        "Batao ab kya karna hai?"
+                                )
+                            }
+                        }
                         audioEngine.flushPlayback()
                         finalizePartial(ChatRole.SHADOW)
                     }
@@ -415,10 +453,18 @@ class GeminiLiveClient(
                     is ServerEvent.ToolCalls -> {
                         touchActivity()
                         event.calls.forEach { call ->
-                            scope.launch(Dispatchers.Default) {
+                            val job = scope.launch(
+                                Dispatchers.Default
+                            ) {
                                 val outcome = runCatching {
                                     toolExecutor(call)
                                 }.getOrElse { error ->
+                                    if (error is
+                                        kotlinx.coroutines
+                                            .CancellationException
+                                    ) {
+                                        throw error
+                                    }
                                     ToolOutcome(
                                         ToolDecision.EXECUTE,
                                         "Tool failed: ${error.message}"
@@ -429,6 +475,12 @@ class GeminiLiveClient(
                                         call, outcome
                                     )
                                 )
+                            }
+                            synchronized(toolJobs) { toolJobs += job }
+                            job.invokeOnCompletion {
+                                synchronized(toolJobs) {
+                                    toolJobs -= job
+                                }
                             }
                         }
                     }

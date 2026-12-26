@@ -2,17 +2,26 @@ package com.shadow.agent.live
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.os.Build
+import android.provider.AlarmClock
 import android.provider.Settings
 import com.shadow.agent.accessibility.ExecutionResult
 import com.shadow.agent.accessibility.ScreenSnapshot
 import com.shadow.agent.accessibility.ShadowAccessibilityService
+import com.shadow.agent.accessibility.AgentLogic
+import com.shadow.agent.accessibility.AppLauncherResolver
 import com.shadow.agent.accessibility.ScreenLogic
 import com.shadow.agent.accessibility.ScrollLogic
+import com.shadow.agent.accessibility.StepBudget
+import com.shadow.agent.accessibility.StuckLoopDetector
 import android.app.SearchManager
 import android.net.Uri
 import com.shadow.agent.accessibility.UiElement
 import com.shadow.agent.safety.AgentActionType
 import com.shadow.agent.safety.PlannedAction
+import com.shadow.agent.safety.RiskLevel
 import com.shadow.agent.safety.SafetyGate
 import com.shadow.agent.study.StudyProfile
 import com.shadow.agent.study.StudyProfileStore
@@ -36,8 +45,35 @@ class ToolExecutor(
     private val safetyGate: SafetyGate,
     private val strictMode: () -> Boolean,
     private val onAccessibilityNeeded: () -> Unit,
-    private val onConfirmationNeeded: (String) -> Unit
+    private val onConfirmationNeeded: (String) -> Unit,
+    /** Streams a see_screen JPEG into the Live session. */
+    private val onScreenImage: (ByteArray) -> Unit = {}
 ) {
+
+    /** v1.5.0 guards: 12-step budget + stuck-loop detector. */
+    private val stepBudget = StepBudget()
+    private val stuckDetector = StuckLoopDetector()
+
+    @Volatile
+    private var emergencyStoppedAtMs = 0L
+
+    /**
+     * Emergency stop (double Volume-Down / voice barge-in): the
+     * next tool call is refused and guards reset. In-flight work
+     * is cancelled by the Live client cancelling its tool jobs.
+     */
+    fun emergencyStop() {
+        emergencyStoppedAtMs = System.currentTimeMillis()
+        stepBudget.reset()
+        stuckDetector.reset()
+    }
+
+    /** Fresh user request: reset budget/loop guards. */
+    fun resetGuards() {
+        emergencyStoppedAtMs = 0L
+        stepBudget.reset()
+        stuckDetector.reset()
+    }
 
     /** Nova Study Mode profile store (save_study_profile tool). */
     private val studyProfileStore: StudyProfileStore by lazy {
@@ -58,8 +94,60 @@ class ToolExecutor(
         return outcome
     }
 
-    suspend fun execute(call: ToolCall): ToolOutcome =
-        logged(call, executeInternal(call))
+    suspend fun execute(call: ToolCall): ToolOutcome {
+        // Refuse tool calls still queued from the stopped turn
+        // (5 s window); a later fresh request runs normally.
+        if (emergencyStoppedAtMs != 0L &&
+            System.currentTimeMillis() - emergencyStoppedAtMs < 5_000L
+        ) {
+            emergencyStoppedAtMs = 0L
+            return logged(
+                call,
+                ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "Stopped by the user (emergency stop). " +
+                        "Do not continue the previous task."
+                )
+            )
+        }
+        val guarded = call.name !in UNGUARDED_TOOLS
+        if (guarded &&
+            !stepBudget.tryStep(System.currentTimeMillis())
+        ) {
+            return logged(
+                call,
+                ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "Step budget reached (max " +
+                        "${AgentLogic.MAX_STEPS_PER_REQUEST} tool " +
+                        "steps for this request). Stop here, tell " +
+                        "the user what was done and what remains, " +
+                        "and wait for their next instruction."
+                )
+            )
+        }
+        val outcome = executeInternal(call)
+        val withHint = if (guarded && call.name in SCREEN_TOOLS) {
+            val service = ShadowAccessibilityService.instance
+            val hash = service?.captureSnapshot()?.let { snap ->
+                ScrollLogic.contentHash(
+                    snap.packageName,
+                    snap.elements.map { it.toRawNode() }
+                )
+            }
+            if (hash != null && stuckDetector.record(hash)) {
+                outcome.copy(
+                    result = outcome.result +
+                        StuckLoopDetector.STUCK_HINT
+                )
+            } else {
+                outcome
+            }
+        } else {
+            outcome
+        }
+        return logged(call, withHint)
+    }
 
     private suspend fun executeInternal(call: ToolCall): ToolOutcome {
         val planned = LiveProtocol.plannedActionFor(call)
@@ -76,6 +164,40 @@ class ToolExecutor(
         if (call.name == "save_study_profile") {
             return saveStudyProfile(call)
         }
+        // Native shortcuts: no accessibility needed for flashlight,
+        // volume, alarm, timer, URL (global actions check inside).
+        // Still SafetyGate-validated before anything runs.
+        if (call.name in NATIVE_TOOLS) {
+            val service0 = ShadowAccessibilityService.instance
+            val snap0 = service0?.captureSnapshot()
+            val verdict0 = safetyGate.evaluate(
+                action = planned,
+                target = null,
+                packageName = snap0?.packageName.orEmpty(),
+                screenText = snap0?.compactPromptText.orEmpty(),
+                strictMode = strictMode()
+            )
+            val decision0 = LiveProtocol.decideTool(
+                call, verdict0, accessibilityAvailable = true
+            )
+            if (decision0.decision == ToolDecision.BLOCKED ||
+                decision0.decision ==
+                ToolDecision.NEEDS_CONFIRMATION
+            ) {
+                if (decision0.decision ==
+                    ToolDecision.NEEDS_CONFIRMATION
+                ) {
+                    onConfirmationNeeded(verdict0.reason)
+                }
+                return decision0
+            }
+        }
+        when (call.name) {
+            "system_action" -> return systemAction(call)
+            "set_alarm" -> return setAlarm(call)
+            "set_timer" -> return setTimer(call)
+            "open_url" -> return openUrl(call)
+        }
 
         val service = ShadowAccessibilityService.instance
         if (service == null) {
@@ -85,13 +207,18 @@ class ToolExecutor(
 
         if (call.name == "get_screen_elements") {
             val snap = service.captureSnapshot()
+            service.rememberSnapshot(snap)
             return ToolOutcome(
                 ToolDecision.EXECUTE,
-                "Screen elements: " + ScreenLogic.snapshotJson(
-                    snap.packageName,
-                    snap.elements.map { it.toRawNode() }
-                )
+                "Screen elements (tap by index): " +
+                    ScreenLogic.snapshotJson(
+                        snap.packageName,
+                        snap.elements.map { it.toRawNode() }
+                    )
             )
+        }
+        if (call.name == "see_screen") {
+            return seeScreen(service)
         }
 
         val snapshot = service.captureSnapshot()
@@ -167,17 +294,67 @@ class ToolExecutor(
             )
         }
 
-        // Autonomous paths with reliable tap/type/submit pipelines.
-        val special: Boolean? = when (call.name) {
-            "tap_element" -> target?.let {
-                service.actionExecutor.tapElement(
-                    it, snapshot.elements.map { e -> e.toRawNode() }
+        if (call.name == "open_app") {
+            return openApp(call, service)
+        }
+        if (call.name == "tap_coordinates") {
+            val x = AgentLogic.parseNorm(call.args["x_norm"])
+            val y = AgentLogic.parseNorm(call.args["y_norm"])
+            if (x == null || y == null) {
+                return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "tap_coordinates needs x_norm and y_norm " +
+                        "in 0..1000."
                 )
             }
+            val done = service.actionExecutor.tapCoordinates(x, y)
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                (if (done) "Done: tapped ($x, $y)"
+                else "Failed: tap ($x, $y)") + screenSuffix(service)
+            )
+        }
+        if (call.name == "swipe_gesture") {
+            val x1 = AgentLogic.parseNorm(call.args["x1"])
+            val y1 = AgentLogic.parseNorm(call.args["y1"])
+            val x2 = AgentLogic.parseNorm(call.args["x2"])
+            val y2 = AgentLogic.parseNorm(call.args["y2"])
+            if (x1 == null || y1 == null || x2 == null || y2 == null) {
+                return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "swipe_gesture needs x1,y1,x2,y2 in 0..1000."
+                )
+            }
+            val duration = call.args["durationMs"]
+                ?.toDoubleOrNull()?.toLong() ?: 350L
+            val done = service.actionExecutor.swipeGesture(
+                x1, y1, x2, y2, duration
+            )
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                (if (done) "Done: swiped" else "Failed: swipe") +
+                    screenSuffix(service)
+            )
+        }
+
+        // Autonomous paths with reliable tap/type/submit pipelines.
+        val special: Boolean? = when (call.name) {
+            "tap_element" -> service.actionExecutor.tapIndexed(
+                index = AgentLogic.parseIndex(call.args["index"]),
+                query = call.args["text_or_id"]
+                    ?: call.args["query"]
+            )
+            "long_press" -> service.actionExecutor.tapIndexed(
+                index = AgentLogic.parseIndex(call.args["index"]),
+                query = call.args["query"]
+                    ?: call.args["text_or_id"],
+                longPress = true
+            )
             "type_text" -> service.actionExecutor.typeTextAdvanced(
                 text = call.args["text"].orEmpty(),
                 targetHint = call.args["target"],
-                submit = LiveProtocol.submitArg(call)
+                submit = LiveProtocol.submitArg(call),
+                index = AgentLogic.parseIndex(call.args["index"])
             )
             "press_enter" -> service.actionExecutor.pressEnter()
             else -> null
@@ -229,25 +406,69 @@ class ToolExecutor(
         call: ToolCall,
         snapshot: ScreenSnapshot
     ): Pair<PlannedAction, UiElement?>? = when (planned.type) {
-        AgentActionType.TAP -> {
-            if (call.name == "press_enter") {
-                planned to snapshot.elements.firstOrNull {
-                    it.isEditable && it.isFocused
+        AgentActionType.TAP, AgentActionType.LONG_PRESS -> {
+            when (call.name) {
+                "press_enter" -> planned to
+                    snapshot.elements.firstOrNull {
+                        it.isEditable && it.isFocused
+                    }
+                "tap_coordinates" -> planned to null
+                else -> {
+                    val service = ShadowAccessibilityService.instance
+                    val raw = snapshot.elements.map { it.toRawNode() }
+                    val indexed = service?.let {
+                        AgentLogic.resolveIndexedOrQuery(
+                            it.indexedCache, raw,
+                            AgentLogic.parseIndex(call.args["index"]),
+                            call.args["text_or_id"]
+                                ?: call.args["query"]
+                        )
+                    }
+                    // SafetyGate needs the real element when it is
+                    // on the fresh screen (password check etc.).
+                    val element = indexed?.let {
+                        snapshot.elementById(it.index)
+                    }
+                    if (indexed == null) {
+                        null
+                    } else {
+                        planned.copy(
+                            targetId = indexed.index
+                        ) to element
+                    }
                 }
-            } else {
-                val query = call.args["text_or_id"].orEmpty().trim()
-                val raw = snapshot.elements.map { it.toRawNode() }
-                val match = ScreenLogic.matchTapTarget(raw, query)
-                val element = match?.let { snapshot.elementById(it.id) }
-                element?.let { planned.copy(targetId = it.id) to it }
             }
         }
         AgentActionType.TYPE -> {
             val raw = snapshot.elements.map { it.toRawNode() }
+            val index = AgentLogic.parseIndex(call.args["index"])
+            val indexedEditable = index?.let { idx ->
+                snapshot.elementById(idx)?.takeIf { it.isEditable }
+            }
             val match = ScreenLogic.matchEditable(
                 raw, call.args["target"]
             )
-            val editable = match?.let { snapshot.elementById(it.id) }
+            val cachedEditable = index?.let { idx ->
+                ShadowAccessibilityService.instance?.indexedCache
+                    ?.resolve(idx)?.takeIf { it.isEditable }
+            }?.let { cached ->
+                UiElement(
+                    id = cached.index, className = "EditText",
+                    text = "", contentDesc = cached.label,
+                    bounds = android.graphics.Rect(
+                        cached.boundsLeft, cached.boundsTop,
+                        cached.boundsRight, cached.boundsBottom
+                    ),
+                    centerX = cached.centerX,
+                    centerY = cached.centerY,
+                    isClickable = cached.isClickable,
+                    isEditable = true, isScrollable = false,
+                    isCheckable = false,
+                    isPassword = cached.isPassword
+                )
+            }
+            val editable = indexedEditable ?: cachedEditable
+                ?: match?.let { snapshot.elementById(it.id) }
             editable?.let { planned.copy(targetId = it.id) to it }
         }
         else -> planned to null
@@ -326,7 +547,9 @@ class ToolExecutor(
                 runCatching { service.actionExecutor.waitForSettle() }
                     .getOrNull()
             } ?: return ""
-        return " | Screen now: " + ScreenLogic.snapshotJson(
+        service.rememberSnapshot(snap)
+        return " | Screen now (tap by index): " +
+            ScreenLogic.snapshotJson(
             snap.packageName, snap.elements.map { it.toRawNode() }
         )
     }
@@ -367,12 +590,250 @@ class ToolExecutor(
         }
     }
 
+
+    /** see_screen: privacy guard, screenshot, stream to Live. */
+    private suspend fun seeScreen(
+        service: ShadowAccessibilityService
+    ): ToolOutcome {
+        if (Build.VERSION.SDK_INT < 30) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "see_screen needs Android 11 or newer; this phone " +
+                    "is older. Use get_screen_elements instead."
+            )
+        }
+        val snap = service.captureSnapshot()
+        val raw = snap.elements.map { it.toRawNode() }
+        val gateVerdict = safetyGate.evaluate(
+            action = PlannedAction(
+                AgentActionType.WAIT, text = "see screen"
+            ),
+            target = snap.elements.firstOrNull {
+                it.isEditable && it.isFocused
+            },
+            packageName = snap.packageName,
+            screenText = snap.compactPromptText,
+            strictMode = strictMode()
+        )
+        if (gateVerdict.level == RiskLevel.BLOCKED ||
+            AgentLogic.screenshotBlocked(snap.packageName, raw)
+        ) {
+            return ToolOutcome(
+                ToolDecision.BLOCKED,
+                AgentLogic.SCREENSHOT_BLOCKED_MESSAGE +
+                    ": password/OTP field or banking/UPI/payment " +
+                    "app is on screen. Do not retry see_screen here."
+            )
+        }
+        val jpeg = service.takeScreenshotJpeg()
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Screenshot failed. Use get_screen_elements, or " +
+                    "scroll and try see_screen again."
+            )
+        onScreenImage(jpeg)
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "Screenshot sent (${jpeg.size} bytes JPEG). Read it " +
+                "visually, then act with tap_element index if an " +
+                "element matches, else tap_coordinates (0..1000)."
+        )
+    }
+
+    /** Fuzzy open_app with candidate names on close ties. */
+    private suspend fun openApp(
+        call: ToolCall,
+        service: ShadowAccessibilityService
+    ): ToolOutcome {
+        val name = call.args["app_name"].orEmpty()
+        val resolver = AppLauncherResolver(appContext)
+        val candidates = resolver.candidates(name)
+        return when {
+            candidates.isEmpty() -> ToolOutcome(
+                ToolDecision.EXECUTE,
+                "No installed app matches \"$name\". " +
+                    "Ask the user for the exact app name."
+            )
+            candidates.size > 1 -> ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Multiple close matches for \"$name\": " +
+                    candidates.joinToString(", ") { it.label } +
+                    ". Pick the right one with open_app again " +
+                    "using its exact name, or ask the user."
+            )
+            resolver.launch(candidates.first()) -> ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Done: opened ${candidates.first().label}" +
+                    screenSuffix(service)
+            )
+            else -> ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Failed: could not open ${candidates.first().label}"
+            )
+        }
+    }
+
+    /** Native system shortcuts (flashlight/volume/global). */
+    private fun systemAction(call: ToolCall): ToolOutcome {
+        val action = AgentLogic.parseSystemAction(call.args["action"])
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Unknown system_action. Use: " +
+                    AgentLogic.SYSTEM_ACTIONS.joinToString(", ")
+            )
+        val done = when (action) {
+            "flashlight_on", "flashlight_off" -> setTorch(
+                action == "flashlight_on"
+            )
+            "volume_up", "volume_down", "mute" -> adjustVolume(action)
+            else -> ShadowAccessibilityService.instance
+                ?.actionExecutor?.globalSystemAction(action)
+                ?: run {
+                    onAccessibilityNeeded()
+                    false
+                }
+        }
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (done) {
+                "Done: $action"
+            } else if (action == "lock_screen" &&
+                Build.VERSION.SDK_INT < 28
+            ) {
+                "lock_screen needs Android 9 or newer."
+            } else {
+                "Failed: $action (accessibility may be off, or " +
+                    "the device refused)"
+            }
+        )
+    }
+
+    private fun setTorch(on: Boolean): Boolean = runCatching {
+        val manager = appContext.getSystemService(
+            Context.CAMERA_SERVICE
+        ) as CameraManager
+        val cameraId = manager.cameraIdList.firstOrNull { id ->
+            manager.getCameraCharacteristics(id).get(
+                android.hardware.camera2.CameraCharacteristics
+                    .FLASH_INFO_AVAILABLE
+            ) == true
+        } ?: return false
+        manager.setTorchMode(cameraId, on)
+        true
+    }.getOrDefault(false)
+
+    private fun adjustVolume(action: String): Boolean = runCatching {
+        val audio = appContext.getSystemService(
+            Context.AUDIO_SERVICE
+        ) as AudioManager
+        when (action) {
+            "volume_up" -> audio.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_RAISE,
+                AudioManager.FLAG_SHOW_UI
+            )
+            "volume_down" -> audio.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI
+            )
+            else -> audio.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_MUTE,
+                AudioManager.FLAG_SHOW_UI
+            )
+        }
+        true
+    }.getOrDefault(false)
+
+    private fun setAlarm(call: ToolCall): ToolOutcome {
+        val time = AgentLogic.validAlarm(
+            call.args["hour"], call.args["minute"]
+        ) ?: return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "set_alarm needs hour 0..23 and minute 0..59."
+        )
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM)
+            .putExtra(AlarmClock.EXTRA_HOUR, time.first)
+            .putExtra(AlarmClock.EXTRA_MINUTES, time.second)
+            .putExtra(
+                AlarmClock.EXTRA_MESSAGE,
+                call.args["label"].orEmpty()
+            )
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            appContext.startActivity(intent)
+            ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Done: alarm set for " +
+                    "%02d:%02d".format(time.first, time.second) +
+                    " (clock app opened to confirm)"
+            )
+        }.getOrElse {
+            ToolOutcome(
+                ToolDecision.EXECUTE, "No clock app found for alarm."
+            )
+        }
+    }
+
+    private fun setTimer(call: ToolCall): ToolOutcome {
+        val seconds = AgentLogic.validTimerSeconds(
+            call.args["seconds"]
+        ) ?: return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "set_timer needs seconds between 1 and 86400."
+        )
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER)
+            .putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            .putExtra(
+                AlarmClock.EXTRA_MESSAGE,
+                call.args["label"].orEmpty()
+            )
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            appContext.startActivity(intent)
+            ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Done: timer set for $seconds seconds " +
+                    "(clock app opened to confirm)"
+            )
+        }.getOrElse {
+            ToolOutcome(
+                ToolDecision.EXECUTE, "No clock app found for timer."
+            )
+        }
+    }
+
+    private fun openUrl(call: ToolCall): ToolOutcome {
+        val url = AgentLogic.validHttpUrl(call.args["url"])
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "open_url only opens verified http/https URLs."
+            )
+        return runCatching {
+            appContext.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            ToolOutcome(ToolDecision.EXECUTE, "Done: opened $url")
+        }.getOrElse {
+            ToolOutcome(
+                ToolDecision.EXECUTE, "Could not open $url"
+            )
+        }
+    }
+
     private fun describe(call: ToolCall): String = when (call.name) {
         "open_app" -> "opened ${call.args["app_name"].orEmpty()}"
         "go_home" -> "went to the home screen"
         "go_back" -> "went back"
         "scroll" -> "scrolled ${call.args["direction"].orEmpty()}"
-        "tap_element" -> "tapped ${call.args["text_or_id"].orEmpty()}"
+        "tap_element" -> "tapped " + (
+            call.args["text_or_id"] ?: call.args["query"]
+                ?: ("[" + call.args["index"].orEmpty() + "]")
+            )
         "type_text" -> if (LiveProtocol.submitArg(call)) {
             "typed and submitted: ${call.args["text"].orEmpty()}"
         } else {
@@ -384,9 +845,33 @@ class ToolExecutor(
         "web_search" -> "web searched ${call.args["query"].orEmpty()}"
         "get_screen_elements" -> "inspected the screen"
         "save_study_profile" -> "saved the study profile"
+        "see_screen" -> "looked at the screen"
+        "tap_coordinates" -> "tapped coordinates"
+        "long_press" -> "long-pressed the element"
+        "swipe_gesture" -> "swiped"
+        "system_action" -> "did ${call.args["action"].orEmpty()}"
+        "set_alarm" -> "set the alarm"
+        "set_timer" -> "set the timer"
+        "open_url" -> "opened the URL"
         else -> call.name
     }
 }
 
 
 private val SNAPSHOT_TOOLS = setOf("open_app", "scroll", "go_home", "go_back")
+
+/** Not counted against the step budget (read-only / local). */
+private val NATIVE_TOOLS = setOf(
+    "system_action", "set_alarm", "set_timer", "open_url"
+)
+
+private val UNGUARDED_TOOLS = setOf(
+    "get_screen_elements", "save_study_profile"
+)
+
+/** Screen-changing tools watched by the stuck-loop detector. */
+private val SCREEN_TOOLS = setOf(
+    "open_app", "go_home", "go_back", "scroll", "tap_element",
+    "type_text", "press_enter", "scroll_and_find", "web_search",
+    "tap_coordinates", "long_press", "swipe_gesture", "open_url"
+)
