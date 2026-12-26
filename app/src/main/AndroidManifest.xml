@@ -24,7 +24,7 @@
         android:required="false" />
 
     <!--
-        Launcher visibility so Shadow can resolve installed apps by name,
+        Launcher visibility so Nova can resolve installed apps by name,
         using this scoped query instead of broad package access.
     -->
     <queries>

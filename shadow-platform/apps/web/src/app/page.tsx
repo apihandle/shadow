@@ -70,7 +70,7 @@ export default async function HomePage() {
         <div className="hero-copy">
           <Reveal>
             <span className="eyebrow">
-              Local Architecture{release ? ` · v${release.versionName}` : ""}
+              Nova by Dark Shadow · Local Architecture{release ? ` · v${release.versionName}` : ""}
             </span>
             <h1 className="display">Offline AI control for Android.</h1>
             <p className="lede">Zero cloud. Zero root. 100% on-device.</p>
@@ -172,7 +172,7 @@ export default async function HomePage() {
               </p>
               <Sha256Verifier
                 expectedSha256={release?.sha256}
-                expectedLabel={release ? `Shadow v${release.versionName}` : undefined}
+                expectedLabel={release ? `Nova v${release.versionName}` : undefined}
               />
             </TiltCard>
           </Reveal>

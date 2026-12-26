@@ -57,7 +57,7 @@ export default function Shell({ title, children }: { title: string; children: Re
     <div className="shell">
       <aside className="sidebar">
         <Link href="/" className="logo" style={{ marginBottom: 16 }}>
-          <span className="logo-mark" />Shadow Admin
+          <span className="logo-mark" />Nova Admin<span className="logo-by">by Dark Shadow</span>
         </Link>
         <button className="btn" style={{ width: "100%", justifyContent: "space-between", marginBottom: 14 }}
           onClick={() => setPalette(true)}>

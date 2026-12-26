@@ -3,14 +3,15 @@ package com.shadow.agent.ui.splash
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,19 +28,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.shadow.agent.ui.common.ShadowBackdrop
-import com.shadow.agent.ui.theme.ShadowAmber
-import com.shadow.agent.ui.theme.ShadowCoral
-import com.shadow.agent.ui.theme.ShadowTextPrimary
-import com.shadow.agent.ui.theme.ShadowTextSecondary
+import com.shadow.agent.R
+import com.shadow.agent.ui.theme.NovaGold
+import com.shadow.agent.ui.theme.NovaPeach
 import kotlinx.coroutines.delay
 
 /**
- * Polished splash: wide-tracked SHADOW wordmark, Hinglish subtitle and a
- * glowing warm-amber progress bar. Routes after ~900 ms.
+ * Nova splash (v1.4.0): full-bleed artwork, dark gradient scrim at the
+ * bottom, NOVA wordmark, "by Dark Shadow" credit and an animated
+ * loading bar. Routes after ~900 ms.
+ *
+ * NOTE: `R.drawable.nova_splash` is supplied separately (the parent
+ * uploads the jpg into res/drawable). This file compiles once that
+ * resource exists; no binary is created here.
  */
 @Composable
 fun SplashScreen(onFinished: () -> Unit) {
@@ -54,34 +60,57 @@ fun SplashScreen(onFinished: () -> Unit) {
         delay(900)
         onFinished()
     }
-    ShadowBackdrop {
-        Column(
+    Box(modifier = Modifier.fillMaxSize()) {
+        Image(
+            painter = painterResource(R.drawable.nova_splash),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+        // Dark gradient scrim so the bottom text stays readable on
+        // any artwork.
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 40.dp),
-            verticalArrangement = Arrangement.Center,
+                .background(
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.45f to Color.Transparent,
+                            0.75f to Color.Black.copy(alpha = 0.55f),
+                            1f to Color.Black.copy(alpha = 0.85f)
+                        )
+                    )
+                )
+        )
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 40.dp, vertical = 44.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "S H A D O W",
-                color = ShadowTextPrimary,
-                fontSize = 34.sp,
+                text = "NOVA",
+                color = Color.White,
+                fontSize = 40.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 6.sp
+                letterSpacing = 10.sp
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
-                text = "Ek second... load ho raha hai",
-                color = ShadowTextSecondary,
-                fontSize = 15.sp
+                text = "by Dark Shadow",
+                color = Color.White.copy(alpha = 0.75f),
+                fontSize = 14.sp,
+                letterSpacing = 1.sp
             )
-            Spacer(Modifier.height(36.dp))
+            Spacer(Modifier.height(28.dp))
             Box(
                 modifier = Modifier
                     .width(220.dp)
                     .height(5.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(Color.White.copy(alpha = 0.08f))
+                    .background(Color.White.copy(alpha = 0.18f))
             ) {
                 Box(
                     modifier = Modifier
@@ -91,11 +120,17 @@ fun SplashScreen(onFinished: () -> Unit) {
                         .clip(RoundedCornerShape(50))
                         .background(
                             Brush.horizontalGradient(
-                                listOf(ShadowCoral, ShadowAmber)
+                                listOf(NovaPeach, NovaGold)
                             )
                         )
                 )
             }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "Ek second... load ho raha hai",
+                color = Color.White.copy(alpha = 0.85f),
+                fontSize = 14.sp
+            )
         }
     }
 }

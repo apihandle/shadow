@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import com.shadow.agent.study.StudyProfile
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -88,11 +89,37 @@ class GeminiLiveClient(
     @Volatile private var lastVoice: String = LiveProtocol.DEFAULT_VOICE
     @Volatile private var speechConfigFallbackTried = false
 
+    /** Current mode for the next setup; see [reconnectWithMode]. */
+    @Volatile private var studyMode: Boolean = false
+    @Volatile private var studyProfile: StudyProfile? = null
+
+    /** True while the Live session is (or will connect) in Study Mode. */
+    val isStudyMode: Boolean get() = studyMode
+
+    /** Profile the current/next setup was built with, if any. */
+    val currentStudyProfile: StudyProfile? get() = studyProfile
+
     /** Texts typed before setupComplete; flushed on setup. */
     private val pendingTexts = PendingTextQueue()
     private val lastActivityAtMs = AtomicLong(0L)
 
+    /** Connects in the current mode (normal unless set otherwise). */
     fun connect(apiKey: String, model: String, voiceName: String) {
+        connect(apiKey, model, voiceName, studyMode, studyProfile)
+    }
+
+    /**
+     * Connects with an explicit mode/profile. No-op while already
+     * connected/connecting — use [reconnectWithMode] to switch the
+     * instruction on a live session.
+     */
+    fun connect(
+        apiKey: String,
+        model: String,
+        voiceName: String,
+        studyMode: Boolean,
+        profile: StudyProfile?
+    ) {
         if (_connectionState.value == ConnectionState.CONNECTED ||
             _connectionState.value == ConnectionState.CONNECTING
         ) return
@@ -104,6 +131,33 @@ class GeminiLiveClient(
         lastApiKey = apiKey.trim()
         lastModel = model
         lastVoice = LiveProtocol.sanitizeVoice(voiceName)
+        this.studyMode = studyMode
+        studyProfile = profile
+        speechConfigFallbackTried = false
+        openSocket(includeSpeechConfig = true)
+    }
+
+    /**
+     * Switches normal <-> Study Mode (or to a new profile) cleanly:
+     * stores the mode, disconnects the live socket if any, and
+     * reconnects with the last key/model/voice so setup carries the
+     * new system instruction. While disconnected (or with no saved
+     * key yet) it only stores the mode for the next [connect] — it
+     * never connects on its own. Same mode+profile while
+     * connected/connecting is a no-op. Mic stops on disconnect;
+     * queued texts survive and flush after the new setup.
+     */
+    fun reconnectWithMode(studyMode: Boolean, profile: StudyProfile?) {
+        val unchanged = studyMode == this.studyMode &&
+            profile == studyProfile
+        this.studyMode = studyMode
+        studyProfile = profile
+        val state = _connectionState.value
+        if (state != ConnectionState.CONNECTED &&
+            state != ConnectionState.CONNECTING
+        ) return
+        if (unchanged || lastApiKey.isNullOrBlank()) return
+        disconnect()
         speechConfigFallbackTried = false
         openSocket(includeSpeechConfig = true)
     }
@@ -132,7 +186,10 @@ class GeminiLiveClient(
             .build()
         webSocket = httpClient.newWebSocket(
             request,
-            Listener(lastModel, lastVoice, includeSpeechConfig)
+            Listener(
+                lastModel, lastVoice, includeSpeechConfig,
+                studyMode, studyProfile
+            )
         )
         startSetupTimeout()
     }
@@ -230,7 +287,7 @@ class GeminiLiveClient(
 
     fun reportMicPermissionDenied() {
         _errorMessage.value =
-            "Microphone permission denied. Allow it to talk to Shadow, " +
+            "Microphone permission denied. Allow it to talk to Nova, " +
                 "or type instead."
     }
 
@@ -291,13 +348,17 @@ class GeminiLiveClient(
     private inner class Listener(
         private val model: String,
         private val voiceName: String,
-        private val includeSpeechConfig: Boolean
+        private val includeSpeechConfig: Boolean,
+        private val listenerStudyMode: Boolean,
+        private val listenerProfile: StudyProfile?
     ) : WebSocketListener() {
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
             webSocket.send(
                 LiveProtocol.buildSetupJson(
-                    model, voiceName, includeSpeechConfig
+                    model, voiceName, includeSpeechConfig,
+                    studyMode = listenerStudyMode,
+                    profile = listenerProfile
                 )
             )
         }
@@ -343,7 +404,7 @@ class GeminiLiveClient(
                         appendTranscript(ChatRole.SHADOW, event.text)
                     }
                     ServerEvent.Interrupted -> {
-                        // Barge-in: user spoke over Shadow.
+                        // Barge-in: user spoke over Nova.
                         audioEngine.flushPlayback()
                         finalizePartial(ChatRole.SHADOW)
                     }

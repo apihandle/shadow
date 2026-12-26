@@ -20,14 +20,24 @@ import com.shadow.agent.ui.home.HomeScreen
 import com.shadow.agent.ui.onboarding.OnboardingScreen
 import com.shadow.agent.ui.settings.SettingsScreen
 import com.shadow.agent.ui.splash.SplashScreen
-import com.shadow.agent.ui.theme.ShadowBackground
+import com.shadow.agent.ui.study.StudyScreen
+import com.shadow.agent.ui.theme.AppearanceMode
+import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowTheme
+import com.shadow.agent.ui.theme.ThemeLogic
 
-private enum class RootScreen { SPLASH, ONBOARDING, HOME, SETTINGS }
+private enum class RootScreen { SPLASH, ONBOARDING, HOME, SETTINGS, STUDY }
 
 /**
- * Single-activity Compose host (v1.2.0): Splash -> smart routing ->
- * Onboarding (first launch) or Home; Settings overlays Home.
+ * Single-activity Compose host (v1.4.0): Splash -> smart routing ->
+ * Onboarding (first launch) or Home; Settings and Study Mode overlay
+ * Home. Appearance (Light default / Dark) is persisted and applied to
+ * Home and Study.
+ *
+ * Onboarding and Settings still use the existing dark-styled colors
+ * internally, so those two screens are pinned to the dark appearance
+ * here; otherwise the light default would render their white text on
+ * the light gradient. Recoloring them is a separate follow-up.
  */
 class MainActivity : ComponentActivity() {
 
@@ -38,9 +48,7 @@ class MainActivity : ComponentActivity() {
         // 6h-throttled, non-blocking, silent offline.
         container.appUpdateManager.autoCheckOnLaunch()
         setContent {
-            ShadowTheme {
-                ShadowRoot(container = container)
-            }
+            ShadowRoot(container = container)
         }
     }
 }
@@ -51,38 +59,66 @@ private fun ShadowRoot(container: AppContainer) {
         .collectAsState(initial = null)
     var screen by remember { mutableStateOf(RootScreen.SPLASH) }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ShadowBackground)
-    ) {
-        when (screen) {
-            RootScreen.SPLASH -> SplashScreen(
-                onFinished = {
-                    screen = when (
-                        OnboardingLogic.launchRoute(
-                            preferences?.onboardingCompleted ?: false
-                        )
-                    ) {
-                        LaunchRoute.HOME -> RootScreen.HOME
-                        LaunchRoute.ONBOARDING_API_KEY ->
-                            RootScreen.ONBOARDING
+    val appearance = when (screen) {
+        RootScreen.ONBOARDING, RootScreen.SETTINGS ->
+            AppearanceMode.DARK
+        else -> preferences?.appearanceMode ?: ThemeLogic.DEFAULT
+    }
+
+    ShadowTheme(appearance = appearance) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(LocalShadowPalette.current.backgroundStart)
+        ) {
+            when (screen) {
+                RootScreen.SPLASH -> SplashScreen(
+                    onFinished = {
+                        screen = when (
+                            OnboardingLogic.launchRoute(
+                                preferences?.onboardingCompleted ?: false
+                            )
+                        ) {
+                            LaunchRoute.HOME -> RootScreen.HOME
+                            LaunchRoute.ONBOARDING_API_KEY ->
+                                RootScreen.ONBOARDING
+                        }
                     }
-                }
-            )
-            RootScreen.ONBOARDING -> OnboardingScreen(
-                container = container,
-                onFinished = { screen = RootScreen.HOME }
-            )
-            RootScreen.HOME -> HomeScreen(
-                container = container,
-                onOpenSettings = { screen = RootScreen.SETTINGS },
-                onOpenApiKeySettings = { screen = RootScreen.SETTINGS }
-            )
-            RootScreen.SETTINGS -> SettingsScreen(
-                container = container,
-                onBack = { screen = RootScreen.HOME }
-            )
+                )
+                RootScreen.ONBOARDING -> OnboardingScreen(
+                    container = container,
+                    onFinished = { screen = RootScreen.HOME }
+                )
+                RootScreen.HOME -> HomeScreen(
+                    container = container,
+                    onOpenSettings = { screen = RootScreen.SETTINGS },
+                    onOpenApiKeySettings = {
+                        screen = RootScreen.SETTINGS
+                    },
+                    onOpenStudy = { screen = RootScreen.STUDY }
+                )
+                RootScreen.SETTINGS -> SettingsScreen(
+                    container = container,
+                    onBack = {
+                        // Settings can be reached from Study Mode
+                        // (Add API Key); going Home restores normal.
+                        val client = container.geminiLiveClient
+                        if (client.isStudyMode) {
+                            client.reconnectWithMode(
+                                false, client.currentStudyProfile
+                            )
+                        }
+                        screen = RootScreen.HOME
+                    }
+                )
+                RootScreen.STUDY -> StudyScreen(
+                    container = container,
+                    onExit = { screen = RootScreen.HOME },
+                    onOpenApiKeySettings = {
+                        screen = RootScreen.SETTINGS
+                    }
+                )
+            }
         }
     }
 }

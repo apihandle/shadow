@@ -36,7 +36,7 @@ export default function LoginPage() {
 
   return (
     <div className="wrap" style={{ maxWidth: 440, paddingTop: 90 }}>
-      <div className="logo" style={{ marginBottom: 8 }}><span className="logo-mark" />Shadow Admin</div>
+      <div className="logo" style={{ marginBottom: 8 }}><span className="logo-mark" />Nova Admin<span className="logo-by">by Dark Shadow</span></div>
       <p className="small" style={{ marginBottom: 22 }}>
         Super Admin Control Center. Argon2id + mandatory TOTP 2FA + RBAC.
       </p>

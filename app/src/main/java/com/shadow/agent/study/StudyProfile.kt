@@ -1,0 +1,284 @@
+package com.shadow.agent.study
+
+import android.content.Context
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+/**
+ * The user's saved study profile (Nova Study Mode).
+ *
+ * Pure data + pure JSON encode/decode (kotlinx.serialization), so the
+ * round-trip is unit-testable on the JVM with no Android APIs. The
+ * Android side is only [StudyProfileStore] below.
+ */
+@Serializable
+data class StudyProfile(
+    val classOrLevel: String = "",
+    val subjects: List<String> = emptyList(),
+    val currentTopic: String = "",
+    val weakAreas: List<String> = emptyList(),
+    val language: String = ""
+) {
+    /**
+     * Complete enough to start teaching without re-asking: we know the
+     * class/course/exam level, at least one subject (or a current
+     * topic), and the preferred language. Weak areas are optional.
+     */
+    val isComplete: Boolean
+        get() = classOrLevel.isNotBlank() &&
+            (subjects.any { it.isNotBlank() } ||
+                currentTopic.isNotBlank()) &&
+            language.isNotBlank()
+
+    /** Trimmed copy: blank list entries dropped, duplicates removed. */
+    fun normalized(): StudyProfile = copy(
+        classOrLevel = classOrLevel.trim(),
+        subjects = subjects.cleanList(),
+        currentTopic = currentTopic.trim(),
+        weakAreas = weakAreas.cleanList(),
+        language = language.trim()
+    )
+
+    /** One-line human summary for prompts, tool results and Settings. */
+    fun summary(): String {
+        val p = normalized()
+        val parts = mutableListOf<String>()
+        if (p.classOrLevel.isNotBlank()) {
+            parts += "Class/level: ${p.classOrLevel}"
+        }
+        if (p.subjects.isNotEmpty()) {
+            parts += "Subjects: ${p.subjects.joinToString(", ")}"
+        }
+        if (p.currentTopic.isNotBlank()) {
+            parts += "Current topic: ${p.currentTopic}"
+        }
+        if (p.weakAreas.isNotEmpty()) {
+            parts += "Weak areas: ${p.weakAreas.joinToString(", ")}"
+        }
+        if (p.language.isNotBlank()) {
+            parts += "Language: ${p.language}"
+        }
+        return if (parts.isEmpty()) {
+            "no study profile saved yet"
+        } else {
+            parts.joinToString("; ")
+        }
+    }
+
+    /** JSON form of this (normalized) profile. See [decode]. */
+    fun toJson(): String = encode(this)
+
+    companion object {
+        private val json = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        /** Pure JSON encode of the normalized profile. */
+        fun encode(profile: StudyProfile): String =
+            json.encodeToString(
+                StudyProfile.serializer(), profile.normalized()
+            )
+
+        /**
+         * Pure JSON decode. Null, blank or corrupt input decodes to
+         * null (no profile), never throws — a reset/corrupt store
+         * simply means "ask again".
+         */
+        fun decode(text: String?): StudyProfile? {
+            if (text.isNullOrBlank()) return null
+            return runCatching {
+                json.decodeFromString(StudyProfile.serializer(), text)
+                    .normalized()
+            }.getOrNull()
+        }
+
+        /**
+         * Builds a profile from save_study_profile tool args, where
+         * subjects/weakAreas arrive as comma-separated strings.
+         */
+        fun fromToolArgs(args: Map<String, String>): StudyProfile =
+            StudyProfile(
+                classOrLevel = args["classOrLevel"].orEmpty(),
+                subjects = splitList(args["subjects"]),
+                currentTopic = args["currentTopic"].orEmpty(),
+                weakAreas = splitList(args["weakAreas"]),
+                language = args["language"].orEmpty()
+            ).normalized()
+
+        /** "Maths, Science; English" -> [Maths, Science, English]. */
+        fun splitList(value: String?): List<String> =
+            value.orEmpty()
+                .split(',', ';', '\n')
+                .cleanList()
+
+        private fun List<String>.cleanList(): List<String> =
+            map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    }
+}
+
+/**
+ * Persists the [StudyProfile] in SharedPreferences "nova_study",
+ * key "profile_json". All reads/writes go through the pure JSON
+ * codec above.
+ */
+class StudyProfileStore(context: Context) {
+
+    private val prefs = context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** Saves the normalized profile; returns what was stored. */
+    fun save(profile: StudyProfile): StudyProfile {
+        val normalized = profile.normalized()
+        prefs.edit()
+            .putString(KEY_PROFILE_JSON, StudyProfile.encode(normalized))
+            .apply()
+        return normalized
+    }
+
+    /** The saved profile, or null if none / reset / corrupt. */
+    fun load(): StudyProfile? =
+        StudyProfile.decode(prefs.getString(KEY_PROFILE_JSON, null))
+
+    /** Deletes the saved profile; next Study Mode asks afresh. */
+    fun reset() {
+        prefs.edit().remove(KEY_PROFILE_JSON).apply()
+    }
+
+    /** True when a saved profile exists and [StudyProfile.isComplete]. */
+    fun isComplete(): Boolean = load()?.isComplete == true
+
+    companion object {
+        const val PREFS_NAME = "nova_study"
+        const val KEY_PROFILE_JSON = "profile_json"
+    }
+}
+
+/**
+ * System instructions for Nova, normal mode and Study Mode.
+ *
+ * Pure string building (no Android APIs) so prompt switching is
+ * unit-tested. LiveProtocol sends [systemInstruction] in setup.
+ */
+object StudyPrompt {
+
+    private const val IDENTITY =
+        "You are Nova, an AI personal companion and Android assistant " +
+            "built by Dark Shadow, for Vikash. "
+
+    private const val AUTONOMY_RULES =
+        "AUTONOMY RULES: When Accessibility is active, NEVER tell the " +
+            "user to tap a Search icon, button, or text box " +
+            "themselves — do it yourself with tools. Always chain " +
+            "steps autonomously: open_app, then inspect the screen " +
+            "elements returned in the tool result (or call " +
+            "get_screen_elements), then tap_element (e.g. Search), " +
+            "then type_text with submit=true. For any search request " +
+            "(e.g. YouTube par anime search karo) always pass " +
+            "submit=true and verify from the returned screen " +
+            "elements that results actually loaded before " +
+            "confirming. If an element is not visible, call " +
+            "get_screen_elements, scroll, and check again before " +
+            "giving up. Only ask the user when SafetyGate blocks an " +
+            "action (payments, OTP, delete) or no matching element " +
+            "exists after checking and scrolling. Use " +
+            "scroll_and_find to locate off-screen items instead of " +
+            "repeated manual scrolls. For web/global search use " +
+            "web_search; for in-app search open the app, tap its " +
+            "search icon, then type_text with submit=true. Never " +
+            "ask for passwords, OTPs, or PINs, and never attempt " +
+            "payments."
+
+    private const val TEACHER_LOOP =
+        "TEACHER LOOP: Teach like a patient personal teacher, not a " +
+            "lecturer. Ask ONE question at a time, then stop and " +
+            "wait for the user's answer — never ask two questions " +
+            "in one turn and never answer your own question. When " +
+            "the user answers, first evaluate it: say clearly what " +
+            "is right, then what is missing or wrong, in simple " +
+            "words. Then teach the ideal answer framing step by " +
+            "step: how to structure the answer (for example " +
+            "definition or main idea first, then the key points " +
+            "in order, then an example or diagram description " +
+            "where it helps, then a short conclusion), so the " +
+            "user can write it that way in the exam. Keep each " +
+            "spoken turn short and clear, encourage the user, and " +
+            "only then ask the next question, slightly harder or " +
+            "on the next part of the topic. If the user says they " +
+            "do not know, give a small hint and let them try " +
+            "again before explaining. Focus extra questions on " +
+            "the weak areas. When the topic, subjects or weak " +
+            "areas change during the session, call " +
+            "save_study_profile with the updated values."
+
+    /**
+     * The full system instruction for one Live session.
+     *
+     * Normal mode: Nova identity + autonomy rules (plus the saved
+     * study profile as background, if any). Study mode with a
+     * complete profile: teacher loop for that profile. Study mode
+     * with no/incomplete profile: first collect the profile
+     * conversationally, save it via save_study_profile, then teach.
+     */
+    fun systemInstruction(
+        profile: StudyProfile?,
+        studyMode: Boolean
+    ): String {
+        if (!studyMode) {
+            val base = IDENTITY +
+                "Reply in the user's language: natural Hindi, " +
+                "Hinglish, or English. Keep spoken replies short " +
+                "(1-3 sentences). " + AUTONOMY_RULES
+            val known = profile?.takeIf { it.isComplete } ?: return base +
+                " If the user tells you their class/course, " +
+                "subjects, current topic or preferred study " +
+                "language, remember it by calling " +
+                "save_study_profile."
+            return base + " The user's saved study profile: " +
+                known.summary() + ". If they update any of it, " +
+                "call save_study_profile with the new values."
+        }
+
+        if (profile == null || !profile.isComplete) {
+            val known = profile?.takeIf {
+                it.classOrLevel.isNotBlank() ||
+                    it.subjects.isNotEmpty() ||
+                    it.currentTopic.isNotBlank() ||
+                    it.language.isNotBlank()
+            }?.summary()
+            return IDENTITY +
+                "Study Mode is ON and you are now the user's " +
+                "personal teacher. " +
+                (if (known != null) {
+                    "You already know part of the study profile " +
+                        "($known); only ask for what is missing. "
+                } else {
+                    ""
+                }) +
+                "FIRST-TIME SETUP: Before teaching, ask " +
+                "conversationally, one thing at a time in the " +
+                "user's language: (1) their class, course or " +
+                "exam (e.g. Class 10, Class 12 Science, NEET, " +
+                "SSC); (2) which subject and topic they want to " +
+                "study now, and any weak areas; (3) their " +
+                "preferred language — Hindi, Hinglish, or " +
+                "English. As soon as you have the class/course/" +
+                "exam, subject/topic and language, call " +
+                "save_study_profile with classOrLevel, subjects " +
+                "(comma-separated), currentTopic, weakAreas " +
+                "(comma-separated) and language, then start " +
+                "teaching in that language. Do not start the " +
+                "lesson before saving. " + TEACHER_LOOP + " " +
+                AUTONOMY_RULES
+        }
+
+        return IDENTITY +
+            "Study Mode is ON and you are now the user's personal " +
+            "teacher. Teach in the user's preferred language: " +
+            profile.language + " (switch only if they ask). " +
+            "The student's profile: " + profile.summary() + ". " +
+            "Start by greeting them briefly and asking the first " +
+            "question on the current topic (or a subject if no " +
+            "topic is set). " + TEACHER_LOOP + " " + AUTONOMY_RULES
+    }
+}

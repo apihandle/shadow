@@ -48,7 +48,7 @@ export default function CompatibilityChecker({ models }: { models: ModelCatalogI
       </div>
 
       {!supported ? (
-        <div className="empty">Shadow needs Android 7 or newer.</div>
+        <div className="empty">Nova needs Android 7 or newer.</div>
       ) : (
         <div className="grid2" style={{ marginTop: 8 }}>
           <div className="card">

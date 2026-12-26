@@ -83,7 +83,7 @@ class ConfirmationOverlay(context: Context) {
             }
         }
         card.addView(TextView(appContext).apply {
-            text = "Shadow needs your approval"
+            text = "Nova needs your approval"
             setTextColor(COLOR_TEXT)
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD

@@ -5,6 +5,8 @@ import com.shadow.agent.safety.PlannedAction
 import com.shadow.agent.safety.RiskLevel
 import com.shadow.agent.safety.SafetyVerdict
 import com.shadow.agent.safety.ScrollDirection
+import com.shadow.agent.study.StudyProfile
+import com.shadow.agent.study.StudyPrompt
 import java.util.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -59,7 +61,7 @@ data class ToolCall(
     val args: Map<String, String>
 )
 
-/** What Shadow decided to do with a [ToolCall] after SafetyGate. */
+/** What Nova decided to do with a [ToolCall] after SafetyGate. */
 enum class ToolDecision {
     EXECUTE, BLOCKED, NEEDS_CONFIRMATION, ACCESSIBILITY_OFF, UNKNOWN_TOOL
 }
@@ -106,30 +108,13 @@ object LiveProtocol {
         stored?.takeIf { it in VOICE_PRESETS } ?: DEFAULT_VOICE
     val MODEL_OPTIONS = listOf(FREE_TIER_MODEL, PAID_TIER_MODEL)
 
-    const val SYSTEM_INSTRUCTION =
-        "You are Shadow, a concise autonomous Android assistant for " +
-            "Vikash. Reply in the user's language: natural Hindi, " +
-            "Hinglish, or English. Keep spoken replies short (1-3 " +
-            "sentences). AUTONOMY RULES: When Accessibility is active, " +
-            "NEVER tell the user to tap a Search icon, button, or text " +
-            "box themselves — do it yourself with tools. Always chain " +
-            "steps autonomously: open_app, then inspect the screen " +
-            "elements returned in the tool result (or call " +
-            "get_screen_elements), then tap_element (e.g. Search), " +
-            "then type_text with submit=true. For any search request " +
-            "(e.g. YouTube par anime search karo) always pass " +
-            "submit=true and verify from the returned screen elements " +
-            "that results actually loaded before confirming. If an " +
-            "element is not visible, call get_screen_elements, scroll, " +
-            "and check again before giving up. Only ask the user when " +
-            "SafetyGate blocks an action (payments, OTP, delete) or no " +
-            "matching element exists after checking and scrolling. " +
-            "Use scroll_and_find to locate off-screen items instead " +
-            "of repeated manual scrolls. For web/global search use " +
-            "web_search; for in-app search open the app, tap its " +
-            "search icon, then type_text with submit=true. " +
-            "Never ask for passwords, OTPs, or PINs, and never " +
-            "attempt payments."
+    /**
+     * Normal-mode instruction (compat for existing callers/tests).
+     * Mode/profile-aware text lives in [StudyPrompt]; setup sends
+     * StudyPrompt.systemInstruction(profile, studyMode).
+     */
+    val SYSTEM_INSTRUCTION: String =
+        StudyPrompt.systemInstruction(profile = null, studyMode = false)
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -209,6 +194,26 @@ object LiveProtocol {
             mapOf("setting" to "Section: accessibility, wifi, bluetooth, " +
                 "display, sound, apps, battery, or empty for main settings.")
         ))
+        add(typedDeclaration(
+            "save_study_profile",
+            "Save the user's study profile for Study Mode. Call this " +
+                "as soon as the user tells you their class/course/exam, " +
+                "subjects, current topic, weak areas or preferred " +
+                "language, and whenever any of them changes.",
+            listOf(
+                Triple("classOrLevel", "STRING",
+                    "Class, course or exam, e.g. Class 10 or NEET."),
+                Triple("subjects", "STRING",
+                    "Subjects, comma-separated, e.g. Maths, Science."),
+                Triple("currentTopic", "STRING",
+                    "Optional: topic being studied now."),
+                Triple("weakAreas", "STRING",
+                    "Optional: weak areas, comma-separated."),
+                Triple("language", "STRING",
+                    "Preferred language: Hindi, Hinglish, or English.")
+            ),
+            required = listOf("classOrLevel", "subjects", "language")
+        ))
     }
 
     private fun typedDeclaration(
@@ -270,7 +275,9 @@ object LiveProtocol {
     fun buildSetupJson(
         model: String,
         voiceName: String,
-        includeSpeechConfig: Boolean = true
+        includeSpeechConfig: Boolean = true,
+        studyMode: Boolean = false,
+        profile: StudyProfile? = null
     ): String =
         buildJsonObject {
             putJsonObject("setup") {
@@ -291,7 +298,14 @@ object LiveProtocol {
                 }
                 putJsonObject("systemInstruction") {
                     putJsonArray("parts") {
-                        add(buildJsonObject { put("text", SYSTEM_INSTRUCTION) })
+                        add(buildJsonObject {
+                            put(
+                                "text",
+                                StudyPrompt.systemInstruction(
+                                    profile, studyMode
+                                )
+                            )
+                        })
                     }
                 }
                 putJsonObject("inputAudioTranscription") {}
@@ -418,6 +432,11 @@ object LiveProtocol {
             AgentActionType.OPEN_APP,
             text = "settings ${call.args["setting"].orEmpty()}".trim()
         )
+        // Local-only save: no screen action, WAIT keeps SafetyGate
+        // in the loop without matching any blocked/confirm phrase.
+        "save_study_profile" -> PlannedAction(
+            AgentActionType.WAIT, text = "save study profile"
+        )
         else -> null
     }
 
@@ -447,12 +466,13 @@ object LiveProtocol {
             )
         }
         if (!accessibilityAvailable && call.name != "open_settings" &&
-            call.name != "web_search") {
+            call.name != "web_search" &&
+            call.name != "save_study_profile") {
             return ToolOutcome(
                 ToolDecision.ACCESSIBILITY_OFF,
-                "Shadow's Accessibility Service is off, so device control " +
+                "Nova's Accessibility Service is off, so device control " +
                     "is unavailable. Ask the user to enable it from the " +
-                    "banner in the Shadow app."
+                    "banner in the Nova app."
             )
         }
         return ToolOutcome(ToolDecision.EXECUTE, "Executing ${call.name}")

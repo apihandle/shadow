@@ -7,6 +7,8 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.shadow.agent.live.LiveProtocol
+import com.shadow.agent.ui.theme.AppearanceMode
+import com.shadow.agent.ui.theme.ThemeLogic
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -18,7 +20,9 @@ data class ShadowPreferences(
     val voicePreset: String,
     val liveModel: String,
     val lastUpdateCheckAtMs: Long = 0L,
-    val dismissedUpdateVersion: String? = null
+    val dismissedUpdateVersion: String? = null,
+    /** Light (default) or Dark appearance, persisted as appearance_mode. */
+    val appearanceMode: AppearanceMode = ThemeLogic.DEFAULT
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -36,7 +40,10 @@ class PreferencesStore(
             ),
             liveModel = OnboardingLogic.sanitizeModel(stored[KEY_LIVE_MODEL]),
             lastUpdateCheckAtMs = stored[KEY_LAST_UPDATE_CHECK] ?: 0L,
-            dismissedUpdateVersion = stored[KEY_DISMISSED_UPDATE]
+            dismissedUpdateVersion = stored[KEY_DISMISSED_UPDATE],
+            appearanceMode = ThemeLogic.decode(
+                stored[KEY_APPEARANCE_MODE]
+            )
         )
     }
 
@@ -74,6 +81,12 @@ class PreferencesStore(
         }
     }
 
+    suspend fun setAppearanceMode(mode: AppearanceMode) {
+        dataStore.edit {
+            it[KEY_APPEARANCE_MODE] = ThemeLogic.encode(mode)
+        }
+    }
+
     companion object {
         const val DEFAULT_CURSOR_THEME = "MINIMAL_WHITE"
 
@@ -88,5 +101,7 @@ class PreferencesStore(
             longPreferencesKey("last_update_check_at_ms")
         private val KEY_DISMISSED_UPDATE =
             stringPreferencesKey("dismissed_update_version")
+        private val KEY_APPEARANCE_MODE =
+            stringPreferencesKey("appearance_mode")
     }
 }

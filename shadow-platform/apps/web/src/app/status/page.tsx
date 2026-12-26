@@ -1,7 +1,7 @@
 import { fetchKeys, fetchStatus } from "@/lib/api";
 
 export const revalidate = 60;
-export const metadata = { title: "Shadow Status — Mirror & Sync Uptime" };
+export const metadata = { title: "Nova Status — Mirror & Sync Uptime" };
 
 export default async function StatusPage() {
   const [status, keys] = await Promise.all([fetchStatus(), fetchKeys()]);

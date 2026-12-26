@@ -62,7 +62,8 @@ class LiveProtocolTest {
                 "open_app", "go_home", "go_back", "scroll",
                 "tap_element", "type_text",
                 "get_screen_elements", "press_enter",
-                "scroll_and_find", "web_search", "open_settings"
+                "scroll_and_find", "web_search", "open_settings",
+                "save_study_profile"
             ),
             names
         )

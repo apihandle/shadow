@@ -36,14 +36,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -63,9 +65,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -81,14 +85,12 @@ import com.shadow.agent.ui.common.ShadowBackdrop
 import com.shadow.agent.ui.common.SoftCard
 import com.shadow.agent.ui.common.isAccessibilityEnabled
 import com.shadow.agent.ui.common.openAccessibilitySettings
+import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowAmber
 import com.shadow.agent.ui.theme.ShadowBackground
 import com.shadow.agent.ui.theme.ShadowCoral
 import com.shadow.agent.ui.theme.ShadowOfflineGreen
-import com.shadow.agent.ui.theme.ShadowSurfaceRaised
-import com.shadow.agent.ui.theme.ShadowSurfaceSoft
-import com.shadow.agent.ui.theme.ShadowTextPrimary
-import com.shadow.agent.ui.theme.ShadowTextSecondary
+import com.shadow.agent.ui.theme.ShadowPalette
 import com.shadow.agent.ui.update.UpdateBannerPill
 import com.shadow.agent.ui.update.UpdateBottomSheet
 import java.util.Calendar
@@ -99,17 +101,23 @@ import kotlinx.coroutines.delay
 enum class HomeSection { HOME, HISTORY, TOOLS }
 
 /**
- * v1.2.0 companion Home: greeting, living orb, quick pills, real status
- * cards, floating input, transcript sheet and 5-slot dock.
+ * Nova Home (v1.4.0): Nova header + Live Ready pill, greeting, living
+ * obsidian sphere with golden orbital rings and peach aura, Study /
+ * Apps / Focus pills, Voice / Control / Study cards, floating input,
+ * transcript sheet and the 5-slot dock with raised center mic.
+ * Light appearance is the default; dark keeps matte black + amber.
+ * All v1.3 callbacks (mic, text send, update pill/sheet, tabs) remain.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     container: AppContainer,
     onOpenSettings: () -> Unit,
-    onOpenApiKeySettings: () -> Unit = onOpenSettings
+    onOpenApiKeySettings: () -> Unit = onOpenSettings,
+    onOpenStudy: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val palette = LocalShadowPalette.current
     val client = container.geminiLiveClient
     val connection by client.connectionState.collectAsState()
     val messages by client.messages.collectAsState()
@@ -119,8 +127,6 @@ fun HomeScreen(
     val confirmation by client.confirmationNeeded.collectAsState()
     val accessibilityConnected by container.accessibilityConnected
         .collectAsState()
-    val prefs by container.preferencesStore.preferences
-        .collectAsState(initial = null)
     val micAmplitude by container.audioEngine.micAmplitude.collectAsState()
     val playbackAmplitude by container.audioEngine.playbackAmplitude
         .collectAsState()
@@ -195,24 +201,42 @@ fun HomeScreen(
         client.sendText(text)
     }
 
+    fun sendQuickPrompt(text: String) {
+        if (OnboardingLogic.needsApiKeyPrompt(hasKey)) {
+            keyPrompt = true
+            return
+        }
+        sheetOpen = true
+        if (connection != ConnectionState.CONNECTED) {
+            container.connectLive()
+        }
+        client.sendText(text)
+    }
+
     ShadowBackdrop {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
         ) {
-            TopBar(onMenu = { section = HomeSection.TOOLS },
-                onSettings = onOpenSettings)
+            TopBar(
+                palette = palette,
+                connection = connection,
+                hasKey = hasKey,
+                onStatusPill = {
+                    if (!hasKey) onOpenApiKeySettings()
+                    else toggleVoice()
+                }
+            )
             Box(modifier = Modifier.weight(1f)) {
                 when (section) {
                     HomeSection.HOME -> HomeContent(
+                        palette = palette,
                         greeting = OnboardingLogic.greeting(
                             Calendar.getInstance()
                                 .get(Calendar.HOUR_OF_DAY)
                         ),
                         connection = connection,
-                        hasKey = hasKey,
-                        model = prefs?.liveModel ?: "gemini-4-live",
                         accessibilityActive = accessibilityConnected ||
                             isAccessibilityEnabled(context),
                         micActive = micActive,
@@ -222,32 +246,27 @@ fun HomeScreen(
                         accessibilityNeeded = accessibilityNeeded,
                         confirmation = confirmation,
                         keyPrompt = keyPrompt,
-                        onStatusPill = {
-                            if (!hasKey) onOpenApiKeySettings()
-                            else toggleVoice()
-                        },
+                        onStudy = onOpenStudy,
                         onApps = {
-                            if (OnboardingLogic.needsApiKeyPrompt(hasKey)) {
-                                keyPrompt = true
-                            } else {
-                                sheetOpen = true
-                                if (connection !=
-                                    ConnectionState.CONNECTED
-                                ) container.connectLive()
-                                client.sendText(
-                                    "Mere phone ke main apps batao, " +
-                                        "aur poochho kaunsa kholun."
-                                )
-                            }
+                            sendQuickPrompt(
+                                "Mere phone ke main apps batao, " +
+                                    "aur poochho kaunsa kholun."
+                            )
                         },
-                        onSettingsPill = onOpenSettings,
-                        onVoicePill = { toggleVoice() },
+                        onFocus = {
+                            sendQuickPrompt(
+                                "Focus mode: mujhe ek kaam par focus " +
+                                    "karne me madad karo. Pehle poochho " +
+                                    "kaunsa kaam hai, phir chhota sa " +
+                                    "plan aur pehla step batao."
+                            )
+                        },
+                        onVoiceCard = { toggleVoice() },
                         onControlCard = {
                             if (!accessibilityConnected) {
                                 openAccessibilitySettings(context)
                             }
                         },
-                        onApiKeyCard = onOpenApiKeySettings,
                         onDismissError = { client.clearError() },
                         onRetryError = {
                             client.clearError()
@@ -267,26 +286,37 @@ fun HomeScreen(
                             onOpenApiKeySettings()
                         }
                     )
-                    HomeSection.HISTORY -> HistoryContent(messages)
+                    HomeSection.HISTORY -> HistoryContent(palette, messages)
                     HomeSection.TOOLS -> ToolsContent(
+                        palette = palette,
                         accessibilityActive = accessibilityConnected,
-safetyLog = safetyLog
+                        safetyLog = safetyLog
                     )
                 }
             }
             if (section == HomeSection.HOME) {
-                UpdateBannerPill(
-                    uiState = updateState,
-                    onClick = { updateSheetOpen = true },
+                // Update pill keeps its dark styling; the dark backing
+                // keeps its white text readable on the light gradient.
+                Box(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
                         .padding(bottom = 8.dp)
-                )
+                        .clip(RoundedCornerShape(50))
+                        .background(ShadowBackground)
+                ) {
+                    UpdateBannerPill(
+                        uiState = updateState,
+                        onClick = { updateSheetOpen = true }
+                    )
+                }
             }
+            // Input shows on Home and History only; hidden on Tools
+            // (and Settings is a separate screen without an input).
             if (section == HomeSection.HOME ||
                 section == HomeSection.HISTORY
             ) {
                 InputBar(
+                    palette = palette,
                     value = input,
                     onValueChange = {
                         input = it
@@ -296,6 +326,7 @@ safetyLog = safetyLog
                 )
             }
             BottomDock(
+                palette = palette,
                 section = section,
                 micActive = micActive,
                 speaking = speaking,
@@ -320,24 +351,26 @@ safetyLog = safetyLog
         ModalBottomSheet(
             onDismissRequest = { sheetOpen = false },
             sheetState = rememberModalBottomSheetState(),
-            containerColor = ShadowSurfaceSoft
+            containerColor = palette.card
         ) {
             error?.let { err ->
                 Box(Modifier.padding(horizontal = 20.dp)) {
                     BannerCard(
+                        palette = palette,
                         text = err,
-                    actionLabel = "Retry",
-                    onAction = {
-                        client.clearError()
-                        container.connectLive()
-                        client.retry()
-                    },
+                        actionLabel = "Retry",
+                        onAction = {
+                            client.clearError()
+                            container.connectLive()
+                            client.retry()
+                        },
                         onDismiss = { client.clearError() }
                     )
                 }
                 Spacer(Modifier.height(12.dp))
             }
             TranscriptList(
+                palette = palette,
                 messages = messages,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -350,49 +383,46 @@ safetyLog = safetyLog
 }
 
 @Composable
-private fun TopBar(onMenu: () -> Unit, onSettings: () -> Unit) {
+private fun TopBar(
+    palette: ShadowPalette,
+    connection: ConnectionState,
+    hasKey: Boolean,
+    onStatusPill: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .padding(horizontal = 22.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        CircleIconButton(Icons.Filled.Menu, "Menu", onMenu)
-        Text(
-            "SHADOW", color = ShadowTextPrimary, fontSize = 17.sp,
-            fontWeight = FontWeight.Bold, letterSpacing = 3.sp
-        )
-        CircleIconButton(Icons.Filled.Settings, "Settings", onSettings)
-    }
-}
-
-@Composable
-private fun CircleIconButton(
-    icon: ImageVector,
-    description: String,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .size(46.dp)
-            .shadow(8.dp, CircleShape)
-            .clip(CircleShape)
-            .background(ShadowSurfaceSoft)
-            .clickable { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(icon, contentDescription = description,
-            tint = ShadowTextPrimary)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(palette.aura, palette.accentDeep)
+                        )
+                    )
+            )
+            Text(
+                "  Nova",
+                color = palette.textPrimary,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        StatusPill(palette, connection, hasKey, onStatusPill)
     }
 }
 
 @Composable
 private fun HomeContent(
+    palette: ShadowPalette,
     greeting: String,
     connection: ConnectionState,
-    hasKey: Boolean,
-    model: String,
     accessibilityActive: Boolean,
     micActive: Boolean,
     speaking: Boolean,
@@ -401,12 +431,11 @@ private fun HomeContent(
     accessibilityNeeded: Boolean,
     confirmation: String?,
     keyPrompt: Boolean,
-    onStatusPill: () -> Unit,
+    onStudy: () -> Unit,
     onApps: () -> Unit,
-    onSettingsPill: () -> Unit,
-    onVoicePill: () -> Unit,
+    onFocus: () -> Unit,
+    onVoiceCard: () -> Unit,
     onControlCard: () -> Unit,
-    onApiKeyCard: () -> Unit,
     onDismissError: () -> Unit,
     onRetryError: () -> Unit,
     onDismissAccessibility: () -> Unit,
@@ -420,84 +449,132 @@ private fun HomeContent(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 22.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                greeting, color = ShadowTextPrimary, fontSize = 21.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f)
-            )
-            StatusPill(connection, hasKey, onStatusPill)
-        }
-        Spacer(Modifier.height(10.dp))
+        Text(
+            greeting,
+            color = palette.textPrimary,
+            fontSize = 21.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(Modifier.height(6.dp))
         LivingOrb(
-            micActive = micActive, speaking = speaking,
+            palette = palette,
+            micActive = micActive,
+            speaking = speaking,
             amplitude = amplitude,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(205.dp)
+                .height(225.dp)
         )
         Text(
             when {
-                speaking -> "Shadow bol raha hai..."
+                speaking -> "Nova bol raha hai..."
                 micActive -> "Sun raha hun, bolo..."
                 connection == ConnectionState.CONNECTED ->
                     "Live connected. Mic dabao aur baat karo."
-                else -> "Mic dabao, Shadow se baat karo."
+                else -> "Mic dabao, Nova se baat karo."
             },
-            color = ShadowTextSecondary, fontSize = 14.sp,
+            color = palette.textSecondary,
+            fontSize = 14.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(16.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            QuickPill(Icons.Filled.Apps, "Apps", Modifier.weight(1f), onApps)
             QuickPill(
-                Icons.Filled.Settings, "Settings",
-                Modifier.weight(1f), onSettingsPill
+                palette, Icons.Filled.School, "Study",
+                Modifier.weight(1f), onStudy
             )
-            QuickPill(Icons.Filled.Mic, "Voice", Modifier.weight(1f),
-                onVoicePill)
+            QuickPill(
+                palette, Icons.Filled.Apps, "Apps",
+                Modifier.weight(1f), onApps
+            )
+            QuickPill(
+                palette, Icons.Filled.CenterFocusStrong, "Focus",
+                Modifier.weight(1f), onFocus
+            )
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(14.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             StatusCard(
+                palette = palette,
+                icon = Icons.Filled.Mic,
                 title = "Voice",
                 value = if (connection == ConnectionState.CONNECTED) {
-                    "Connected"
+                    "Live"
                 } else {
                     "Standby"
                 },
-                detail = model,
+                detail = "Gemini",
                 modifier = Modifier.weight(1f),
-                onClick = onVoicePill
+                onClick = onVoiceCard
             )
             StatusCard(
+                palette = palette,
+                icon = Icons.Filled.TouchApp,
                 title = "Control",
                 value = if (accessibilityActive) "Active" else "Setup",
-                detail = "Accessibility",
+                detail = "Hands-free",
                 modifier = Modifier.weight(1f),
                 onClick = onControlCard
             )
-            StatusCard(
-                title = "API Key",
-                value = if (hasKey) "Verified" else "Missing",
-                detail = if (hasKey) "Saved securely" else "Tap to add",
-                modifier = Modifier.weight(1f),
-                onClick = onApiKeyCard
-            )
+        }
+        Spacer(Modifier.height(12.dp))
+        SoftCard(
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onStudy
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(palette.accent.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Filled.School,
+                        contentDescription = null,
+                        tint = palette.accent
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 14.dp)
+                ) {
+                    Text(
+                        "Study",
+                        color = palette.textSecondary,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        "Teacher AI",
+                        color = palette.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "Ready",
+                        color = palette.textSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                Icon(
+                    Icons.Filled.ChevronRight,
+                    contentDescription = "Open Study Mode",
+                    tint = palette.textSecondary
+                )
+            }
         }
         if (keyPrompt) {
             Spacer(Modifier.height(16.dp))
             BannerCard(
+                palette = palette,
                 text = "Pehle Gemini API key add karo, phir voice " +
                     "aur chat chalega.",
                 actionLabel = "Add API Key",
@@ -507,11 +584,12 @@ private fun HomeContent(
         }
         error?.let {
             Spacer(Modifier.height(16.dp))
-            BannerCard(it, "Retry", onRetryError, onDismissError)
+            BannerCard(palette, it, "Retry", onRetryError, onDismissError)
         }
         if (accessibilityNeeded) {
             Spacer(Modifier.height(16.dp))
             BannerCard(
+                palette = palette,
                 text = "Screen control ke liye Accessibility on karo.",
                 actionLabel = "Open Settings",
                 onAction = onDismissAccessibility,
@@ -521,20 +599,22 @@ private fun HomeContent(
         confirmation?.let {
             Spacer(Modifier.height(16.dp))
             BannerCard(
+                palette = palette,
                 text = "Confirmation chahiye: $it",
                 actionLabel = "Samajh gaya",
                 onAction = onDismissConfirmation,
                 onDismiss = onDismissConfirmation
             )
         }
-        // Clearance so cards/banners never clip behind the
-        // floating input bar + dock on short screens.
-        Spacer(Modifier.height(110.dp))
+        // Bottom clearance; content scrolls free above input + dock,
+        // which sit below this area and never overlay the cards.
+        Spacer(Modifier.height(24.dp))
     }
 }
 
 @Composable
 private fun StatusPill(
+    palette: ShadowPalette,
     connection: ConnectionState,
     hasKey: Boolean,
     onClick: () -> Unit
@@ -547,13 +627,13 @@ private fun StatusPill(
             "Connecting..." to ShadowAmber
         connection == ConnectionState.ERROR ->
             "Error — Retry" to ShadowCoral
-        else -> "Live Ready" to ShadowTextSecondary
+        else -> "Live Ready" to palette.textSecondary
     }
     Row(
         modifier = Modifier
             .shadow(6.dp, RoundedCornerShape(50))
             .clip(RoundedCornerShape(50))
-            .background(ShadowSurfaceSoft)
+            .background(palette.card)
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -562,7 +642,9 @@ private fun StatusPill(
             Modifier.size(8.dp).clip(CircleShape).background(dot)
         )
         Text(
-            "  $label", color = ShadowTextPrimary, fontSize = 13.sp,
+            "  $label",
+            color = palette.textPrimary,
+            fontSize = 13.sp,
             fontWeight = FontWeight.Medium
         )
     }
@@ -570,6 +652,7 @@ private fun StatusPill(
 
 @Composable
 private fun QuickPill(
+    palette: ShadowPalette,
     icon: ImageVector,
     label: String,
     modifier: Modifier,
@@ -579,16 +662,22 @@ private fun QuickPill(
         modifier = modifier
             .shadow(8.dp, RoundedCornerShape(50))
             .clip(RoundedCornerShape(50))
-            .background(ShadowSurfaceSoft)
+            .background(palette.card)
             .clickable { onClick() }
             .padding(vertical = 13.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, contentDescription = label, tint = ShadowAmber,
-            modifier = Modifier.size(18.dp))
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = palette.accent,
+            modifier = Modifier.size(18.dp)
+        )
         Text(
-            "  $label", color = ShadowTextPrimary, fontSize = 14.sp,
+            "  $label",
+            color = palette.textPrimary,
+            fontSize = 14.sp,
             fontWeight = FontWeight.Medium
         )
     }
@@ -596,6 +685,8 @@ private fun QuickPill(
 
 @Composable
 private fun StatusCard(
+    palette: ShadowPalette,
+    icon: ImageVector,
     title: String,
     value: String,
     detail: String,
@@ -604,22 +695,46 @@ private fun StatusCard(
 ) {
     SoftCard(modifier = modifier, onClick = onClick) {
         Column {
-            Text(title, color = ShadowTextSecondary, fontSize = 12.sp)
-            Spacer(Modifier.height(6.dp))
-            Text(
-                value, color = ShadowTextPrimary, fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1, softWrap = false
-            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(palette.accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(title, color = palette.textSecondary, fontSize = 12.sp)
             Spacer(Modifier.height(3.dp))
-            Text(detail, color = ShadowTextSecondary, fontSize = 11.sp,
-                maxLines = 1, softWrap = false)
+            Text(
+                value,
+                color = palette.textPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                detail,
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
 
 @Composable
 private fun BannerCard(
+    palette: ShadowPalette,
     text: String,
     actionLabel: String,
     onAction: () -> Unit,
@@ -627,17 +742,24 @@ private fun BannerCard(
 ) {
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         Column {
-            Text(text, color = ShadowTextPrimary, fontSize = 14.sp,
-                lineHeight = 20.sp)
+            Text(
+                text,
+                color = palette.textPrimary,
+                fontSize = 14.sp,
+                lineHeight = 20.sp
+            )
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text(
-                    actionLabel, color = ShadowAmber,
-                    fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                    actionLabel,
+                    color = palette.accent,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
                     modifier = Modifier.clickable { onAction() }
                 )
                 Text(
-                    "Band karo", color = ShadowTextSecondary,
+                    "Band karo",
+                    color = palette.textSecondary,
                     fontSize = 14.sp,
                     modifier = Modifier.clickable { onDismiss() }
                 )
@@ -646,9 +768,14 @@ private fun BannerCard(
     }
 }
 
-/** Living obsidian orb with amber/coral aura and orbital particles. */
+/**
+ * Living obsidian sphere: peach aura, golden elliptical orbital rings
+ * with particles, specular highlight. Radius, aura and particle size
+ * react to mic/playback amplitude while listening or speaking.
+ */
 @Composable
 private fun LivingOrb(
+    palette: ShadowPalette,
     micActive: Boolean,
     speaking: Boolean,
     amplitude: Float,
@@ -682,29 +809,40 @@ private fun LivingOrb(
             else -> breath
         }
         val radius = base * energy
-        // Pulsating warm aura.
+        // Peach aura, brighter/larger with amplitude.
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    ShadowCoral.copy(alpha = 0.35f + amplitude * 0.3f),
-                    ShadowAmber.copy(alpha = 0.18f),
+                    palette.aura.copy(alpha = 0.42f + amplitude * 0.30f),
+                    palette.ring.copy(alpha = 0.16f),
                     Color.Transparent
                 ),
                 center = center,
-                radius = radius * 2.1f
+                radius = radius * (2.1f + amplitude * 0.5f)
             ),
-            radius = radius * 2.1f,
+            radius = radius * (2.1f + amplitude * 0.5f),
             center = center
         )
-        // Orbital rings.
+        // Golden orbital rings: tilted ellipses + orbiting particles.
         for (ring in 0..2) {
-            val ringRadius = radius * (1.25f + ring * 0.22f)
-            drawCircle(
-                color = ShadowAmber.copy(alpha = 0.20f - ring * 0.05f),
-                radius = ringRadius,
-                center = center,
-                style = Stroke(width = 1.5f)
-            )
+            val ringRadius = radius * (1.30f + ring * 0.24f)
+            val tilt = -18f + ring * 14f
+            rotate(degrees = tilt, pivot = center) {
+                drawArc(
+                    color = palette.ring.copy(
+                        alpha = 0.55f - ring * 0.13f
+                    ),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = Offset(
+                        center.x - ringRadius,
+                        center.y - ringRadius * 0.42f
+                    ),
+                    size = Size(ringRadius * 2f, ringRadius * 0.84f),
+                    style = Stroke(width = 2.2f - ring * 0.4f)
+                )
+            }
             val particles = 14 - ring * 3
             for (i in 0 until particles) {
                 val angle = Math.toRadians(
@@ -719,7 +857,7 @@ private fun LivingOrb(
                         sin(angle)).toFloat()
                 )
                 drawCircle(
-                    color = if (i % 3 == 0) ShadowCoral else ShadowAmber,
+                    color = if (i % 3 == 0) palette.aura else palette.ring,
                     radius = 3.2f + amplitude * 3f,
                     center = pos
                 )
@@ -741,6 +879,13 @@ private fun LivingOrb(
             radius = radius,
             center = center
         )
+        // Thin golden rim so the sphere reads on the light gradient.
+        drawCircle(
+            color = palette.ring.copy(alpha = 0.35f),
+            radius = radius,
+            center = center,
+            style = Stroke(width = 1.6f)
+        )
         drawCircle(
             color = Color.White.copy(alpha = 0.20f),
             radius = radius * 0.16f,
@@ -754,6 +899,7 @@ private fun LivingOrb(
 
 @Composable
 private fun InputBar(
+    palette: ShadowPalette,
     value: String,
     onValueChange: (String) -> Unit,
     onSend: () -> Unit
@@ -769,22 +915,24 @@ private fun InputBar(
             onValueChange = onValueChange,
             placeholder = {
                 Text(
-                    "Shadow se kuch bhi poocho...",
-                    color = ShadowTextSecondary
+                    "Nova se kuch bhi poocho...",
+                    color = palette.textSecondary
                 )
             },
             singleLine = true,
             shape = RoundedCornerShape(50),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = ShadowTextPrimary,
-                unfocusedTextColor = ShadowTextPrimary,
+                focusedTextColor = palette.textPrimary,
+                unfocusedTextColor = palette.textPrimary,
                 focusedBorderColor = Color.Transparent,
                 unfocusedBorderColor = Color.Transparent,
-                focusedContainerColor = ShadowSurfaceSoft,
-                unfocusedContainerColor = ShadowSurfaceSoft,
-                cursorColor = ShadowAmber
+                focusedContainerColor = palette.input,
+                unfocusedContainerColor = palette.input,
+                cursorColor = palette.accent
             ),
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .shadow(8.dp, RoundedCornerShape(50))
         )
         Spacer(Modifier.size(10.dp))
         Box(
@@ -792,13 +940,14 @@ private fun InputBar(
                 .size(52.dp)
                 .shadow(10.dp, CircleShape)
                 .clip(CircleShape)
-                .background(ShadowAmber)
+                .background(palette.accent)
                 .clickable { onSend() },
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                Icons.Filled.Send, contentDescription = "Send",
-                tint = ShadowBackground
+                Icons.Filled.Send,
+                contentDescription = "Send",
+                tint = palette.onAccent
             )
         }
     }
@@ -806,6 +955,7 @@ private fun InputBar(
 
 @Composable
 private fun BottomDock(
+    palette: ShadowPalette,
     section: HomeSection,
     micActive: Boolean,
     speaking: Boolean,
@@ -826,27 +976,30 @@ private fun BottomDock(
                 .fillMaxWidth()
                 .shadow(14.dp, RoundedCornerShape(28.dp))
                 .clip(RoundedCornerShape(28.dp))
-                .background(ShadowSurfaceSoft)
+                .background(palette.dock)
                 .padding(horizontal = 12.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             DockItem(
-                Icons.Filled.Home, "Home",
+                palette, Icons.Filled.Home, "Home",
                 section == HomeSection.HOME, onHome
             )
             DockItem(
-                Icons.Filled.History, "History",
+                palette, Icons.Filled.History, "History",
                 section == HomeSection.HISTORY, onHistory
             )
             Spacer(Modifier.size(64.dp))
             DockItem(
-                Icons.Filled.Build, "Tools",
+                palette, Icons.Filled.Build, "Tools",
                 section == HomeSection.TOOLS, onTools
             )
-            DockItem(Icons.Filled.Settings, "Settings", false, onSettings)
+            DockItem(
+                palette, Icons.Filled.Settings, "Settings",
+                false, onSettings
+            )
         }
-        // Raised glowing center mic.
+        // Raised center mic: blue in light, amber/coral in dark.
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -854,12 +1007,13 @@ private fun BottomDock(
                 .size(68.dp)
                 .shadow(
                     18.dp, CircleShape,
-                    ambientColor = ShadowAmber, spotColor = ShadowCoral
+                    ambientColor = palette.accent,
+                    spotColor = palette.accentDeep
                 )
                 .clip(CircleShape)
                 .background(
                     Brush.radialGradient(
-                        listOf(ShadowCoral, ShadowAmber)
+                        listOf(palette.accent, palette.accentDeep)
                     )
                 )
                 .clickable { onMic() },
@@ -869,7 +1023,7 @@ private fun BottomDock(
                 if (micActive || speaking) Icons.Filled.Stop
                 else Icons.Filled.Mic,
                 contentDescription = "Voice",
-                tint = ShadowBackground,
+                tint = palette.onAccent,
                 modifier = Modifier.size(30.dp)
             )
         }
@@ -878,6 +1032,7 @@ private fun BottomDock(
 
 @Composable
 private fun DockItem(
+    palette: ShadowPalette,
     icon: ImageVector,
     label: String,
     selected: Boolean,
@@ -891,18 +1046,21 @@ private fun DockItem(
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
         Icon(
-            icon, contentDescription = label,
-            tint = if (selected) ShadowAmber else ShadowTextSecondary
+            icon,
+            contentDescription = label,
+            tint = if (selected) palette.accent else palette.textSecondary
         )
         Text(
-            label, fontSize = 11.sp,
-            color = if (selected) ShadowAmber else ShadowTextSecondary
+            label,
+            fontSize = 11.sp,
+            color = if (selected) palette.accent else palette.textSecondary
         )
     }
 }
 
 @Composable
 private fun TranscriptList(
+    palette: ShadowPalette,
     messages: List<ChatMessage>,
     modifier: Modifier = Modifier
 ) {
@@ -916,7 +1074,8 @@ private fun TranscriptList(
         Box(modifier = modifier, contentAlignment = Alignment.Center) {
             Text(
                 "Abhi koi baat-cheet nahi hui. Mic dabao ya type karo.",
-                color = ShadowTextSecondary, fontSize = 14.sp
+                color = palette.textSecondary,
+                fontSize = 14.sp
             )
         }
         return
@@ -927,13 +1086,13 @@ private fun TranscriptList(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         items(messages, key = { it.id }) { message ->
-            ChatBubble(message)
+            ChatBubble(palette, message)
         }
     }
 }
 
 @Composable
-private fun ChatBubble(message: ChatMessage) {
+private fun ChatBubble(palette: ShadowPalette, message: ChatMessage) {
     val isUser = message.role == ChatRole.USER
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -951,14 +1110,15 @@ private fun ChatBubble(message: ChatMessage) {
                     )
                 )
                 .background(
-                    if (isUser) ShadowAmber.copy(alpha = 0.18f)
-                    else ShadowSurfaceRaised
+                    if (isUser) palette.accent.copy(alpha = 0.16f)
+                    else palette.surfaceRaised
                 )
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
             Text(
                 message.text + if (message.partial) " ..." else "",
-                color = ShadowTextPrimary, fontSize = 15.sp,
+                color = palette.textPrimary,
+                fontSize = 15.sp,
                 lineHeight = 21.sp
             )
         }
@@ -966,18 +1126,24 @@ private fun ChatBubble(message: ChatMessage) {
 }
 
 @Composable
-private fun HistoryContent(messages: List<ChatMessage>) {
+private fun HistoryContent(
+    palette: ShadowPalette,
+    messages: List<ChatMessage>
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 22.dp)
     ) {
         Text(
-            "History", color = ShadowTextPrimary, fontSize = 22.sp,
+            "History",
+            color = palette.textPrimary,
+            fontSize = 22.sp,
             fontWeight = FontWeight.Bold
         )
         Spacer(Modifier.height(14.dp))
         TranscriptList(
+            palette = palette,
             messages = messages,
             modifier = Modifier.fillMaxSize()
         )
@@ -986,6 +1152,7 @@ private fun HistoryContent(messages: List<ChatMessage>) {
 
 @Composable
 private fun ToolsContent(
+    palette: ShadowPalette,
     accessibilityActive: Boolean,
     safetyLog: List<String>
 ) {
@@ -1009,7 +1176,9 @@ private fun ToolsContent(
             .padding(horizontal = 22.dp)
     ) {
         Text(
-            "Tools", color = ShadowTextPrimary, fontSize = 22.sp,
+            "Tools",
+            color = palette.textPrimary,
+            fontSize = 22.sp,
             fontWeight = FontWeight.Bold
         )
         Spacer(Modifier.height(6.dp))
@@ -1020,7 +1189,8 @@ private fun ToolsContent(
                 "Accessibility off hai — voice chalega, screen " +
                     "control ke liye Settings se on karo."
             },
-            color = ShadowTextSecondary, fontSize = 14.sp
+            color = palette.textSecondary,
+            fontSize = 14.sp
         )
         Spacer(Modifier.height(16.dp))
         tools.forEach { (name, desc) ->
@@ -1031,16 +1201,19 @@ private fun ToolsContent(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        Icons.Filled.Build, contentDescription = null,
-                        tint = ShadowAmber
+                        Icons.Filled.Build,
+                        contentDescription = null,
+                        tint = palette.accent
                     )
                     Column(modifier = Modifier.padding(start = 12.dp)) {
                         Text(
-                            name, color = ShadowTextPrimary,
+                            name,
+                            color = palette.textPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            desc, color = ShadowTextSecondary,
+                            desc,
+                            color = palette.textSecondary,
                             fontSize = 13.sp
                         )
                     }
@@ -1051,17 +1224,20 @@ private fun ToolsContent(
             Spacer(Modifier.height(10.dp))
             Text(
                 "SafetyGate recent decisions",
-                color = ShadowTextPrimary, fontWeight = FontWeight.SemiBold
+                color = palette.textPrimary,
+                fontWeight = FontWeight.SemiBold
             )
             Spacer(Modifier.height(8.dp))
             safetyLog.take(10).forEach { entry ->
                 Text(
-                    entry, color = ShadowTextSecondary, fontSize = 12.sp,
+                    entry,
+                    color = palette.textSecondary,
+                    fontSize = 12.sp,
                     modifier = Modifier.padding(bottom = 6.dp)
                 )
             }
         }
         // Clearance above the bottom dock; every card scrolls free.
-        Spacer(Modifier.height(110.dp))
+        Spacer(Modifier.height(24.dp))
     }
 }

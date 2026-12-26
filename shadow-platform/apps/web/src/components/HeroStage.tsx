@@ -111,7 +111,7 @@ export default function HeroStage() {
       ) : (
         <div className="fallback-phone" aria-hidden>
           <div className="fallback-screen">
-            <span className="app-name">Shadow · Offline AI Agent</span>
+            <span className="app-name">Nova · Offline AI Agent</span>
             <FallbackWaveform />
             <span className="listening">Listening locally</span>
             <div className="voice-orb" />

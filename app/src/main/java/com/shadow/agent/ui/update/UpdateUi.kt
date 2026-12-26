@@ -130,7 +130,7 @@ fun UpdateBottomSheet(
                     modifier = Modifier.size(26.dp)
                 )
                 Text(
-                    "  Shadow Update", color = ShadowTextPrimary,
+                    "  Nova Update", color = ShadowTextPrimary,
                     fontSize = 20.sp, fontWeight = FontWeight.Bold
                 )
             }
@@ -216,7 +216,7 @@ fun UpdateBottomSheet(
                         !manager.canInstall()
                     ) {
                         Text(
-                            "Install karne ke liye Shadow ko " +
+                            "Install karne ke liye Nova ko " +
                                 "\"Allow installs\" permission chahiye.",
                             color = ShadowTextSecondary, fontSize = 14.sp
                         )

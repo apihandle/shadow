@@ -2,7 +2,7 @@ import ModelDirectory from "@/components/ModelDirectory";
 import { fetchCatalog, fetchStatus } from "@/lib/api";
 
 export const revalidate = 60;
-export const metadata = { title: "Shadow Models — GGUF & Vosk Directory" };
+export const metadata = { title: "Nova Models — GGUF & Vosk Directory" };
 
 export default async function ModelsPage() {
   const [catalog, status] = await Promise.all([fetchCatalog(), fetchStatus()]);

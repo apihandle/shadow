@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -54,10 +55,14 @@ import com.shadow.agent.live.ApiKeyVerification
 import com.shadow.agent.live.ApiKeyVerifier
 import com.shadow.agent.live.LiveProtocol
 import com.shadow.agent.overlay.CursorTheme
+import com.shadow.agent.study.StudyProfileStore
 import com.shadow.agent.ui.common.ShadowBackdrop
 import com.shadow.agent.ui.common.SoftCard
 import com.shadow.agent.ui.common.isAccessibilityEnabled
 import com.shadow.agent.ui.common.openAccessibilitySettings
+import com.shadow.agent.ui.study.StudyProfileEditDialog
+import com.shadow.agent.ui.study.studyProfileSummary
+import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.ShadowAmber
 import com.shadow.agent.ui.theme.ShadowBackground
 import com.shadow.agent.ui.theme.ShadowOfflineGreen
@@ -99,6 +104,12 @@ fun SettingsScreen(
     var testResult by remember { mutableStateOf<String?>(null) }
     val updateState by container.appUpdateManager.uiState.collectAsState()
     var updateSheetOpen by remember { mutableStateOf(false) }
+    val studyStore = remember(context) {
+        StudyProfileStore(context.applicationContext)
+    }
+    var studyProfile by remember { mutableStateOf(studyStore.load()) }
+    var studyEditOpen by remember { mutableStateOf(false) }
+    var studyResetConfirmOpen by remember { mutableStateOf(false) }
 
     val micGranted = ContextCompat.checkSelfPermission(
         context, Manifest.permission.RECORD_AUDIO
@@ -147,6 +158,76 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(22.dp))
 
+            SectionCard("Appearance") {
+                ChoiceRow(
+                    label = "Light (Default)",
+                    selected = (prefs?.appearanceMode
+                        ?: AppearanceMode.LIGHT) == AppearanceMode.LIGHT
+                ) {
+                    scope.launch {
+                        container.preferencesStore.setAppearanceMode(
+                            AppearanceMode.LIGHT
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                ChoiceRow(
+                    label = "Dark",
+                    selected = prefs?.appearanceMode ==
+                        AppearanceMode.DARK
+                ) {
+                    scope.launch {
+                        container.preferencesStore.setAppearanceMode(
+                            AppearanceMode.DARK
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Study Profile") {
+                val currentProfile = studyProfile
+                Text(
+                    if (currentProfile != null) {
+                        studyProfileSummary(currentProfile)
+                    } else {
+                        "Abhi study profile nahi hai. Study Mode me " +
+                            "Nova poochh kar banayega, ya yahan Edit " +
+                            "se khud bhar do."
+                    },
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(
+                        onClick = { studyEditOpen = true },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            "Edit Study Profile",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (currentProfile != null) {
+                        TextButton(
+                            onClick = { studyResetConfirmOpen = true }
+                        ) {
+                            Text(
+                                "Reset",
+                                color = ShadowTextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
             SectionCard("Gemini API Key") {
                 Text(
                     if (keySaved) {
@@ -416,7 +497,7 @@ fun SettingsScreen(
                     when (updateState.state) {
                         UpdateState.CHECKING -> "Checking..."
                         UpdateState.UP_TO_DATE ->
-                            "Shadow up to date hai ✓"
+                            "Nova up to date hai ✓"
                         UpdateState.AVAILABLE ->
                             "Update v" +
                                 (updateState.release?.versionName ?: "") +
@@ -496,6 +577,61 @@ fun SettingsScreen(
             manager = container.appUpdateManager,
             uiState = updateState,
             onDismiss = { updateSheetOpen = false }
+        )
+    }
+    if (studyEditOpen) {
+        StudyProfileEditDialog(
+            initial = studyProfile,
+            onDismiss = { studyEditOpen = false },
+            onSave = { updated ->
+                val saved = studyStore.save(updated)
+                studyProfile = saved
+                studyEditOpen = false
+                if (container.geminiLiveClient.isStudyMode) {
+                    container.geminiLiveClient
+                        .reconnectWithMode(true, saved)
+                }
+            }
+        )
+    }
+    if (studyResetConfirmOpen) {
+        AlertDialog(
+            onDismissRequest = { studyResetConfirmOpen = false },
+            containerColor = ShadowSurfaceSoft,
+            title = {
+                Text(
+                    "Study profile reset karein?",
+                    color = ShadowTextPrimary
+                )
+            },
+            text = {
+                Text(
+                    "Class, subjects, topic aur weak areas mit " +
+                        "jayenge. Nova dobara poochh kar naya profile " +
+                        "banayega.",
+                    color = ShadowTextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    studyStore.reset()
+                    studyProfile = null
+                    studyResetConfirmOpen = false
+                    if (container.geminiLiveClient.isStudyMode) {
+                        container.geminiLiveClient
+                            .reconnectWithMode(true, null)
+                    }
+                }) {
+                    Text("Reset", color = ShadowAmber)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { studyResetConfirmOpen = false }
+                ) {
+                    Text("Cancel", color = ShadowTextSecondary)
+                }
+            }
         )
     }
 }

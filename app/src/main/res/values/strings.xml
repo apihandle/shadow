@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <string name="app_name">Shadow</string>
+    <string name="app_name">Nova</string>
 
-    <string name="accessibility_service_label">Shadow Agent</string>
-    <string name="accessibility_service_description">Shadow uses this accessibility service to read the visible screen and carry out the commands you give it, such as opening apps, tapping, scrolling and typing. Password and one-time-code fields are hidden before anything is processed, and Shadow\'s SafetyGate blocks payments, OTP entry and destructive actions. Voice and chat are processed by Google Gemini Live using your own API key. You can stop Shadow at any time by turning this service off, or by pressing Volume Down twice.</string>
+    <string name="accessibility_service_label">Nova Agent</string>
+    <string name="accessibility_service_description">Nova uses this accessibility service to read the visible screen and carry out the commands you give it, such as opening apps, tapping, scrolling and typing. Password and one-time-code fields are hidden before anything is processed, and Nova\'s SafetyGate blocks payments, OTP entry and destructive actions. Voice and chat are processed by Google Gemini Live using your own API key. You can stop Nova at any time by turning this service off, or by pressing Volume Down twice.</string>
 
-    <string name="quick_tile_label">Shadow</string>
+    <string name="quick_tile_label">Nova</string>
 
 </resources>

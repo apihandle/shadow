@@ -139,7 +139,7 @@ private fun ApiKeyPage(container: AppContainer, onNext: () -> Unit) {
     )
     Spacer(Modifier.height(8.dp))
     Text(
-        "Shadow tumhari apni key se Gemini Live voice chalata hai. " +
+        "Nova tumhari apni key se Gemini Live voice chalata hai. " +
             "Key phone me encrypted rehti hai, kahin share nahi hoti.",
         color = ShadowTextSecondary, fontSize = 15.sp, lineHeight = 22.sp
     )

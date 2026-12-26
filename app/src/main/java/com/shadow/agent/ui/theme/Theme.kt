@@ -15,15 +15,86 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
-private val ShadowColorScheme = darkColorScheme(
+/**
+ * Semantic colors for one appearance. Screens read these through
+ * [LocalShadowPalette] instead of hard-coding the dark constants, so
+ * Light (default) and Dark (matte black + amber) share one layout.
+ */
+data class ShadowPalette(
+    val isDark: Boolean,
+    val backgroundStart: Color,
+    val backgroundEnd: Color,
+    val card: Color,
+    val surfaceRaised: Color,
+    val dock: Color,
+    val input: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val accent: Color,
+    val accentDeep: Color,
+    val onAccent: Color,
+    val aura: Color,
+    val ring: Color,
+    val border: Color
+)
+
+/** Light: #EDF4FF -> #DCE8FC gradient, white cards, navy text. */
+val NovaLightPalette = ShadowPalette(
+    isDark = false,
+    backgroundStart = NovaLightBackgroundStart,
+    backgroundEnd = NovaLightBackgroundEnd,
+    card = NovaLightCard,
+    surfaceRaised = NovaLightSurfaceRaised,
+    dock = NovaLightCard,
+    input = NovaLightCard,
+    textPrimary = NovaLightTextPrimary,
+    textSecondary = NovaLightTextSecondary,
+    accent = NovaBlue,
+    accentDeep = NovaBlueDeep,
+    onAccent = Color.White,
+    aura = NovaPeach,
+    ring = NovaGold,
+    border = Color.Transparent
+)
+
+/** Dark: existing matte black + amber look, unchanged. */
+val ShadowDarkPalette = ShadowPalette(
+    isDark = true,
+    backgroundStart = ShadowBackground,
+    backgroundEnd = ShadowBackground,
+    card = ShadowSurfaceSoft,
+    surfaceRaised = ShadowSurfaceRaised,
+    dock = ShadowSurfaceSoft,
+    input = ShadowSurfaceSoft,
+    textPrimary = ShadowTextPrimary,
+    textSecondary = ShadowTextSecondary,
+    accent = ShadowAmber,
+    accentDeep = ShadowCoral,
+    onAccent = ShadowBackground,
+    aura = ShadowCoral,
+    ring = ShadowAmber,
+    border = ShadowBorder
+)
+
+fun paletteFor(mode: AppearanceMode): ShadowPalette =
+    if (ThemeLogic.isDark(mode)) ShadowDarkPalette else NovaLightPalette
+
+/** Current appearance palette; defaults to light outside [ShadowTheme]. */
+val LocalShadowPalette = staticCompositionLocalOf { NovaLightPalette }
+
+private val ShadowDarkColorScheme = darkColorScheme(
     primary = ShadowAccent,
     onPrimary = ShadowBackground,
     secondary = ShadowTextSecondary,
@@ -40,34 +111,80 @@ private val ShadowColorScheme = darkColorScheme(
     onError = ShadowTextPrimary
 )
 
+private val NovaLightColorScheme = lightColorScheme(
+    primary = NovaBlue,
+    onPrimary = Color.White,
+    secondary = NovaLightTextSecondary,
+    onSecondary = Color.White,
+    background = NovaLightBackgroundStart,
+    onBackground = NovaLightTextPrimary,
+    surface = NovaLightCard,
+    onSurface = NovaLightTextPrimary,
+    surfaceVariant = NovaLightSurfaceRaised,
+    onSurfaceVariant = NovaLightTextSecondary,
+    outline = Color.Transparent,
+    outlineVariant = Color.Transparent,
+    error = ShadowDangerRed,
+    onError = Color.White
+)
+
 @Composable
-fun ShadowTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = ShadowColorScheme,
-        typography = ShadowTypography,
-        content = content
-    )
+fun ShadowTheme(
+    appearance: AppearanceMode = ThemeLogic.DEFAULT,
+    content: @Composable () -> Unit
+) {
+    CompositionLocalProvider(
+        LocalShadowPalette provides paletteFor(appearance)
+    ) {
+        MaterialTheme(
+            colorScheme = if (ThemeLogic.isDark(appearance)) {
+                ShadowDarkColorScheme
+            } else {
+                NovaLightColorScheme
+            },
+            typography = ShadowTypography,
+            content = content
+        )
+    }
 }
 
-/** Hairline-bordered matte card: #141416 fill, 1dp #26262A border. */
+/**
+ * Card in the current appearance. Light: white, 24dp radius, soft
+ * shadow, no border. Dark: existing hairline-bordered matte card.
+ */
 @Composable
 fun ShadowCard(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
+    val palette = LocalShadowPalette.current
+    val radius = if (palette.isDark) 16.dp else 24.dp
+    val shape = RoundedCornerShape(radius)
+    var mod = modifier
+    if (!palette.isDark) {
+        mod = mod.shadow(
+            elevation = 10.dp,
+            shape = shape,
+            clip = false,
+            ambientColor = NovaLightTextPrimary.copy(alpha = 0.18f),
+            spotColor = NovaLightTextPrimary.copy(alpha = 0.18f)
+        )
+    }
+    mod = mod.clip(shape)
+    if (palette.isDark) {
+        mod = mod.border(1.dp, palette.border, shape)
+    }
     Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .border(1.dp, ShadowBorder, RoundedCornerShape(16.dp)),
-        color = ShadowSurface,
-        contentColor = ShadowTextPrimary,
-        shape = RoundedCornerShape(16.dp)
+        modifier = mod,
+        color = if (palette.isDark) ShadowSurface else palette.card,
+        contentColor = palette.textPrimary,
+        shape = shape
     ) {
         content()
     }
 }
 
-/** Flat segmented control in the reference style: zinc track, silver thumb. */
+/** Flat segmented control: raised track, selected thumb. */
 @Composable
 fun <T> ShadowSegmentedControl(
     options: List<Pair<T, String>>,
@@ -75,13 +192,17 @@ fun <T> ShadowSegmentedControl(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalShadowPalette.current
+    val trackShape = RoundedCornerShape(if (palette.isDark) 12.dp else 16.dp)
+    var track = modifier
+        .fillMaxWidth()
+        .clip(trackShape)
+        .background(palette.card)
+    if (palette.isDark) {
+        track = track.border(1.dp, palette.border, trackShape)
+    }
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(ShadowSurface)
-            .border(1.dp, ShadowBorder, RoundedCornerShape(12.dp))
-            .padding(4.dp),
+        modifier = track.padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         options.forEach { (value, label) ->
@@ -92,7 +213,11 @@ fun <T> ShadowSegmentedControl(
                     .height(36.dp)
                     .clip(RoundedCornerShape(9.dp))
                     .background(
-                        if (isSelected) Color(0xFF2C2C30) else Color.Transparent
+                        when {
+                            !isSelected -> Color.Transparent
+                            palette.isDark -> Color(0xFF2C2C30)
+                            else -> palette.surfaceRaised
+                        }
                     )
                     .clickable { onSelect(value) },
                 contentAlignment = Alignment.Center
@@ -101,9 +226,9 @@ fun <T> ShadowSegmentedControl(
                     text = label,
                     style = MaterialTheme.typography.labelLarge,
                     color = if (isSelected) {
-                        ShadowTextPrimary
+                        palette.textPrimary
                     } else {
-                        ShadowTextSecondary
+                        palette.textSecondary
                     },
                     fontWeight = if (isSelected) {
                         FontWeight.SemiBold
@@ -122,7 +247,7 @@ fun ShadowSectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
         style = MaterialTheme.typography.labelSmall,
-        color = ShadowTextSecondary,
+        color = LocalShadowPalette.current.textSecondary,
         modifier = modifier.padding(top = 24.dp, bottom = 10.dp)
     )
 }
@@ -133,6 +258,7 @@ fun ShadowProgressBar(
     fraction: Float,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalShadowPalette.current
     val clamped = fraction.coerceIn(0f, 1f)
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -144,39 +270,45 @@ fun ShadowProgressBar(
                 .weight(1f)
                 .height(4.dp)
                 .clip(RoundedCornerShape(2.dp))
-                .background(ShadowBorder)
+                .background(
+                    if (palette.isDark) palette.border
+                    else palette.surfaceRaised
+                )
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(clamped)
                     .height(4.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(ShadowAccent)
+                    .background(
+                        if (palette.isDark) ShadowAccent else palette.accent
+                    )
             )
         }
         Text(
             text = "${(clamped * 100).toInt()}%",
             style = MaterialTheme.typography.labelMedium,
-            color = ShadowTextSecondary
+            color = palette.textSecondary
         )
     }
 }
 
-/** Grouped rows inside one hairline card, separated by hairlines. */
+/** Grouped rows inside one card, separated by hairlines (dark only). */
 @Composable
 fun ShadowGroupedCard(
     modifier: Modifier = Modifier,
     rows: List<@Composable () -> Unit>
 ) {
+    val palette = LocalShadowPalette.current
     ShadowCard(modifier = modifier.fillMaxWidth()) {
         Column {
             rows.forEachIndexed { index, row ->
-                if (index > 0) {
+                if (index > 0 && palette.isDark) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(1.dp)
-                            .background(ShadowBorder)
+                            .background(palette.border)
                     )
                 }
                 row()

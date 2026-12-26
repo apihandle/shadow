@@ -14,6 +14,8 @@ import com.shadow.agent.accessibility.UiElement
 import com.shadow.agent.safety.AgentActionType
 import com.shadow.agent.safety.PlannedAction
 import com.shadow.agent.safety.SafetyGate
+import com.shadow.agent.study.StudyProfile
+import com.shadow.agent.study.StudyProfileStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,6 +38,11 @@ class ToolExecutor(
     private val onAccessibilityNeeded: () -> Unit,
     private val onConfirmationNeeded: (String) -> Unit
 ) {
+
+    /** Nova Study Mode profile store (save_study_profile tool). */
+    private val studyProfileStore: StudyProfileStore by lazy {
+        StudyProfileStore(appContext)
+    }
 
     /** Recent real SafetyGate decisions, newest first (Settings log). */
     private val _safetyLog = MutableStateFlow<List<String>>(emptyList())
@@ -63,6 +70,11 @@ class ToolExecutor(
         }
         if (call.name == "web_search") {
             return webSearch(call.args["query"].orEmpty())
+        }
+        // Local-only save: runs before the accessibility check so
+        // Study Mode works voice-only with the service off.
+        if (call.name == "save_study_profile") {
+            return saveStudyProfile(call)
         }
 
         val service = ShadowAccessibilityService.instance
@@ -241,6 +253,47 @@ class ToolExecutor(
         else -> planned to null
     }
 
+    /**
+     * save_study_profile: persists the profile via StudyProfileStore
+     * and returns a saved summary the model can confirm to the user.
+     * Incomplete profiles say what is still missing so the model
+     * asks for it instead of starting the lesson.
+     */
+    private fun saveStudyProfile(call: ToolCall): ToolOutcome {
+        val saved = studyProfileStore.save(
+            StudyProfile.fromToolArgs(call.args)
+        )
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (saved.isComplete) {
+                "Saved study profile: ${saved.summary()}. " +
+                    "Confirm briefly, then continue teaching."
+            } else {
+                "Saved partial study profile: ${saved.summary()}. " +
+                    "Still missing: " +
+                    missingProfileFields(saved) +
+                    ". Ask the user for that, then call " +
+                    "save_study_profile again with all values."
+            }
+        )
+    }
+
+    private fun missingProfileFields(profile: StudyProfile): String {
+        val missing = mutableListOf<String>()
+        if (profile.classOrLevel.isBlank()) {
+            missing += "class/course/exam"
+        }
+        if (profile.subjects.isEmpty() &&
+            profile.currentTopic.isBlank()
+        ) {
+            missing += "subject/topic"
+        }
+        if (profile.language.isBlank()) {
+            missing += "language (Hindi, Hinglish, or English)"
+        }
+        return missing.joinToString(", ")
+    }
+
     private fun openSettings(section: String): ToolOutcome {
         val action = when (section.lowercase().trim()) {
             "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
@@ -330,6 +383,7 @@ class ToolExecutor(
             "searched screen for ${call.args["query"].orEmpty()}"
         "web_search" -> "web searched ${call.args["query"].orEmpty()}"
         "get_screen_elements" -> "inspected the screen"
+        "save_study_profile" -> "saved the study profile"
         else -> call.name
     }
 }

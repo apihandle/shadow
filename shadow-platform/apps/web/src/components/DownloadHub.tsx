@@ -24,7 +24,7 @@ export default function DownloadHub({ releases }: { releases: ReleaseByChannel }
       {release ? (
         <div className="card" style={{ marginTop: 20 }}>
           <h3>
-            Shadow v{release.versionName}{" "}
+            Nova v{release.versionName}{" "}
             <span className="pill"><span className="dot" />Verified</span>
           </h3>
           <p>
@@ -60,7 +60,7 @@ export default function DownloadHub({ releases }: { releases: ReleaseByChannel }
         </p>
         <Sha256Verifier
           expectedSha256={release?.sha256}
-          expectedLabel={release ? `Shadow v${release.versionName}` : undefined}
+          expectedLabel={release ? `Nova v${release.versionName}` : undefined}
         />
       </div>
     </div>

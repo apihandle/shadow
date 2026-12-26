@@ -11,7 +11,7 @@ import com.shadow.agent.live.ConnectionState
 
 /**
  * Quick Settings tile: shows the Gemini Live connection state and opens
- * Shadow on tap (mic + chat live in the app).
+ * Nova on tap (mic + chat live in the app).
  */
 class ShadowQuickTileService : TileService() {
 
@@ -44,7 +44,7 @@ class ShadowQuickTileService : TileService() {
             .geminiLiveClient.connectionState.value ==
             ConnectionState.CONNECTED
         tile.state = if (connected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "Shadow"
+        tile.label = "Nova"
         tile.icon = Icon.createWithResource(
             this, android.R.drawable.ic_btn_speak_now
         )

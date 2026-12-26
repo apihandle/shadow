@@ -1,0 +1,742 @@
+package com.shadow.agent.ui.study
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.shadow.agent.AppContainer
+import com.shadow.agent.core.OnboardingLogic
+import com.shadow.agent.live.ChatRole
+import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.study.StudyProfile
+import com.shadow.agent.study.StudyProfileStore
+import com.shadow.agent.ui.common.ShadowBackdrop
+import com.shadow.agent.ui.common.SoftCard
+import com.shadow.agent.ui.theme.LocalShadowPalette
+import com.shadow.agent.ui.theme.ShadowPalette
+import kotlinx.coroutines.delay
+
+/**
+ * Study Mode (v1.4.0): teacher persona over the existing Gemini Live
+ * session, with the saved profile summary (or a first-time
+ * conversational profile prompt). Profile can be edited/reset here
+ * and from Settings.
+ *
+ * Wiring: entering calls GeminiLiveClient.reconnectWithMode(true,
+ * profile) — it reconnects a live session with the teacher system
+ * instruction, or stores the mode for the next connect while offline.
+ * Exiting calls reconnectWithMode(false, profile) to restore normal
+ * mode. Mic/text then connect through the usual container path.
+ */
+@Composable
+fun StudyScreen(
+    container: AppContainer,
+    onExit: () -> Unit,
+    onOpenApiKeySettings: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    val palette = LocalShadowPalette.current
+    val client = container.geminiLiveClient
+    val store = remember(context) {
+        StudyProfileStore(context.applicationContext)
+    }
+    val connection by client.connectionState.collectAsState()
+    val messages by client.messages.collectAsState()
+    val error by client.errorMessage.collectAsState()
+    val micActive by client.micActive.collectAsState()
+    val speaking by container.audioEngine.isSpeaking.collectAsState()
+
+    var profile by remember { mutableStateOf(store.load()) }
+    var input by remember { mutableStateOf("") }
+    var editOpen by remember { mutableStateOf(false) }
+    var resetConfirmOpen by remember { mutableStateOf(false) }
+    var hasKey by remember {
+        mutableStateOf(container.apiKeyStore.hasApiKey())
+    }
+    val scrollState = rememberScrollState()
+
+    // Enter Study Mode once per visit: switch (or store) the teacher
+    // instruction on the client. Connecting stays on mic/text tap.
+    LaunchedEffect(Unit) {
+        client.reconnectWithMode(true, profile)
+    }
+    LaunchedEffect(editOpen) {
+        while (true) {
+            container.audioEngine.refreshSpeakingState()
+            hasKey = container.apiKeyStore.hasApiKey()
+            // The teacher can save/update the profile mid-session via
+            // the save_study_profile tool; reflect that here.
+            if (!editOpen) {
+                val stored = store.load()
+                if (stored != profile) profile = stored
+            }
+            delay(400)
+        }
+    }
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
+
+    val micLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            if (connection == ConnectionState.CONNECTED) client.startMic()
+        } else {
+            client.reportMicPermissionDenied()
+        }
+    }
+
+    fun micGranted() = ContextCompat.checkSelfPermission(
+        context, Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
+
+    fun toggleVoice() {
+        if (OnboardingLogic.needsApiKeyPrompt(hasKey)) return
+        when {
+            micActive -> client.stopMic()
+            connection == ConnectionState.CONNECTED -> {
+                if (micGranted()) client.startMic()
+                else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            connection == ConnectionState.CONNECTING -> Unit
+            else -> {
+                container.connectLive()
+                if (!micGranted()) {
+                    micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+        }
+    }
+
+    fun sendInput() {
+        val text = input.trim()
+        if (text.isEmpty()) return
+        if (OnboardingLogic.needsApiKeyPrompt(hasKey)) return
+        input = ""
+        if (connection != ConnectionState.CONNECTED) {
+            container.connectLive()
+        }
+        client.sendText(text)
+    }
+
+    fun exitStudy() {
+        // Restore normal mode (reconnects live, or just stores the
+        // mode for the next connect while offline).
+        client.reconnectWithMode(false, profile)
+        onExit()
+    }
+
+    ShadowBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .shadow(6.dp, RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
+                        .background(palette.accent)
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.School,
+                        contentDescription = null,
+                        tint = palette.onAccent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        "  STUDY MODE",
+                        color = palette.onAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .shadow(6.dp, RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
+                        .background(palette.card)
+                        .clickable { exitStudy() }
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "Exit Study Mode",
+                        tint = palette.textPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        "  Exit",
+                        color = palette.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 22.dp)
+            ) {
+                Text(
+                    "Padhai shuru karte hain",
+                    color = palette.textPrimary,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    when {
+                        speaking -> "Nova bol raha hai..."
+                        micActive -> "Sun raha hun, bolo..."
+                        connection == ConnectionState.CONNECTED ->
+                            "Teacher AI ready hai. Mic dabao ya type karo."
+                        else -> "Mic dabao, Nova teacher ban jayega."
+                    },
+                    color = palette.textSecondary,
+                    fontSize = 14.sp
+                )
+                Spacer(Modifier.height(16.dp))
+
+                SoftCard(modifier = Modifier.fillMaxWidth()) {
+                    Column {
+                        val current = profile
+                        if (current != null) {
+                            Text(
+                                "Tumhara study profile",
+                                color = palette.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                studyProfileSummary(current),
+                                color = palette.textSecondary,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp
+                            )
+                        } else {
+                            Text(
+                                "Pehli baar Study Mode me ho?",
+                                color = palette.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Nova tumse dost ki tarah ek-ek karke " +
+                                    "poochhega: tum kis class me ho, " +
+                                    "kaunse subjects padh rahe ho, abhi " +
+                                    "kaunsa topic chal raha hai, kahan " +
+                                    "dikkat aati hai, aur kis language " +
+                                    "me samjhaun. Bas bolte jao — ya " +
+                                    "neeche Edit se khud bhar do.",
+                                color = palette.textSecondary,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp
+                            )
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = { editOpen = true },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.accent,
+                                    contentColor = palette.onAccent
+                                ),
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Icon(
+                                    Icons.Filled.Edit,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    "  Edit profile",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            if (profile != null) {
+                                TextButton(
+                                    onClick = { resetConfirmOpen = true }
+                                ) {
+                                    Text(
+                                        "Reset",
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!hasKey) {
+                    Spacer(Modifier.height(16.dp))
+                    SoftCard(modifier = Modifier.fillMaxWidth()) {
+                        Column {
+                            Text(
+                                "Pehle Gemini API key add karo, phir " +
+                                    "Study Mode chalega.",
+                                color = palette.textPrimary,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "Add API Key",
+                                color = palette.accent,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                modifier = Modifier.clickable {
+                                    onOpenApiKeySettings()
+                                }
+                            )
+                        }
+                    }
+                }
+
+                error?.let { err ->
+                    Spacer(Modifier.height(16.dp))
+                    SoftCard(modifier = Modifier.fillMaxWidth()) {
+                        Column {
+                            Text(
+                                err,
+                                color = palette.textPrimary,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(16.dp)
+                            ) {
+                                Text(
+                                    "Retry",
+                                    color = palette.accent,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.clickable {
+                                        client.clearError()
+                                        container.connectLive()
+                                        client.retry()
+                                    }
+                                )
+                                Text(
+                                    "Band karo",
+                                    color = palette.textSecondary,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.clickable {
+                                        client.clearError()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(18.dp))
+                if (messages.isEmpty()) {
+                    Text(
+                        "Abhi koi padhai wali baat-cheet nahi hui. " +
+                            "Mic dabao ya neeche type karo.",
+                        color = palette.textSecondary,
+                        fontSize = 14.sp
+                    )
+                } else {
+                    messages.forEach { message ->
+                        val isUser = message.role == ChatRole.USER
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                            horizontalArrangement = if (isUser) {
+                                Arrangement.End
+                            } else {
+                                Arrangement.Start
+                            }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.85f)
+                                    .clip(
+                                        RoundedCornerShape(
+                                            topStart = 20.dp,
+                                            topEnd = 20.dp,
+                                            bottomStart = if (isUser) {
+                                                20.dp
+                                            } else {
+                                                6.dp
+                                            },
+                                            bottomEnd = if (isUser) {
+                                                6.dp
+                                            } else {
+                                                20.dp
+                                            }
+                                        )
+                                    )
+                                    .background(
+                                        if (isUser) {
+                                            palette.accent.copy(alpha = 0.16f)
+                                        } else {
+                                            palette.card
+                                        }
+                                    )
+                                    .padding(
+                                        horizontal = 16.dp,
+                                        vertical = 12.dp
+                                    )
+                            ) {
+                                Text(
+                                    message.text +
+                                        if (message.partial) " ..." else "",
+                                    color = palette.textPrimary,
+                                    fontSize = 15.sp,
+                                    lineHeight = 21.sp
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = {
+                        Text(
+                            "Padhai ka sawal poocho...",
+                            color = palette.textSecondary
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(50),
+                    colors = studyFieldColors(palette),
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.size(10.dp))
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .shadow(10.dp, CircleShape)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.radialGradient(
+                                listOf(palette.accent, palette.accentDeep)
+                            )
+                        )
+                        .clickable { toggleVoice() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        if (micActive || speaking) {
+                            Icons.Filled.Stop
+                        } else {
+                            Icons.Filled.Mic
+                        },
+                        contentDescription = "Voice",
+                        tint = palette.onAccent
+                    )
+                }
+                Spacer(Modifier.size(10.dp))
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .shadow(10.dp, CircleShape)
+                        .clip(CircleShape)
+                        .background(palette.accent)
+                        .clickable { sendInput() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Filled.Send,
+                        contentDescription = "Send",
+                        tint = palette.onAccent
+                    )
+                }
+            }
+        }
+    }
+
+    if (editOpen) {
+        StudyProfileEditDialog(
+            initial = profile,
+            onDismiss = { editOpen = false },
+            onSave = { updated ->
+                val saved = store.save(updated)
+                profile = saved
+                editOpen = false
+                client.reconnectWithMode(true, saved)
+            }
+        )
+    }
+    if (resetConfirmOpen) {
+        AlertDialog(
+            onDismissRequest = { resetConfirmOpen = false },
+            containerColor = palette.card,
+            title = {
+                Text(
+                    "Study profile reset karein?",
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Text(
+                    "Class, subjects, topic aur weak areas mit " +
+                        "jayenge. Nova dobara poochh kar naya profile " +
+                        "banayega.",
+                    color = palette.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.reset()
+                    profile = null
+                    resetConfirmOpen = false
+                    client.reconnectWithMode(true, null)
+                }) {
+                    Text("Reset", color = palette.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { resetConfirmOpen = false }) {
+                    Text("Cancel", color = palette.textSecondary)
+                }
+            }
+        )
+    }
+}
+
+/** One-line-per-field profile summary; blank fields are skipped. */
+fun studyProfileSummary(profile: StudyProfile): String {
+    val lines = mutableListOf<String>()
+    if (profile.classOrLevel.isNotBlank()) {
+        lines += "Class / Level: ${profile.classOrLevel}"
+    }
+    if (profile.subjects.isNotEmpty()) {
+        lines += "Subjects: ${profile.subjects.joinToString(", ")}"
+    }
+    if (profile.currentTopic.isNotBlank()) {
+        lines += "Current topic: ${profile.currentTopic}"
+    }
+    if (profile.weakAreas.isNotEmpty()) {
+        lines += "Weak areas: ${profile.weakAreas.joinToString(", ")}"
+    }
+    if (profile.language.isNotBlank()) {
+        lines += "Language: ${profile.language}"
+    }
+    return if (lines.isEmpty()) {
+        "Profile khali hai — Edit karke bharo."
+    } else {
+        lines.joinToString("\n")
+    }
+}
+
+/**
+ * Simple field editor for the study profile. Shared by Study Mode and
+ * Settings so both edit the same [StudyProfile] shape.
+ */
+@Composable
+fun StudyProfileEditDialog(
+    initial: StudyProfile?,
+    onDismiss: () -> Unit,
+    onSave: (StudyProfile) -> Unit
+) {
+    val palette = LocalShadowPalette.current
+    var classOrLevel by remember(initial) {
+        mutableStateOf(initial?.classOrLevel.orEmpty())
+    }
+    var subjects by remember(initial) {
+        mutableStateOf(initial?.subjects?.joinToString(", ").orEmpty())
+    }
+    var currentTopic by remember(initial) {
+        mutableStateOf(initial?.currentTopic.orEmpty())
+    }
+    var weakAreas by remember(initial) {
+        mutableStateOf(initial?.weakAreas?.joinToString(", ").orEmpty())
+    }
+    var language by remember(initial) {
+        mutableStateOf(initial?.language.orEmpty())
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.card,
+        title = {
+            Text("Study profile", color = palette.textPrimary)
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                ProfileField(
+                    label = "Class / Level",
+                    value = classOrLevel,
+                    onValueChange = { classOrLevel = it },
+                    palette = palette
+                )
+                ProfileField(
+                    label = "Subjects (comma se alag)",
+                    value = subjects,
+                    onValueChange = { subjects = it },
+                    palette = palette
+                )
+                ProfileField(
+                    label = "Current topic",
+                    value = currentTopic,
+                    onValueChange = { currentTopic = it },
+                    palette = palette
+                )
+                ProfileField(
+                    label = "Weak areas (comma se alag)",
+                    value = weakAreas,
+                    onValueChange = { weakAreas = it },
+                    palette = palette
+                )
+                ProfileField(
+                    label = "Language (Hinglish / Hindi / English)",
+                    value = language,
+                    onValueChange = { language = it },
+                    palette = palette
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        StudyProfile(
+                            classOrLevel = classOrLevel.trim(),
+                            subjects = StudyProfile.splitList(subjects),
+                            currentTopic = currentTopic.trim(),
+                            weakAreas = StudyProfile.splitList(weakAreas),
+                            language = language.trim()
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.accent,
+                    contentColor = palette.onAccent
+                ),
+                shape = RoundedCornerShape(50)
+            ) {
+                Text("Save", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = palette.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ProfileField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    palette: ShadowPalette
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        shape = RoundedCornerShape(16.dp),
+        colors = studyFieldColors(palette),
+        modifier = Modifier.fillMaxWidth()
+    )
+}
+
+@Composable
+private fun studyFieldColors(palette: ShadowPalette) =
+    OutlinedTextFieldDefaults.colors(
+        focusedTextColor = palette.textPrimary,
+        unfocusedTextColor = palette.textPrimary,
+        focusedBorderColor = palette.accent,
+        unfocusedBorderColor = palette.surfaceRaised,
+        focusedLabelColor = palette.accent,
+        unfocusedLabelColor = palette.textSecondary,
+        focusedContainerColor = palette.input,
+        unfocusedContainerColor = palette.input,
+        cursorColor = palette.accent
+    )

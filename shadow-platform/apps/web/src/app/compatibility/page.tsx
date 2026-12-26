@@ -2,7 +2,7 @@ import CompatibilityChecker from "@/components/CompatibilityChecker";
 import { fetchCatalog } from "@/lib/api";
 
 export const revalidate = 60;
-export const metadata = { title: "Shadow Compatibility Checker" };
+export const metadata = { title: "Nova Compatibility Checker" };
 
 export default async function CompatibilityPage() {
   const catalog = await fetchCatalog();
@@ -19,7 +19,7 @@ export default async function CompatibilityPage() {
         <CompatibilityChecker models={catalog.models} />
       ) : (
         <div className="empty">
-          The live catalog is unavailable right now. Shadow itself needs
+          The live catalog is unavailable right now. Nova itself needs
           Android 7+ and works best with 4 GB RAM or more — try again in a minute.
         </div>
       )}

@@ -1,5 +1,5 @@
 import DocsContent from "@/components/DocsContent";
-export const metadata = { title: "Shadow Docs — Setup Guide (EN / HI)" };
+export const metadata = { title: "Nova Docs — Setup Guide (EN / HI)" };
 export default function DocsPage() {
   return (
     <div className="wrap">

@@ -28,6 +28,7 @@ header.site {
 }
 .nav { display: flex; align-items: center; gap: 28px; height: 60px; flex-wrap: wrap; }
 .logo { font-weight: 700; letter-spacing: -0.02em; font-size: 1.05rem; display: flex; gap: 8px; align-items: center; }
+.logo-by { font-size: .68rem; font-weight: 500; color: var(--muted); white-space: nowrap; }
 .logo-mark { width: 16px; height: 16px; background: var(--text); clip-path: polygon(0 0, 100% 0, 0 100%); display: inline-block; }
 .nav nav { display: flex; gap: 22px; flex-wrap: wrap; }
 .nav nav a { color: var(--muted); font-size: 0.92rem; }

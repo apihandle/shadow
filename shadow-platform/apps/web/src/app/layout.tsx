@@ -12,9 +12,9 @@ const jetbrains = JetBrains_Mono({
 });
 
 export const metadata = {
-  title: "Shadow — Offline AI control for Android",
+  title: "Nova by Dark Shadow — Offline AI control for Android",
   description:
-    "Offline AI control for Android. Zero cloud. Zero root. 100% on-device execution with llama.cpp, Vosk voice and Ed25519-signed sync.",
+    "Nova by Dark Shadow — offline AI control for Android. Zero cloud. Zero root. 100% on-device execution with llama.cpp, Vosk voice and Ed25519-signed sync.",
   metadataBase: new URL("https://shadowx-seven.vercel.app"),
 };
 
@@ -25,7 +25,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       <body>
         <header className="site">
           <div className="wrap nav">
-            <Link href="/" className="logo"><span className="logo-mark" />Shadow</Link>
+            <Link href="/" className="logo"><span className="logo-mark" />Nova<span className="logo-by">by Dark Shadow</span></Link>
             <nav aria-label="Primary">
               <Link href="/#features">Features</Link>
               <Link href="/models">Models</Link>
@@ -49,7 +49,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
         <footer className="site">
           <div className="wrap cols">
             <div style={{ flex: "1 1 260px" }}>
-              <div className="logo"><span className="logo-mark" />Shadow</div>
+              <div className="logo"><span className="logo-mark" />Nova<span className="logo-by">by Dark Shadow</span></div>
               <p>Offline AI control for Android.<br />Zero cloud. Zero root. 100% on-device.</p>
               {release && (
                 <p className="mono small">

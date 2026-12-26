@@ -17,22 +17,31 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import com.shadow.agent.ui.theme.ShadowAmber
-import com.shadow.agent.ui.theme.ShadowBackground
-import com.shadow.agent.ui.theme.ShadowSurfaceSoft
-import com.shadow.agent.ui.theme.ShadowTextPrimary
+import com.shadow.agent.ui.theme.LocalShadowPalette
+import com.shadow.agent.ui.theme.NovaLightTextPrimary
 
-/** Full-bleed obsidian background with subtle warm ambient depth. */
+/**
+ * Full-bleed appearance background. Light: #EDF4FF -> #DCE8FC vertical
+ * gradient with a faint peach aura. Dark: matte black with subtle warm
+ * amber depth (existing look).
+ */
 @Composable
 fun ShadowBackdrop(content: @Composable () -> Unit) {
+    val palette = LocalShadowPalette.current
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ShadowBackground)
+            .background(
+                Brush.verticalGradient(
+                    listOf(palette.backgroundStart, palette.backgroundEnd)
+                )
+            )
             .background(
                 Brush.radialGradient(
                     colors = listOf(
-                        ShadowAmber.copy(alpha = 0.10f),
+                        palette.aura.copy(
+                            alpha = if (palette.isDark) 0.10f else 0.16f
+                        ),
                         Color.Transparent
                     ),
                     radius = 900f
@@ -41,23 +50,42 @@ fun ShadowBackdrop(content: @Composable () -> Unit) {
     ) { content() }
 }
 
-/** Soft elevated surface: 24dp radius, diffused shadow, no borders. */
+/**
+ * Soft elevated card: 24dp radius, diffused shadow, no border in either
+ * appearance. Light cards are white on the blue gradient; dark cards
+ * keep the existing soft zinc surface.
+ */
 @Composable
 fun SoftCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
+    val palette = LocalShadowPalette.current
     val shape = RoundedCornerShape(24.dp)
     var mod = modifier
-        .shadow(12.dp, shape, clip = false)
+        .shadow(
+            elevation = if (palette.isDark) 12.dp else 10.dp,
+            shape = shape,
+            clip = false,
+            ambientColor = if (palette.isDark) {
+                Color.Black
+            } else {
+                NovaLightTextPrimary.copy(alpha = 0.16f)
+            },
+            spotColor = if (palette.isDark) {
+                Color.Black
+            } else {
+                NovaLightTextPrimary.copy(alpha = 0.16f)
+            }
+        )
         .clip(shape)
-        .background(ShadowSurfaceSoft)
+        .background(palette.card)
     if (onClick != null) mod = mod.clickable { onClick() }
     Surface(
         modifier = mod,
         color = Color.Transparent,
-        contentColor = ShadowTextPrimary,
+        contentColor = palette.textPrimary,
         shape = shape
     ) {
         Box(modifier = Modifier.padding(18.dp)) { content() }

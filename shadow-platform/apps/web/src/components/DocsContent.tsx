@@ -29,26 +29,26 @@ export default function DocsContent() {
         <h2 id="setup">{hi ? "2-Minute Setup" : "2-Minute Setup"}</h2>
         {hi ? (
           <>
-            <p>Shadow poora offline chalta hai — account, cloud ya root ki zaroorat nahi. Bas ye steps follow karo:</p>
+            <p>Nova poora offline chalta hai — account, cloud ya root ki zaroorat nahi. Bas ye steps follow karo:</p>
             <ol>
               <li><a href="/download">Download page</a> se latest APK lo aur SHA-256 verify karo.</li>
-              <li>APK install karo. Pehli baar Android “unknown apps” ki permission mangega — sirf Shadow ke liye allow karo.</li>
+              <li>APK install karo. Pehli baar Android “unknown apps” ki permission mangega — sirf Nova ke liye allow karo.</li>
               <li>App kholo. Onboarding tumhare phone ki RAM dekh kar sahi profile (Eco / Balanced / Performance) chunta hai.</li>
               <li>Recommended GGUF model aur Vosk voice pack download karo. 8x parallel download hota hai, beech me ruke to resume ho jata hai.</li>
               <li>Microphone aur notification permission do, phir Accessibility service on karo (neeche wala section dekho).</li>
-              <li>“Hey Shadow” bolo ya dashboard se command type karo — jaise <code>YouTube kholo aur search karo</code>.</li>
+              <li>“Hey Nova” bolo ya dashboard se command type karo — jaise <code>YouTube kholo aur search karo</code>.</li>
             </ol>
           </>
         ) : (
           <>
-            <p>Shadow runs fully offline — no account, no cloud, no root. Five steps:</p>
+            <p>Nova runs fully offline — no account, no cloud, no root. Five steps:</p>
             <ol>
               <li>Download the latest APK from the <a href="/download">download page</a> and verify its SHA-256.</li>
-              <li>Install it. Android will ask to allow installs from your browser — allow it for Shadow only.</li>
+              <li>Install it. Android will ask to allow installs from your browser — allow it for Nova only.</li>
               <li>Open the app. Onboarding reads your RAM and picks the right profile (Eco / Balanced / Performance).</li>
               <li>Download the recommended GGUF model and Vosk voice pack. Downloads run 8x parallel and resume after interruptions.</li>
               <li>Grant microphone and notification permission, then enable the Accessibility service (next section).</li>
-              <li>Say “Hey Shadow” or type a command — for example <code>Open YouTube and search</code>.</li>
+              <li>Say “Hey Nova” or type a command — for example <code>Open YouTube and search</code>.</li>
             </ol>
           </>
         )}
@@ -58,31 +58,31 @@ export default function DocsContent() {
           <>
             <p>
               Android 13 ke baad, browser se install hue apps ke liye Accessibility
-              setting greyed-out dikhti hai. Ye Android ki safety hai, Shadow ki galti nahi.
+              setting greyed-out dikhti hai. Ye Android ki safety hai, Nova ki galti nahi.
               Unlock karne ke liye:
             </p>
             <ol>
-              <li>Phone ki <strong>Settings → Apps → Shadow</strong> kholo.</li>
+              <li>Phone ki <strong>Settings → Apps → Nova</strong> kholo.</li>
               <li>Upar right corner me <strong>⋮ (3-dot menu)</strong> tap karo.</li>
               <li><strong>Allow restricted settings</strong> chuno aur PIN/fingerprint se confirm karo.</li>
-              <li>Ab <strong>Settings → Accessibility → Installed apps → Shadow</strong> me jaakar service ON karo.</li>
+              <li>Ab <strong>Settings → Accessibility → Installed apps → Nova</strong> me jaakar service ON karo.</li>
             </ol>
-            <p>Shadow khud kabhi apni protection band nahi karta, aur double Volume-Down dabane se agent turant ruk jata hai (kill switch).</p>
+            <p>Nova khud kabhi apni protection band nahi karta, aur double Volume-Down dabane se agent turant ruk jata hai (kill switch).</p>
           </>
         ) : (
           <>
             <p>
               Since Android 13, the Accessibility toggle is greyed out for apps
               installed outside the Play Store. That is an Android safeguard, not
-              a Shadow error. To unlock it:
+              a Nova error. To unlock it:
             </p>
             <ol>
-              <li>Open <strong>Settings → Apps → Shadow</strong>.</li>
+              <li>Open <strong>Settings → Apps → Nova</strong>.</li>
               <li>Tap the <strong>⋮ menu</strong> in the top-right corner.</li>
               <li>Choose <strong>Allow restricted settings</strong> and confirm with PIN/fingerprint.</li>
-              <li>Then enable the service under <strong>Settings → Accessibility → Installed apps → Shadow</strong>.</li>
+              <li>Then enable the service under <strong>Settings → Accessibility → Installed apps → Nova</strong>.</li>
             </ol>
-            <p>Shadow never disables its own protection, and double-pressing Volume Down stops the agent instantly (kill switch).</p>
+            <p>Nova never disables its own protection, and double-pressing Volume Down stops the agent instantly (kill switch).</p>
           </>
         )}
 
@@ -111,7 +111,7 @@ export default function DocsContent() {
           <>
             <p>Har action screen ko chhoone se pehle SafetyGate se guzarta hai:</p>
             <ul>
-              <li><strong>Blocked:</strong> password fields, OTP/PIN type karna, factory reset, device admin, Shadow ki apni protection band karna.</li>
+              <li><strong>Blocked:</strong> password fields, OTP/PIN type karna, factory reset, device admin, Nova ki apni protection band karna.</li>
               <li><strong>Confirm required:</strong> payment/UPI, delete/uninstall/clear data, message bhejna, permission grant karna, payment apps kholna.</li>
               <li><strong>Safe:</strong> normal navigation — tap, scroll, app kholna, back/home.</li>
             </ul>
@@ -121,7 +121,7 @@ export default function DocsContent() {
           <>
             <p>Every action passes the SafetyGate before anything touches the screen:</p>
             <ul>
-              <li><strong>Blocked:</strong> password fields, typing OTP/PIN, factory reset, device admin, disabling Shadow&apos;s own protection.</li>
+              <li><strong>Blocked:</strong> password fields, typing OTP/PIN, factory reset, device admin, disabling Nova&apos;s own protection.</li>
               <li><strong>Confirm required:</strong> payments/UPI, delete/uninstall/clear data, sending messages, granting permissions, opening payment apps.</li>
               <li><strong>Safe:</strong> ordinary navigation — tap, scroll, open app, back/home.</li>
             </ul>

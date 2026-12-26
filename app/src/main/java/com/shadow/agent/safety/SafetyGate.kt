@@ -34,7 +34,7 @@ class SafetyGate {
         if (target?.isPassword == true) {
             return SafetyVerdict(
                 RiskLevel.BLOCKED,
-                "Shadow never touches password fields"
+                "Nova never touches password fields"
             )
         }
         if (containsAny(haystack, BLOCKED_PHRASES) ||
@@ -51,7 +51,7 @@ class SafetyGate {
         ) {
             return SafetyVerdict(
                 RiskLevel.BLOCKED,
-                "Shadow never enters OTP or PIN codes"
+                "Nova never enters OTP or PIN codes"
             )
         }
         if (packageName == SHADOW_PACKAGE &&
@@ -59,7 +59,7 @@ class SafetyGate {
         ) {
             return SafetyVerdict(
                 RiskLevel.BLOCKED,
-                "Shadow's safety protection cannot be disabled by the agent"
+                "Nova's safety protection cannot be disabled by the agent"
             )
         }
 
@@ -143,6 +143,7 @@ class SafetyGate {
             "turn off safety",
             "safety strict mode",
             "disable shadow",
+            "disable nova",
             "stop protection"
         )
         private val PAYMENT_PHRASES = listOf(

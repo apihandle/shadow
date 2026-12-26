@@ -26,7 +26,7 @@ function drawScreen(canvas: HTMLCanvasElement, t: number) {
 
   ctx.fillStyle = "#a1a1aa"; ctx.font = "500 25px Inter, sans-serif";
   ctx.textAlign = "center";
-  ctx.fillText("Shadow · Offline AI Agent", W / 2, 92);
+  ctx.fillText("Nova · Offline AI Agent", W / 2, 92);
   ctx.fillStyle = "#52525b"; ctx.font = "italic 23px Inter, sans-serif";
   ctx.fillText("Listening locally", W / 2, H - 218);
 

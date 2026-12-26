@@ -1,5 +1,5 @@
 import SupportForm from "@/components/SupportForm";
-export const metadata = { title: "Shadow Support" };
+export const metadata = { title: "Nova Support" };
 export default function SupportPage() {
   return (
     <div className="wrap">

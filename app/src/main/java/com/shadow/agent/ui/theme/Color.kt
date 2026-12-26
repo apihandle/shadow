@@ -40,3 +40,33 @@ val ShadowSurfaceSoft = Color(0xFF17171C)
 
 /** Slightly lighter soft surface for pills/dock. */
 val ShadowSurfaceRaised = Color(0xFF1E1E24)
+
+/** Light appearance (v1.4.0, default): soft blue gradient top. */
+val NovaLightBackgroundStart = Color(0xFFEDF4FF)
+
+/** Light appearance gradient bottom. */
+val NovaLightBackgroundEnd = Color(0xFFDCE8FC)
+
+/** Light appearance white card surface. */
+val NovaLightCard = Color(0xFFFFFFFF)
+
+/** Light appearance slightly tinted raised surface (pills/rows). */
+val NovaLightSurfaceRaised = Color(0xFFEAF1FE)
+
+/** Light appearance deep navy primary text. */
+val NovaLightTextPrimary = Color(0xFF102A4C)
+
+/** Light appearance muted blue-gray secondary text. */
+val NovaLightTextSecondary = Color(0xFF5B7299)
+
+/** Light appearance primary blue (mic, send, selected states). */
+val NovaBlue = Color(0xFF2470E0)
+
+/** Darker blue for the raised mic gradient. */
+val NovaBlueDeep = Color(0xFF1B5FD9)
+
+/** Peach aura around the obsidian sphere (light appearance). */
+val NovaPeach = Color(0xFFFFB08A)
+
+/** Golden orbital rings around the sphere. */
+val NovaGold = Color(0xFFF0B429)
