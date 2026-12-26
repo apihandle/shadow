@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -30,11 +32,11 @@ android {
     // local/PR builds still work. Never commit the keystore/passwords.
     val keystorePath = System.getenv("KEYSTORE_PATH")
     val hasReleaseKeystore = !keystorePath.isNullOrBlank() &&
-        java.io.File(keystorePath).exists()
+        File(keystorePath).exists()
     signingConfigs {
         create("release") {
             if (hasReleaseKeystore) {
-                storeFile = java.io.File(keystorePath!!)
+                storeFile = File(keystorePath!!)
                 storePassword = System.getenv("KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("KEY_ALIAS")
                 keyPassword = System.getenv("KEY_PASSWORD")
