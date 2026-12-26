@@ -29,12 +29,12 @@ jobs:
       - name: Rename and checksum
         run: |
           ls -la
-          mv app-debug.apk Shadow-v1.3.1-universal.apk
-          sha256sum Shadow-v1.3.1-universal.apk
-          echo "Size (bytes): $(stat -c%s Shadow-v1.3.1-universal.apk)"
-          stat -c%s Shadow-v1.3.1-universal.apk
-      - name: Create GitHub Release v1.3.1
+          mv app-release.apk Shadow-v1.3.2-universal.apk
+          sha256sum Shadow-v1.3.2-universal.apk
+          echo "Size (bytes): $(stat -c%s Shadow-v1.3.2-universal.apk)"
+          stat -c%s Shadow-v1.3.2-universal.apk
+      - name: Create GitHub Release v1.3.2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.3.1 Shadow-v1.3.1-universal.apk --repo apihandle/shadow --title "Shadow v1.3.1" --notes "Shadow v1.3.1 - autonomous screen control. get_screen_elements, reliable tap, type_text submit + press_enter. In-app auto-update ready."
+          gh release create v1.3.2 Shadow-v1.3.2-universal.apk --repo apihandle/shadow --title "Shadow v1.3.2" --notes "Shadow v1.3.2 - permanent signing, reliable scroll, scroll_and_find, web_search, adaptive settle."
