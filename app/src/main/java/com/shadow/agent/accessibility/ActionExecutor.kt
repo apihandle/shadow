@@ -337,7 +337,7 @@ class ActionExecutor(
         val node = findLiveNode { it.isEditable && it.isFocused }
             ?: findLiveNode { it.isEditable } ?: return false
         val ok = runCatching {
-            node.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }.getOrDefault(false)
         @Suppress("DEPRECATION")
         runCatching { node.recycle() }
