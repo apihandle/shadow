@@ -998,6 +998,8 @@ private fun ToolsContent(
         "type_text" to "Text type karke search/submit karo",
         "get_screen_elements" to "Screen par kya hai, khud dekho",
         "press_enter" to "Enter/Search dabao",
+        "scroll_and_find" to "Scroll karke item dhundho",
+        "web_search" to "Web par search karo",
         "open_settings" to "Settings kholo"
     )
     Column(

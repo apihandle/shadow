@@ -1,6 +1,6 @@
 # Shadow
 
-**Shadow** (`com.shadow.agent`) v1.3.1 is a real-time voice AI agent for
+**Shadow** (`com.shadow.agent`) v1.3.2 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its

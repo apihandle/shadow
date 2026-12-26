@@ -162,7 +162,8 @@ fun UpdateBottomSheet(
             if (release.changelog.isNotBlank()) {
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    release.changelog, color = ShadowTextSecondary,
+                    UpdateLogic.cleanReleaseNotes(release.changelog),
+                    color = ShadowTextSecondary,
                     fontSize = 14.sp, lineHeight = 20.sp
                 )
             }

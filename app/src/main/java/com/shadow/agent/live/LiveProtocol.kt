@@ -124,6 +124,10 @@ object LiveProtocol {
             "and check again before giving up. Only ask the user when " +
             "SafetyGate blocks an action (payments, OTP, delete) or no " +
             "matching element exists after checking and scrolling. " +
+            "Use scroll_and_find to locate off-screen items instead " +
+            "of repeated manual scrolls. For web/global search use " +
+            "web_search; for in-app search open the app, tap its " +
+            "search icon, then type_text with submit=true. " +
             "Never ask for passwords, OTPs, or PINs, and never " +
             "attempt payments."
 
@@ -137,9 +141,17 @@ object LiveProtocol {
         ))
         add(declaration("go_home", "Go to the Android home screen.", emptyMap()))
         add(declaration("go_back", "Press the Android back button.", emptyMap()))
-        add(declaration(
-            "scroll", "Scroll the current screen.",
-            mapOf("direction" to "One of: up, down, left, right.")
+        add(typedDeclaration(
+            "scroll",
+            "Scroll the current screen reliably (node scroll with " +
+                "gesture fallback). Result says if content changed.",
+            listOf(
+                Triple("direction", "STRING",
+                    "One of: up, down, left, right."),
+                Triple("amount", "STRING",
+                    "Optional: small, medium (default), large.")
+            ),
+            required = listOf("direction")
         ))
         add(declaration(
             "tap_element", "Tap a visible element by its text or label.",
@@ -169,6 +181,28 @@ object LiveProtocol {
             "press_enter",
             "Press Enter/Search/Go to submit the current form or search.",
             emptyMap()
+        ))
+        add(typedDeclaration(
+            "scroll_and_find",
+            "Scroll until an element matching query is visible, " +
+                "optionally tap it. Use for off-screen items.",
+            listOf(
+                Triple("query", "STRING",
+                    "Text/label/description to find."),
+                Triple("direction", "STRING",
+                    "Optional: down (default), up, left, right."),
+                Triple("maxScrolls", "INTEGER",
+                    "Optional max scrolls, default 6."),
+                Triple("tap", "BOOLEAN",
+                    "Tap the element when found. Default false.")
+            ),
+            required = listOf("query")
+        ))
+        add(declaration(
+            "web_search",
+            "Search the web in the browser. Use when the user asks " +
+                "to search the web or no specific app is named.",
+            mapOf("query" to "The web search query.")
         ))
         add(declaration(
             "open_settings", "Open Android Settings, optionally a section.",
@@ -366,6 +400,20 @@ object LiveProtocol {
         )
         "get_screen_elements" -> PlannedAction(AgentActionType.WAIT)
         "press_enter" -> PlannedAction(AgentActionType.TAP, text = "search")
+        "scroll_and_find" -> PlannedAction(
+            AgentActionType.SCROLL,
+            text = call.args["query"].orEmpty(),
+            direction = when (call.args["direction"]?.lowercase()) {
+                "up" -> ScrollDirection.UP
+                "left" -> ScrollDirection.LEFT
+                "right" -> ScrollDirection.RIGHT
+                else -> ScrollDirection.DOWN
+            }
+        )
+        "web_search" -> PlannedAction(
+            AgentActionType.OPEN_APP,
+            text = "web search " + call.args["query"].orEmpty()
+        )
         "open_settings" -> PlannedAction(
             AgentActionType.OPEN_APP,
             text = "settings ${call.args["setting"].orEmpty()}".trim()
@@ -398,7 +446,8 @@ object LiveProtocol {
                     "Ask the user to confirm, do not retry automatically."
             )
         }
-        if (!accessibilityAvailable && call.name != "open_settings") {
+        if (!accessibilityAvailable && call.name != "open_settings" &&
+            call.name != "web_search") {
             return ToolOutcome(
                 ToolDecision.ACCESSIBILITY_OFF,
                 "Shadow's Accessibility Service is off, so device control " +

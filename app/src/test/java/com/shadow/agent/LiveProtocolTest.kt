@@ -61,7 +61,8 @@ class LiveProtocolTest {
             listOf(
                 "open_app", "go_home", "go_back", "scroll",
                 "tap_element", "type_text",
-                "get_screen_elements", "press_enter", "open_settings"
+                "get_screen_elements", "press_enter",
+                "scroll_and_find", "web_search", "open_settings"
             ),
             names
         )

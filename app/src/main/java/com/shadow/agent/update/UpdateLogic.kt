@@ -224,6 +224,27 @@ object UpdateLogic {
         expectedHex.isNotBlank() &&
             actualHex.equals(expectedHex.trim(), ignoreCase = true)
 
+    /**
+     * Release notes for display: strip markdown headings, bullets,
+     * bold/italic/code markers and links so the update sheet never
+     * shows raw "## Shadow vX" / "-" symbols.
+     */
+    fun cleanReleaseNotes(markdown: String): String = markdown
+        .lines()
+        .map { raw ->
+            var line = raw.trim()
+            line = line.replace(Regex("^#{1,6}\\s*"), "")
+            line = line.replace(Regex("^[-*+]\\s+"), "• ")
+            line = line.replace(Regex("^\\d+[.)]\\s+"), "• ")
+            line = line.replace(Regex("\\[(.+?)]\\([^)]*\\)"), "$1")
+            line = line.replace("**", "").replace("__", "")
+            line = line.replace("`", "")
+            line = line.replace(Regex("(?<!\\w)\\*([^*]+)\\*(?!\\w)"), "$1")
+            line.trim()
+        }
+        .filter { it.isNotBlank() }
+        .joinToString("\n")
+
     fun formatMb(bytes: Long): String =
         if (bytes <= 0) "—" else "%.1f MB".format(bytes / 1_048_576.0)
 

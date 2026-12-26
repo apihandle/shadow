@@ -7,8 +7,10 @@ import com.shadow.agent.accessibility.ExecutionResult
 import com.shadow.agent.accessibility.ScreenSnapshot
 import com.shadow.agent.accessibility.ShadowAccessibilityService
 import com.shadow.agent.accessibility.ScreenLogic
+import com.shadow.agent.accessibility.ScrollLogic
+import android.app.SearchManager
+import android.net.Uri
 import com.shadow.agent.accessibility.UiElement
-import kotlinx.coroutines.delay
 import com.shadow.agent.safety.AgentActionType
 import com.shadow.agent.safety.PlannedAction
 import com.shadow.agent.safety.SafetyGate
@@ -59,6 +61,9 @@ class ToolExecutor(
         if (call.name == "open_settings") {
             return openSettings(call.args["setting"].orEmpty())
         }
+        if (call.name == "web_search") {
+            return webSearch(call.args["query"].orEmpty())
+        }
 
         val service = ShadowAccessibilityService.instance
         if (service == null) {
@@ -104,6 +109,50 @@ class ToolExecutor(
                 return decision
             }
             else -> Unit
+        }
+
+        if (call.name == "scroll") {
+            val outcome = service.actionExecutor.scrollReliable(
+                direction = call.args["direction"].orEmpty(),
+                amount = ScrollLogic.parseAmount(call.args["amount"])
+            )
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Done: scrolled ${call.args["direction"].orEmpty()} " +
+                    "via ${outcome.method}, contentChanged=" +
+                    "${outcome.contentChanged}" +
+                    if (!outcome.contentChanged) {
+                        " (page end reached or nothing to scroll)"
+                    } else {
+                        ""
+                    } + screenSuffix(service)
+            )
+        }
+        if (call.name == "scroll_and_find") {
+            val query = call.args["query"].orEmpty()
+            val tapWanted = ScrollLogic.boolArg(call.args["tap"])
+            val (found, tapped, scrolls) =
+                service.actionExecutor.scrollAndFind(
+                    query = query,
+                    direction = call.args["direction"] ?: "down",
+                    maxScrolls = ScrollLogic.clampMaxScrolls(
+                        call.args["maxScrolls"]
+                    ),
+                    tap = tapWanted
+                )
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                when {
+                    found && tapWanted ->
+                        "Done: found \"$query\" after $scrolls " +
+                            "scroll(s), tapped=$tapped"
+                    found ->
+                        "Done: found \"$query\" after $scrolls scroll(s)"
+                    else ->
+                        "Not found: \"$query\" after $scrolls " +
+                            "scroll(s) (end of page or max reached)"
+                } + screenSuffix(service)
+            )
         }
 
         // Autonomous paths with reliable tap/type/submit pipelines.
@@ -217,12 +266,52 @@ class ToolExecutor(
     private suspend fun screenSuffix(
         service: ShadowAccessibilityService
     ): String {
-        delay(SCREEN_SETTLE_MS)
-        val snap = runCatching { service.captureSnapshot() }
-            .getOrNull() ?: return ""
+        // Adaptive settle (v1.3.2): snapshot only after the screen
+        // stabilizes; one structured retry on transient failure.
+        val snap = runCatching { service.actionExecutor.waitForSettle() }
+            .getOrElse {
+                runCatching { service.actionExecutor.waitForSettle() }
+                    .getOrNull()
+            } ?: return ""
         return " | Screen now: " + ScreenLogic.snapshotJson(
             snap.packageName, snap.elements.map { it.toRawNode() }
         )
+    }
+
+    /** Global web search: ACTION_WEB_SEARCH, browser URL fallback. */
+    private fun webSearch(query: String): ToolOutcome {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE, "web_search needs a query."
+            )
+        }
+        val webIntent = Intent(Intent.ACTION_WEB_SEARCH)
+            .putExtra(SearchManager.QUERY, q)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = runCatching {
+            appContext.startActivity(webIntent); true
+        }.getOrDefault(false)
+        if (opened) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE, "Done: web search for \"$q\""
+            )
+        }
+        val url = "https://www.google.com/search?q=" + Uri.encode(q)
+        return runCatching {
+            appContext.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Done: opened browser search for \"$q\""
+            )
+        }.getOrElse {
+            ToolOutcome(
+                ToolDecision.EXECUTE, "Could not open web search."
+            )
+        }
     }
 
     private fun describe(call: ToolCall): String = when (call.name) {
@@ -237,11 +326,13 @@ class ToolExecutor(
             "typed the text"
         }
         "press_enter" -> "pressed Enter/Search"
+        "scroll_and_find" ->
+            "searched screen for ${call.args["query"].orEmpty()}"
+        "web_search" -> "web searched ${call.args["query"].orEmpty()}"
         "get_screen_elements" -> "inspected the screen"
         else -> call.name
     }
 }
 
 
-private val SNAPSHOT_TOOLS = setOf("open_app", "scroll")
-private const val SCREEN_SETTLE_MS = 700L
+private val SNAPSHOT_TOOLS = setOf("open_app", "scroll", "go_home", "go_back")

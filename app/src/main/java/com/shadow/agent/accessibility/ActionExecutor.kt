@@ -362,6 +362,138 @@ class ActionExecutor(
         return dispatchGesture(path, TAP_MS)
     }
 
+
+    // ---- v1.3.2 reliable scroll / search / settle -------------------
+
+    /**
+     * Adaptive settle: poll package+content hash every ~175 ms until
+     * stable across 2 checks (cap ~2.8 s). Returns settled snapshot.
+     */
+    suspend fun waitForSettle(): ScreenSnapshot {
+        val tracker = SettleTracker()
+        var snapshot = service.captureSnapshot()
+        while (true) {
+            val key = ScrollLogic.contentHash(
+                snapshot.packageName,
+                snapshot.elements.map { it.toRawNode() }
+            )
+            when (tracker.poll(key, System.currentTimeMillis())) {
+                "SETTLED", "TIMEOUT" -> return snapshot
+                else -> {
+                    delay(SETTLE_POLL_MS)
+                    snapshot = service.captureSnapshot()
+                }
+            }
+        }
+    }
+
+    /**
+     * Reliable scroll: ACTION_SCROLL_* on largest scrollable node,
+     * else gesture swipe from display metrics. Reports whether the
+     * screen content actually changed (end-of-page detection).
+     */
+    suspend fun scrollReliable(
+        direction: String,
+        amount: ScrollAmount = ScrollAmount.MEDIUM
+    ): ScrollOutcome {
+        val dir = ScrollLogic.parseDirection(direction)
+        val before = service.captureSnapshot()
+        val beforeHash = ScrollLogic.contentHash(
+            before.packageName, before.elements.map { it.toRawNode() }
+        )
+        var method = "none"
+        var performed = false
+        val container = ScrollLogic.largestScrollable(
+            before.elements.map { it.toRawNode() }
+        )
+        if (container != null && (dir == "down" || dir == "up")) {
+            val node = findLiveNodeAt(container.centerX, container.centerY) {
+                it.isScrollable
+            }
+            if (node != null) {
+                val action = if (dir == "down") {
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                } else {
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                }
+                performed = runCatching { node.performAction(action) }
+                    .getOrDefault(false)
+                @Suppress("DEPRECATION")
+                runCatching { node.recycle() }
+                if (performed) method = "node"
+            }
+        }
+        if (!performed) {
+            val metrics = service.resources.displayMetrics
+            val plan = ScrollLogic.swipePlan(
+                dir, amount, metrics.widthPixels, metrics.heightPixels
+            )
+            cursorOverlayManager.moveTo(
+                plan.startX.toInt(), plan.startY.toInt()
+            )
+            delay(CURSOR_SETTLE_MS)
+            val path = Path().apply {
+                moveTo(plan.startX, plan.startY)
+                lineTo(plan.endX, plan.endY)
+            }
+            performed = dispatchGesture(path, plan.durationMs)
+            if (performed) method = "gesture"
+            cursorOverlayManager.moveTo(
+                plan.endX.toInt(), plan.endY.toInt()
+            )
+        }
+        val after = waitForSettle()
+        val afterHash = ScrollLogic.contentHash(
+            after.packageName, after.elements.map { it.toRawNode() }
+        )
+        return ScrollOutcome(
+            performed = performed,
+            contentChanged = ScrollLogic.contentChanged(
+                beforeHash, afterHash
+            ),
+            method = method
+        )
+    }
+
+    /**
+     * Scroll until [query] is visible (early stop at page end), then
+     * optionally tap it. Returns (found, tapped, scrollsDone).
+     */
+    suspend fun scrollAndFind(
+        query: String,
+        direction: String = "down",
+        maxScrolls: Int = 6,
+        tap: Boolean = false
+    ): Triple<Boolean, Boolean, Int> {
+        var scrolls = 0
+        var lastChanged = true
+        while (true) {
+            val snapshot = waitForSettle()
+            val raw = snapshot.elements.map { it.toRawNode() }
+            val match = ScreenLogic.matchTapTarget(raw, query)
+            when (ScrollLogic.findStep(
+                match != null, scrolls, maxScrolls, lastChanged
+            )) {
+                "FOUND" -> {
+                    var tapped = false
+                    if (tap && match != null) {
+                        val element = snapshot.elementById(match.id)
+                        if (element != null) {
+                            tapped = tapElement(element, raw)
+                        }
+                    }
+                    return Triple(true, tapped, scrolls)
+                }
+                "SCROLL_AGAIN" -> {
+                    val outcome = scrollReliable(direction)
+                    scrolls++
+                    lastChanged = outcome.contentChanged
+                }
+                else -> return Triple(false, false, scrolls)
+            }
+        }
+    }
+
     private fun findLiveNodeAt(
         x: Int,
         y: Int,
@@ -421,5 +553,6 @@ class ActionExecutor(
         private const val SUBMIT_WAIT_MS = 300L
         private const val GESTURE_TIMEOUT_MS = 3000L
         private const val SWIPE_FRACTION = 0.6f
+        private const val SETTLE_POLL_MS = 175L
     }
 }

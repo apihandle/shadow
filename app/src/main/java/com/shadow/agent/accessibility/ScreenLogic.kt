@@ -225,3 +225,143 @@ object ScreenLogic {
             listOf("SUBMIT_BUTTON", "IME_ACTION_TAP")
         }
 }
+
+/** Scroll amount for the scroll / scroll_and_find tools. */
+enum class ScrollAmount { SMALL, MEDIUM, LARGE }
+
+/** Gesture swipe geometry (pure, unit-tested). */
+data class SwipePlan(
+    val startX: Float, val startY: Float,
+    val endX: Float, val endY: Float,
+    val durationMs: Long
+)
+
+/** Outcome of one reliable scroll attempt. */
+data class ScrollOutcome(
+    val performed: Boolean,
+    val contentChanged: Boolean,
+    val method: String
+)
+
+/**
+ * Pure scroll / search / settle decisions (v1.3.2), JVM unit-tested:
+ * swipe geometry from real screen size, largest scrollable container,
+ * content-change detection, scroll_and_find early-stop, and adaptive
+ * screen-settle stabilization.
+ */
+object ScrollLogic {
+
+    fun parseAmount(value: String?): ScrollAmount =
+        when (value?.lowercase()?.trim()) {
+            "small" -> ScrollAmount.SMALL
+            "large" -> ScrollAmount.LARGE
+            else -> ScrollAmount.MEDIUM
+        }
+
+    fun parseDirection(value: String?): String =
+        when (value?.lowercase()?.trim()) {
+            "up", "left", "right" -> value.lowercase().trim()
+            else -> "down"
+        }
+
+    /**
+     * Swipe that reveals more content in [direction]: "down" drags
+     * 75% -> 25% vertically (medium), scaled by amount, 350 ms so
+     * YouTube/Instagram/Chrome/Settings register it cleanly.
+     */
+    fun swipePlan(
+        direction: String,
+        amount: ScrollAmount,
+        widthPx: Int,
+        heightPx: Int
+    ): SwipePlan {
+        val fraction = when (amount) {
+            ScrollAmount.SMALL -> 0.30f
+            ScrollAmount.MEDIUM -> 0.50f
+            ScrollAmount.LARGE -> 0.70f
+        }
+        val cx = widthPx / 2f
+        val cy = heightPx / 2f
+        val dx = widthPx * fraction / 2f
+        val dy = heightPx * fraction / 2f
+        return when (parseDirection(direction)) {
+            "up" -> SwipePlan(cx, cy - dy, cx, cy + dy, 350L)
+            "left" -> SwipePlan(cx + dx, cy, cx - dx, cy, 350L)
+            "right" -> SwipePlan(cx - dx, cy, cx + dx, cy, 350L)
+            else -> SwipePlan(cx, cy + dy, cx, cy - dy, 350L)
+        }
+    }
+
+    /** Largest scrollable container by area, or null. */
+    fun largestScrollable(nodes: List<RawNode>): RawNode? =
+        nodes.filter { it.isScrollable }
+            .maxByOrNull {
+                (it.boundsRight - it.boundsLeft).toLong() *
+                    (it.boundsBottom - it.boundsTop)
+            }
+
+    /** Stable content fingerprint of a screen (package + labels). */
+    fun contentHash(packageName: String, nodes: List<RawNode>): String {
+        val body = ScreenLogic.filterElements(nodes)
+            .joinToString("|") {
+                "${it.text}#${it.contentDescription}#${it.boundsTop}"
+            }
+        return packageName + ":" + body.hashCode().toString(16)
+    }
+
+    fun contentChanged(beforeHash: String, afterHash: String): Boolean =
+        beforeHash != afterHash
+
+    /**
+     * scroll_and_find loop decision: FOUND / SCROLL_AGAIN / STOP_END
+     * (content unchanged = end of page) / STOP_MAX.
+     */
+    fun findStep(
+        found: Boolean,
+        scrollsDone: Int,
+        maxScrolls: Int,
+        lastContentChanged: Boolean
+    ): String = when {
+        found -> "FOUND"
+        scrollsDone >= maxScrolls.coerceIn(0, 20) -> "STOP_MAX"
+        scrollsDone > 0 && !lastContentChanged -> "STOP_END"
+        else -> "SCROLL_AGAIN"
+    }
+
+    fun clampMaxScrolls(value: String?): Int =
+        (value?.toIntOrNull() ?: 6).coerceIn(0, 20)
+
+    fun boolArg(value: String?, default: Boolean = false): Boolean =
+        when (value?.lowercase()?.trim()) {
+            "true", "1", "yes" -> true
+            "false", "0", "no" -> false
+            else -> default
+        }
+}
+
+/**
+ * Adaptive screen-settle tracker: settled when the same
+ * package+hash is seen in 2 consecutive checks; timed out at cap.
+ */
+class SettleTracker(
+    private val maxWaitMs: Long = 2_800L,
+    private val requiredStableChecks: Int = 2
+) {
+    private var lastKey: String? = null
+    private var stableChecks = 0
+    private var startedAtMs: Long? = null
+
+    /** Returns SETTLED / WAITING / TIMEOUT for this poll. */
+    fun poll(key: String, nowMs: Long): String {
+        val start = startedAtMs ?: nowMs.also { startedAtMs = it }
+        if (key == lastKey) stableChecks++ else {
+            lastKey = key
+            stableChecks = 1
+        }
+        return when {
+            stableChecks >= requiredStableChecks -> "SETTLED"
+            nowMs - start >= maxWaitMs -> "TIMEOUT"
+            else -> "WAITING"
+        }
+    }
+}
