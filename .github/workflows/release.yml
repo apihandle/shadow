@@ -37,4 +37,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.4.0 Nova-v1.4.0-universal.apk --repo apihandle/shadow --title "Nova v1.4.0" --notes "Nova v1.4.0 - permanent signing, reliable scroll, scroll_and_find, web_search, adaptive settle."
+          gh release create v1.4.0 Nova-v1.4.0-universal.apk --repo apihandle/shadow --title "Nova v1.4.0" --notes "Nova v1.4.0 by Dark Shadow - rebrand, 3D splash, airy home, Study Teacher Mode."
