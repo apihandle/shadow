@@ -17,8 +17,23 @@ data class UiElement(
     val isEditable: Boolean,
     val isScrollable: Boolean,
     val isCheckable: Boolean,
-    val isPassword: Boolean
-)
+    val isPassword: Boolean,
+    val hintText: String = "",
+    val viewId: String = "",
+    val isFocused: Boolean = false,
+    val parentId: Int? = null
+) {
+    fun toRawNode(): RawNode = RawNode(
+        id = id, text = text, contentDescription = contentDesc,
+        hintText = hintText, viewId = viewId, className = className,
+        isClickable = isClickable, isEditable = isEditable,
+        isFocused = isFocused, isPassword = isPassword,
+        isScrollable = isScrollable, isCheckable = isCheckable,
+        boundsLeft = bounds.left, boundsTop = bounds.top,
+        boundsRight = bounds.right, boundsBottom = bounds.bottom,
+        parentId = parentId
+    )
+}
 
 /** Compact, privacy-redacted view of the current screen for the local LLM. */
 data class ScreenSnapshot(
@@ -41,6 +56,8 @@ data class ScreenSnapshot(
  */
 class UiTreeSerializer {
 
+    private var tempCounter = 1
+
     fun serialize(
         root: AccessibilityNodeInfo?,
         screenWidth: Int,
@@ -55,13 +72,22 @@ class UiTreeSerializer {
             )
         }
         val packageName = root.packageName?.toString().orEmpty()
+        tempCounter = 1
         val collected = ArrayList<UiElement>()
-        traverse(root, screenWidth, screenHeight, collected, isRoot = true)
+        traverse(root, screenWidth, screenHeight, collected, isRoot = true, parentTempId = null)
 
-        val deduplicated = deduplicate(collected)
+        val sorted = deduplicate(collected)
             .sortedWith(compareBy({ it.bounds.top }, { it.bounds.left }))
             .take(MAX_ELEMENTS)
-            .mapIndexed { index, element -> element.copy(id = index + 1) }
+        val idRemap = sorted.mapIndexed { index, element ->
+            element.id to index + 1
+        }.toMap()
+        val deduplicated = sorted.mapIndexed { index, element ->
+            element.copy(
+                id = index + 1,
+                parentId = element.parentId?.let { idRemap[it] }
+            )
+        }
 
         val compactText = deduplicated.joinToString(separator = "\n") { element ->
             buildString {
@@ -93,8 +119,10 @@ class UiTreeSerializer {
         screenWidth: Int,
         screenHeight: Int,
         collected: MutableList<UiElement>,
-        isRoot: Boolean = false
+        isRoot: Boolean = false,
+        parentTempId: Int? = null
     ) {
+        var myTempId: Int? = null
         try {
             if (node.isVisibleToUser) {
                 val bounds = Rect()
@@ -103,12 +131,15 @@ class UiTreeSerializer {
                     bounds.right > 0 && bounds.bottom > 0 &&
                     bounds.left < screenWidth && bounds.top < screenHeight
                 if (onScreen) {
-                    toElement(node, bounds)?.let { collected.add(it) }
+                    toElement(node, bounds, parentTempId)?.let {
+                        myTempId = tempCounter++
+                        collected.add(it.copy(id = myTempId!!))
+                    }
                 }
             }
             for (index in 0 until node.childCount) {
                 val child = node.getChild(index) ?: continue
-                traverse(child, screenWidth, screenHeight, collected)
+                traverse(child, screenWidth, screenHeight, collected, parentTempId = myTempId ?: parentTempId)
             }
         } finally {
             if (!isRoot) {
@@ -118,7 +149,11 @@ class UiTreeSerializer {
         }
     }
 
-    private fun toElement(node: AccessibilityNodeInfo, bounds: Rect): UiElement? {
+    private fun toElement(
+        node: AccessibilityNodeInfo,
+        bounds: Rect,
+        parentTempId: Int? = null
+    ): UiElement? {
         val isPassword = node.isPassword
         val rawText = node.text?.toString()?.trim().orEmpty()
         val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
@@ -144,7 +179,9 @@ class UiTreeSerializer {
 
         val actionable = node.isClickable || isEditable ||
             node.isScrollable || node.isCheckable || node.isLongClickable
-        val textBearing = text.isNotBlank() || contentDesc.isNotBlank()
+        val textBearing = text.isNotBlank() || contentDesc.isNotBlank() ||
+            !node.hintText.isNullOrBlank() ||
+            !node.viewIdResourceName.isNullOrBlank()
         if (!actionable && !textBearing) return null
 
         return UiElement(
@@ -162,7 +199,13 @@ class UiTreeSerializer {
             isEditable = isEditable,
             isScrollable = node.isScrollable,
             isCheckable = node.isCheckable,
-            isPassword = isPassword
+            isPassword = isPassword,
+            hintText = if (isPassword) "" else
+                node.hintText?.toString()?.trim().orEmpty()
+                    .take(MAX_LABEL_LENGTH),
+            viewId = node.viewIdResourceName.orEmpty(),
+            isFocused = node.isFocused,
+            parentId = parentTempId
         )
     }
 

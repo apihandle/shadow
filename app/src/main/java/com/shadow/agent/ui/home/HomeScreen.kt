@@ -607,11 +607,13 @@ private fun StatusCard(
             Text(title, color = ShadowTextSecondary, fontSize = 12.sp)
             Spacer(Modifier.height(6.dp))
             Text(
-                value, color = ShadowTextPrimary, fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold
+                value, color = ShadowTextPrimary, fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1, softWrap = false
             )
             Spacer(Modifier.height(3.dp))
-            Text(detail, color = ShadowTextSecondary, fontSize = 11.sp)
+            Text(detail, color = ShadowTextSecondary, fontSize = 11.sp,
+                maxLines = 1, softWrap = false)
         }
     }
 }
@@ -993,7 +995,9 @@ private fun ToolsContent(
         "go_back" to "Back dabao",
         "scroll" to "Screen scroll karo",
         "tap_element" to "Button ya item tap karo",
-        "type_text" to "Text type karo",
+        "type_text" to "Text type karke search/submit karo",
+        "get_screen_elements" to "Screen par kya hai, khud dekho",
+        "press_enter" to "Enter/Search dabao",
         "open_settings" to "Settings kholo"
     )
     Column(

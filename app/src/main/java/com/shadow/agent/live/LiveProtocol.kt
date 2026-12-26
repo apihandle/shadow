@@ -107,14 +107,25 @@ object LiveProtocol {
     val MODEL_OPTIONS = listOf(FREE_TIER_MODEL, PAID_TIER_MODEL)
 
     const val SYSTEM_INSTRUCTION =
-        "You are Shadow, a concise Android assistant for Vikash. Reply in " +
-            "the user's language: natural Hindi, Hinglish, or English, " +
-            "matching how they speak. Keep spoken replies short (1-3 " +
-            "sentences). Use the device tools when the user asks you to " +
-            "control the phone (open apps, go home/back, scroll, tap, " +
-            "type, open settings); after a tool result, briefly confirm " +
-            "what happened. Never ask for passwords, OTPs, or PINs, and " +
-            "never attempt payments."
+        "You are Shadow, a concise autonomous Android assistant for " +
+            "Vikash. Reply in the user's language: natural Hindi, " +
+            "Hinglish, or English. Keep spoken replies short (1-3 " +
+            "sentences). AUTONOMY RULES: When Accessibility is active, " +
+            "NEVER tell the user to tap a Search icon, button, or text " +
+            "box themselves — do it yourself with tools. Always chain " +
+            "steps autonomously: open_app, then inspect the screen " +
+            "elements returned in the tool result (or call " +
+            "get_screen_elements), then tap_element (e.g. Search), " +
+            "then type_text with submit=true. For any search request " +
+            "(e.g. YouTube par anime search karo) always pass " +
+            "submit=true and verify from the returned screen elements " +
+            "that results actually loaded before confirming. If an " +
+            "element is not visible, call get_screen_elements, scroll, " +
+            "and check again before giving up. Only ask the user when " +
+            "SafetyGate blocks an action (payments, OTP, delete) or no " +
+            "matching element exists after checking and scrolling. " +
+            "Never ask for passwords, OTPs, or PINs, and never " +
+            "attempt payments."
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -134,15 +145,62 @@ object LiveProtocol {
             "tap_element", "Tap a visible element by its text or label.",
             mapOf("text_or_id" to "Visible text or label of the element.")
         ))
+        add(typedDeclaration(
+            "type_text",
+            "Type text into a text field and submit (press Enter/Search) " +
+                "by default. Use submit=true for searches.",
+            listOf(
+                Triple("text", "STRING", "The exact text to type."),
+                Triple("target", "STRING",
+                    "Optional hint/label/id of the input box."),
+                Triple("submit", "BOOLEAN",
+                    "Press Enter/Search after typing. Default true.")
+            ),
+            required = listOf("text")
+        ))
         add(declaration(
-            "type_text", "Type text into the focused text field.",
-            mapOf("text" to "The exact text to type.")
+            "get_screen_elements",
+            "Inspect the current screen: package name and visible " +
+                "interactive elements (id, text, description, bounds). " +
+                "Call this before tapping when unsure what is on screen.",
+            emptyMap()
+        ))
+        add(declaration(
+            "press_enter",
+            "Press Enter/Search/Go to submit the current form or search.",
+            emptyMap()
         ))
         add(declaration(
             "open_settings", "Open Android Settings, optionally a section.",
             mapOf("setting" to "Section: accessibility, wifi, bluetooth, " +
                 "display, sound, apps, battery, or empty for main settings.")
         ))
+    }
+
+    private fun typedDeclaration(
+        name: String,
+        description: String,
+        properties: List<Triple<String, String, String>>,
+        required: List<String>
+    ): JsonObject = buildJsonObject {
+        put("name", name)
+        put("description", description)
+        putJsonObject("parameters") {
+            put("type", "OBJECT")
+            putJsonObject("properties") {
+                properties.forEach { (key, type, desc) ->
+                    putJsonObject(key) {
+                        put("type", type)
+                        put("description", desc)
+                    }
+                }
+            }
+            if (required.isNotEmpty()) {
+                putJsonArray("required") {
+                    required.forEach { add(JsonPrimitive(it)) }
+                }
+            }
+        }
     }
 
     private fun declaration(
@@ -263,6 +321,10 @@ object LiveProtocol {
         "Error: connection timeout (10s) — setupComplete nahi " +
             "aaya. Retry karo." 
 
+    /** type_text submit flag; default true (search bars). */
+    fun submitArg(call: ToolCall): Boolean =
+        call.args["submit"]?.lowercase() != "false"
+
     /** toolResponse matched to the originating call by id. */
     fun buildToolResponseJson(call: ToolCall, outcome: ToolOutcome): String =
         buildJsonObject {
@@ -302,6 +364,8 @@ object LiveProtocol {
         "type_text" -> PlannedAction(
             AgentActionType.TYPE, text = call.args["text"].orEmpty()
         )
+        "get_screen_elements" -> PlannedAction(AgentActionType.WAIT)
+        "press_enter" -> PlannedAction(AgentActionType.TAP, text = "search")
         "open_settings" -> PlannedAction(
             AgentActionType.OPEN_APP,
             text = "settings ${call.args["setting"].orEmpty()}".trim()

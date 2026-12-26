@@ -431,7 +431,9 @@ private fun PermissionsPage(
     PermissionStepCard(
         icon = Icons.Filled.SettingsAccessibility,
         title = "Accessibility Control",
-        subtitle = "Hands-free app open aur screen control ke liye.",
+        subtitle = "Hands-free app open aur screen control ke liye. " +
+            "Restricted setting aaye to App Info → ⋮ → " +
+            "Allow restricted settings",
         verified = state.accessibilityVerified,
         expanded = state.currentStep == PermissionStep.ACCESSIBILITY,
         buttonLabel = "Enable Accessibility",

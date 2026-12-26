@@ -6,7 +6,9 @@ import android.provider.Settings
 import com.shadow.agent.accessibility.ExecutionResult
 import com.shadow.agent.accessibility.ScreenSnapshot
 import com.shadow.agent.accessibility.ShadowAccessibilityService
+import com.shadow.agent.accessibility.ScreenLogic
 import com.shadow.agent.accessibility.UiElement
+import kotlinx.coroutines.delay
 import com.shadow.agent.safety.AgentActionType
 import com.shadow.agent.safety.PlannedAction
 import com.shadow.agent.safety.SafetyGate
@@ -64,6 +66,17 @@ class ToolExecutor(
             return LiveProtocol.decideTool(call, null, false)
         }
 
+        if (call.name == "get_screen_elements") {
+            val snap = service.captureSnapshot()
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Screen elements: " + ScreenLogic.snapshotJson(
+                    snap.packageName,
+                    snap.elements.map { it.toRawNode() }
+                )
+            )
+        }
+
         val snapshot = service.captureSnapshot()
         val resolved = resolveTarget(planned, call, snapshot)
         if (resolved == null) {
@@ -93,6 +106,35 @@ class ToolExecutor(
             else -> Unit
         }
 
+        // Autonomous paths with reliable tap/type/submit pipelines.
+        val special: Boolean? = when (call.name) {
+            "tap_element" -> target?.let {
+                service.actionExecutor.tapElement(
+                    it, snapshot.elements.map { e -> e.toRawNode() }
+                )
+            }
+            "type_text" -> service.actionExecutor.typeTextAdvanced(
+                text = call.args["text"].orEmpty(),
+                targetHint = call.args["target"],
+                submit = LiveProtocol.submitArg(call)
+            )
+            "press_enter" -> service.actionExecutor.pressEnter()
+            else -> null
+        }
+        if (special != null) {
+            return if (special) {
+                ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "Done: ${describe(call)}" + screenSuffix(service)
+                )
+            } else {
+                ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "Failed: ${describe(call)}" + screenSuffix(service)
+                )
+            }
+        }
+
         return when (val result = service.actionExecutor.execute(
             action = action,
             snapshot = snapshot,
@@ -100,7 +142,13 @@ class ToolExecutor(
             safetyPreApproved = true
         )) {
             ExecutionResult.Success -> ToolOutcome(
-                ToolDecision.EXECUTE, "Done: ${describe(call)}"
+                ToolDecision.EXECUTE,
+                "Done: ${describe(call)}" +
+                    if (call.name in SNAPSHOT_TOOLS) {
+                        screenSuffix(service)
+                    } else {
+                        ""
+                    }
             )
             is ExecutionResult.Blocked -> ToolOutcome(
                 ToolDecision.BLOCKED, result.reason
@@ -121,21 +169,24 @@ class ToolExecutor(
         snapshot: ScreenSnapshot
     ): Pair<PlannedAction, UiElement?>? = when (planned.type) {
         AgentActionType.TAP -> {
-            val query = call.args["text_or_id"].orEmpty().trim()
-            val byId = query.toIntOrNull()?.let { snapshot.elementById(it) }
-            val element = byId ?: snapshot.elements.firstOrNull { element ->
-                element.text.equals(query, ignoreCase = true) ||
-                    element.contentDesc.equals(query, ignoreCase = true)
-            } ?: snapshot.elements.firstOrNull { element ->
-                element.text.contains(query, ignoreCase = true) ||
-                    element.contentDesc.contains(query, ignoreCase = true)
+            if (call.name == "press_enter") {
+                planned to snapshot.elements.firstOrNull {
+                    it.isEditable && it.isFocused
+                }
+            } else {
+                val query = call.args["text_or_id"].orEmpty().trim()
+                val raw = snapshot.elements.map { it.toRawNode() }
+                val match = ScreenLogic.matchTapTarget(raw, query)
+                val element = match?.let { snapshot.elementById(it.id) }
+                element?.let { planned.copy(targetId = it.id) to it }
             }
-            element?.let { planned.copy(targetId = it.id) to it }
         }
         AgentActionType.TYPE -> {
-            val editable = snapshot.elements.firstOrNull {
-                it.isEditable && !it.isPassword
-            } ?: snapshot.elements.firstOrNull { it.isEditable }
+            val raw = snapshot.elements.map { it.toRawNode() }
+            val match = ScreenLogic.matchEditable(
+                raw, call.args["target"]
+            )
+            val editable = match?.let { snapshot.elementById(it.id) }
             editable?.let { planned.copy(targetId = it.id) to it }
         }
         else -> planned to null
@@ -162,13 +213,35 @@ class ToolExecutor(
         }
     }
 
+    /** Compact post-action screen snapshot for the model. */
+    private suspend fun screenSuffix(
+        service: ShadowAccessibilityService
+    ): String {
+        delay(SCREEN_SETTLE_MS)
+        val snap = runCatching { service.captureSnapshot() }
+            .getOrNull() ?: return ""
+        return " | Screen now: " + ScreenLogic.snapshotJson(
+            snap.packageName, snap.elements.map { it.toRawNode() }
+        )
+    }
+
     private fun describe(call: ToolCall): String = when (call.name) {
         "open_app" -> "opened ${call.args["app_name"].orEmpty()}"
         "go_home" -> "went to the home screen"
         "go_back" -> "went back"
         "scroll" -> "scrolled ${call.args["direction"].orEmpty()}"
         "tap_element" -> "tapped ${call.args["text_or_id"].orEmpty()}"
-        "type_text" -> "typed the text"
+        "type_text" -> if (LiveProtocol.submitArg(call)) {
+            "typed and submitted: ${call.args["text"].orEmpty()}"
+        } else {
+            "typed the text"
+        }
+        "press_enter" -> "pressed Enter/Search"
+        "get_screen_elements" -> "inspected the screen"
         else -> call.name
     }
 }
+
+
+private val SNAPSHOT_TOOLS = setOf("open_app", "scroll")
+private const val SCREEN_SETTLE_MS = 700L

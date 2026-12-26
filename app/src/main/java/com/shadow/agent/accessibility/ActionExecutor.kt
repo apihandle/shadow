@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 import com.shadow.agent.overlay.CursorOverlayManager
@@ -219,6 +220,191 @@ class ActionExecutor(
         } ?: false
     }
 
+
+    // ---- v1.3.1 autonomous screen control ---------------------------
+
+    /** Tap by label/id: clickable ancestor ACTION_CLICK, else gesture. */
+    suspend fun tapByQuery(query: String): Boolean {
+        val snapshot = service.captureSnapshot()
+        val raw = snapshot.elements.map { it.toRawNode() }
+        val match = ScreenLogic.matchTapTarget(raw, query) ?: return false
+        val element = snapshot.elementById(match.id) ?: return false
+        return tapElement(element, raw)
+    }
+
+    /** Tap a snapshot element reliably (parent click -> gesture). */
+    suspend fun tapElement(element: UiElement, raw: List<RawNode>): Boolean {
+        cursorOverlayManager.moveTo(element.centerX, element.centerY)
+        delay(CURSOR_SETTLE_MS)
+        cursorOverlayManager.triggerRipple()
+        val ancestor = ScreenLogic.clickableAncestor(
+            raw, element.toRawNode()
+        )
+        if (ancestor != null) {
+            val node = findLiveNodeAt(ancestor.centerX, ancestor.centerY) {
+                it.isClickable
+            }
+            if (node != null) {
+                val clicked = runCatching {
+                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }.getOrDefault(false)
+                @Suppress("DEPRECATION")
+                runCatching { node.recycle() }
+                if (clicked) return true
+            }
+        }
+        // Fallback: real gesture at bounds center.
+        val path = Path().apply {
+            moveTo(element.centerX.toFloat(), element.centerY.toFloat())
+        }
+        return dispatchGesture(path, TAP_MS)
+    }
+
+    /**
+     * Type with auto-focus + optional submit (Enter/Search).
+     * Clipboard paste fallback only for non-password fields.
+     */
+    suspend fun typeTextAdvanced(
+        text: String,
+        targetHint: String?,
+        submit: Boolean
+    ): Boolean {
+        val snapshot = service.captureSnapshot()
+        val raw = snapshot.elements.map { it.toRawNode() }
+        val editable = ScreenLogic.matchEditable(raw, targetHint)
+            ?: return false
+        if (editable.isPassword) return false
+        val element = snapshot.elementById(editable.id) ?: return false
+        if (!editable.isFocused) {
+            tapElement(element, raw)
+            delay(FOCUS_WAIT_MS)
+        }
+        val node = findLiveNodeAt(element.centerX, element.centerY) {
+            it.isEditable
+        } ?: return false
+        var typed = false
+        try {
+            if (node.isPassword) return false
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo
+                        .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    text
+                )
+            }
+            typed = node.performAction(
+                AccessibilityNodeInfo.ACTION_SET_TEXT, args
+            )
+            if (!typed) {
+                val clipboard = service.getSystemService(
+                    Context.CLIPBOARD_SERVICE
+                ) as ClipboardManager
+                clipboard.setPrimaryClip(
+                    ClipData.newPlainText("shadow", text)
+                )
+                typed = node.performAction(
+                    AccessibilityNodeInfo.ACTION_PASTE
+                )
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+        }
+        if (!typed) return false
+        if (submit) {
+            delay(SUBMIT_WAIT_MS)
+            return pressEnter(text)
+        }
+        return true
+    }
+
+    /** Press Enter/Search: IME_ENTER (API 30+) -> button -> IME tap. */
+    suspend fun pressEnter(typedText: String = ""): Boolean {
+        for (step in ScreenLogic.submitPlan(Build.VERSION.SDK_INT)) {
+            val done = when (step) {
+                "IME_ENTER" -> imeEnter()
+                "SUBMIT_BUTTON" -> clickSubmitButton(typedText)
+                else -> tapImeActionArea()
+            }
+            if (done) return true
+        }
+        return false
+    }
+
+    private fun imeEnter(): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return false
+        val node = findLiveNode { it.isEditable && it.isFocused }
+            ?: findLiveNode { it.isEditable } ?: return false
+        val ok = runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)
+        }.getOrDefault(false)
+        @Suppress("DEPRECATION")
+        runCatching { node.recycle() }
+        return ok
+    }
+
+    private suspend fun clickSubmitButton(typedText: String): Boolean {
+        val snapshot = service.captureSnapshot()
+        val raw = snapshot.elements.map { it.toRawNode() }
+        val target = ScreenLogic.matchSubmitTarget(raw, typedText)
+            ?: return false
+        val element = snapshot.elementById(target.id) ?: return false
+        return tapElement(element, raw)
+    }
+
+    /** Last resort: tap bottom-right IME action key area. */
+    private suspend fun tapImeActionArea(): Boolean {
+        val metrics = service.resources.displayMetrics
+        val x = metrics.widthPixels * 0.92f
+        val y = metrics.heightPixels * 0.96f
+        val path = Path().apply { moveTo(x, y) }
+        return dispatchGesture(path, TAP_MS)
+    }
+
+    private fun findLiveNodeAt(
+        x: Int,
+        y: Int,
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): AccessibilityNodeInfo? = findLiveNode { node ->
+        val bounds = android.graphics.Rect()
+        node.getBoundsInScreen(bounds)
+        bounds.contains(x, y) && predicate(node)
+    }
+
+    private fun findLiveNode(
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): AccessibilityNodeInfo? {
+        val root = service.rootInActiveWindow ?: return null
+        return searchNode(root, predicate, isRoot = true)
+    }
+
+    private fun searchNode(
+        node: AccessibilityNodeInfo,
+        predicate: (AccessibilityNodeInfo) -> Boolean,
+        isRoot: Boolean = false
+    ): AccessibilityNodeInfo? {
+        if (node.isVisibleToUser && predicate(node)) {
+            return AccessibilityNodeInfo.obtain(node)
+        }
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            val found = searchNode(child, predicate)
+            if (found != null) {
+                if (!isRoot) {
+                    @Suppress("DEPRECATION")
+                    runCatching { node.recycle() }
+                }
+                return found
+            }
+        }
+        if (!isRoot) {
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+        }
+        return null
+    }
+
     companion object {
         private val TARGETED_ACTIONS = setOf(
             AgentActionType.TAP,
@@ -231,6 +417,8 @@ class ActionExecutor(
         private const val WAIT_MS = 1000L
         private const val CURSOR_SETTLE_MS = 280L
         private const val FOCUS_SETTLE_MS = 250L
+        private const val FOCUS_WAIT_MS = 200L
+        private const val SUBMIT_WAIT_MS = 300L
         private const val GESTURE_TIMEOUT_MS = 3000L
         private const val SWIPE_FRACTION = 0.6f
     }
