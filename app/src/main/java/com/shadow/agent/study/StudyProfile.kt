@@ -197,7 +197,11 @@ object StudyPrompt {
             "coordinates; see_screen is blocked on " +
             "password/OTP and banking/UPI/payment screens — " +
             "never retry it there. You have at most 12 tool " +
-            "steps per request; if a result says the screen is " +
+            "steps per request, plus a separate scroll budget " +
+            "of 30: use scroll with times=N to scroll several " +
+            "times in one call instead of many single scrolls " +
+            "(it stops early at the end of the page). If a " +
+            "result says the screen is " +
             "STUCK, change strategy (scroll, see_screen, " +
             "tap_coordinates) instead of repeating the same " +
             "tap. If open_app returns candidate names, pick the " +
@@ -226,7 +230,15 @@ object StudyPrompt {
             "— they never call or send; tell the user to tap " +
             "send/call themselves. isDismissiblePopup=true " +
             "popups may be closed; permission/payment dialogs " +
-            "never."
+            "never. Super-assistant tools: " +
+            "get_unread_notifications (redacted, RAM-only), " +
+            "reply_notification (Tier-2: confirmed=true only " +
+            "with explicit user approval of exact text), " +
+            "media_control, run_routine/create_routine, " +
+            "get_device_context, read_clipboard_for_user " +
+            "(ONLY when user explicitly asks about copied " +
+            "text), submit_active_input for the Send/Post " +
+            "button beside a focused input."
 
     private const val TEACHER_LOOP =
         "TEACHER LOOP: Teach like a patient personal teacher, not a " +
@@ -249,6 +261,72 @@ object StudyPrompt {
             "the weak areas. When the topic, subjects or weak " +
             "areas change during the session, call " +
             "save_study_profile with the updated values."
+
+    /**
+     * Screen-question tutor instruction (v1.5.2, pure string
+     * builder): when the user shows a question on screen and
+     * says "ye sawal samjhao" (explain this question), read it
+     * with see_screen, teach it step by step, and log the topic
+     * as a weak area when the student struggles. Existing weak
+     * areas are spelled out so a save_study_profile update
+     * preserves them instead of overwriting the list.
+     */
+    fun tutorScreenPrompt(
+        profile: StudyProfile?,
+        weakTopicHint: String? = null
+    ): String {
+        val p = profile?.normalized()
+        val language = p?.language?.takeIf { it.isNotBlank() }
+            ?: "the user's language (Hindi/Hinglish/English)"
+        val existingWeak = p?.weakAreas.orEmpty()
+        val weakNote = if (existingWeak.isNotEmpty()) {
+            "The student's already-saved weak areas are: " +
+                existingWeak.joinToString(", ") +
+                " — whenever you call save_study_profile, " +
+                "include ALL of these plus any new weak topic " +
+                "(comma-separated, no duplicates), never " +
+                "overwrite the list with only the new one. "
+        } else {
+            "No weak areas are saved yet. "
+        }
+        val hintNote = weakTopicHint?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let {
+                "The topic to watch as a possible weak area " +
+                    "is: $it. "
+            }.orEmpty()
+        return "SCREEN-QUESTION TUTOR: When the user shows a " +
+            "question on the phone screen or says \"ye sawal " +
+            "samjhao\", \"is question ko samjhao\", or similar, " +
+            "first call see_screen() to read the exact question " +
+            "from the screen — never guess the question from " +
+            "memory. If see_screen is blocked (password/OTP/" +
+            "banking/payment screen) or the question is not " +
+            "readable, do not retry it there; ask the user to " +
+            "read the question aloud or type it. Then explain " +
+            "in " + language + ", step by step: (1) sawal me " +
+            "kya diya hai aur kya poochha hai, in simple words; " +
+            "(2) kaun sa concept/formula lagega aur kyun; " +
+            "(3) har step alag-alag, ek step ke baad ruk kar " +
+            "samjhao, seedha final answer mat do; (4) final " +
+            "answer aur exam me answer kaise likhna hai " +
+            "(structure: main idea/definition, key points in " +
+            "order, example, short conclusion). After " +
+            "explaining, ask ONE small check question on the " +
+            "same concept and wait for the answer. WEAK-TOPIC " +
+            "LOGGING: if the student cannot answer the check " +
+            "question, answers wrongly, says samajh nahi aaya, " +
+            "or struggles with any step, treat that topic as a " +
+            "weak area: call save_study_profile with the " +
+            "current classOrLevel, subjects, currentTopic set " +
+            "to this topic, weakAreas including this topic, " +
+            "and language — then teach that weak topic again " +
+            "more slowly with an easier example before moving " +
+            "on. " + weakNote + hintNote +
+            "If the student answers the check question " +
+            "correctly, do not log it as weak; move to the " +
+            "next question or topic."
+    }
 
     /**
      * The full system instruction for one Live session.
@@ -308,6 +386,7 @@ object StudyPrompt {
                 "(comma-separated) and language, then start " +
                 "teaching in that language. Do not start the " +
                 "lesson before saving. " + TEACHER_LOOP + " " +
+                tutorScreenPrompt(profile) + " " +
                 AUTONOMY_RULES
         }
 
@@ -318,6 +397,7 @@ object StudyPrompt {
             "The student's profile: " + profile.summary() + ". " +
             "Start by greeting them briefly and asking the first " +
             "question on the current topic (or a subject if no " +
-            "topic is set). " + TEACHER_LOOP + " " + AUTONOMY_RULES
+            "topic is set). " + TEACHER_LOOP + " " +
+            tutorScreenPrompt(profile) + " " + AUTONOMY_RULES
     }
 }

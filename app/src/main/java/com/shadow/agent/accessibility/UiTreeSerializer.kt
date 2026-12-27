@@ -27,7 +27,13 @@ data class UiElement(
     val isEnabled: Boolean = true,
     val stateDescription: String = "",
     val occludedByKeyboard: Boolean = false,
-    val windowType: String = ""
+    val windowType: String = "",
+    /** AccessibilityNodeInfo.tooltipText (API 28+), "" below. */
+    val tooltipText: String = "",
+    /** AccessibilityNodeInfo.paneTitle (API 28+), "" below. */
+    val paneTitle: String = "",
+    /** Descendant labels aggregated onto this clickable (v1.5.2). */
+    val aggregatedLabel: String = ""
 ) {
     fun toRawNode(): RawNode = RawNode(
         id = id, text = text, contentDescription = contentDesc,
@@ -37,7 +43,12 @@ data class UiElement(
         isScrollable = isScrollable, isCheckable = isCheckable,
         boundsLeft = bounds.left, boundsTop = bounds.top,
         boundsRight = bounds.right, boundsBottom = bounds.bottom,
-        parentId = parentId
+        parentId = parentId, isChecked = isChecked,
+        isEnabled = isEnabled,
+        stateDescription = stateDescription,
+        occludedByKeyboard = occludedByKeyboard,
+        windowType = windowType, tooltipText = tooltipText,
+        paneTitle = paneTitle, aggregatedLabel = aggregatedLabel
     )
 }
 
@@ -127,51 +138,42 @@ class UiTreeSerializer {
         val rawDeduped = ReliabilityLogic.dedupeNodes(
             collected.map { it.toRawNode() }
         )
+        fun elementKey(element: UiElement): String = listOf(
+            element.className, element.text, element.contentDesc,
+            element.hintText, element.viewId, element.tooltipText,
+            element.paneTitle, element.bounds.left,
+            element.bounds.top, element.bounds.right,
+            element.bounds.bottom
+        ).joinToString("|")
         val keepKeys = rawDeduped.map {
             listOf(
                 it.className, it.text, it.contentDescription,
-                it.hintText, it.viewId, it.boundsLeft, it.boundsTop,
+                it.hintText, it.viewId, it.tooltipText, it.paneTitle,
+                it.boundsLeft, it.boundsTop,
                 it.boundsRight, it.boundsBottom
             ).joinToString("|")
         }.toSet()
-        val dedupedElements = collected.filter { element ->
-            listOf(
-                element.className, element.text, element.contentDesc,
-                element.hintText, element.viewId, element.bounds.left,
-                element.bounds.top, element.bounds.right,
-                element.bounds.bottom
-            ).joinToString("|") in keepKeys
-        }.distinctBy {
-            listOf(
-                it.className, it.text, it.contentDesc, it.hintText,
-                it.viewId, it.bounds.left, it.bounds.top,
-                it.bounds.right, it.bounds.bottom
-            ).joinToString("|")
-        }
+        val dedupedElements = collected
+            .filter { elementKey(it) in keepKeys }
+            .distinctBy { elementKey(it) }
         val filteredRaw = ScreenLogic.filterElements(
             dedupedElements.map { it.toRawNode() }
         )
-        val byKey = dedupedElements.associateBy {
-            listOf(
-                it.className, it.text, it.contentDesc, it.hintText,
-                it.viewId, it.bounds.left, it.bounds.top,
-                it.bounds.right, it.bounds.bottom
-            ).joinToString("|")
-        }
+        val byKey = dedupedElements.associateBy { elementKey(it) }
         fun keyOf(raw: RawNode): String = listOf(
             raw.className, raw.text, raw.contentDescription,
-            raw.hintText, raw.viewId, raw.boundsLeft,
+            raw.hintText, raw.viewId, raw.tooltipText,
+            raw.paneTitle, raw.boundsLeft,
             raw.boundsTop, raw.boundsRight, raw.boundsBottom
         ).joinToString("|")
-        val tempToNewId = HashMap<Int, Int>()
-        for (raw in filteredRaw) {
-            byKey[keyOf(raw)]?.let { tempToNewId[it.id] = raw.id }
-        }
+        // filteredRaw ids/parentIds are already the new sequential
+        // ids (parent = nearest kept ancestor); carry the
+        // aggregated label computed during filtering across.
         val deduplicated = filteredRaw.mapNotNull { raw ->
             byKey[keyOf(raw)]?.copy(
                 id = raw.id,
-                parentId = byKey[keyOf(raw)]?.parentId
-                    ?.let { tempToNewId[it] }
+                parentId = raw.parentId,
+                aggregatedLabel = raw.aggregatedLabel
             )
         }
         val compactText = deduplicated.joinToString(separator = "\n") { element ->
@@ -185,6 +187,21 @@ class UiTreeSerializer {
                 }
                 if (element.hintText.isNotBlank()) {
                     append(" hint=\"${element.hintText}\"")
+                }
+                if (element.tooltipText.isNotBlank() &&
+                    element.tooltipText != element.text &&
+                    element.tooltipText != element.contentDesc
+                ) {
+                    append(" tooltip=\"${element.tooltipText}\"")
+                }
+                if (element.paneTitle.isNotBlank()) {
+                    append(" pane=\"${element.paneTitle}\"")
+                }
+                if (element.aggregatedLabel.isNotBlank() &&
+                    element.aggregatedLabel != element.text &&
+                    element.aggregatedLabel != element.contentDesc
+                ) {
+                    append(" label=\"${element.aggregatedLabel}\"")
                 }
                 append(" center=(${element.centerX},${element.centerY})")
                 if (element.isClickable) append(" clickable")
@@ -291,11 +308,30 @@ class UiTreeSerializer {
             }
         }
 
+        // tooltipText / paneTitle are API 28+; empty on older
+        // phones (minSdk 26). Password fields never expose them.
+        val tooltipText = if (!isPassword &&
+            Build.VERSION.SDK_INT >= 28
+        ) {
+            node.tooltipText?.toString()?.trim().orEmpty()
+                .take(MAX_LABEL_LENGTH)
+        } else {
+            ""
+        }
+        val paneTitle = if (!isPassword &&
+            Build.VERSION.SDK_INT >= 28
+        ) {
+            node.paneTitle?.toString()?.trim().orEmpty()
+                .take(MAX_LABEL_LENGTH)
+        } else {
+            ""
+        }
         val actionable = node.isClickable || isEditable ||
             node.isScrollable || node.isCheckable || node.isLongClickable
         val textBearing = text.isNotBlank() || contentDesc.isNotBlank() ||
             !node.hintText.isNullOrBlank() ||
-            !node.viewIdResourceName.isNullOrBlank()
+            !node.viewIdResourceName.isNullOrBlank() ||
+            tooltipText.isNotBlank() || paneTitle.isNotBlank()
         if (!actionable && !textBearing) return null
 
         return UiElement(
@@ -328,7 +364,9 @@ class UiTreeSerializer {
                     .take(MAX_LABEL_LENGTH)
             } else {
                 ""
-            }
+            },
+            tooltipText = tooltipText,
+            paneTitle = paneTitle
         )
     }
 

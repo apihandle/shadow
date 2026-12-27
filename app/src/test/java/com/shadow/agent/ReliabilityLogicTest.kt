@@ -5,6 +5,7 @@ import com.shadow.agent.accessibility.IndexedElement
 import com.shadow.agent.accessibility.RawNode
 import com.shadow.agent.accessibility.ReliabilityLogic
 import com.shadow.agent.accessibility.ScreenLogic
+import com.shadow.agent.accessibility.SubmitTier
 import com.shadow.agent.accessibility.WindowNodes
 import com.shadow.agent.live.LiveProtocol
 import com.shadow.agent.live.ToolCall
@@ -35,16 +36,23 @@ class ReliabilityLogicTest {
         state: String = "",
         top: Int = 0,
         left: Int = 0,
-        focused: Boolean = false
+        focused: Boolean = false,
+        viewId: String = "",
+        tooltip: String = "",
+        parentId: Int? = null,
+        width: Int = 200,
+        occluded: Boolean = false
     ) = RawNode(
         id = id, text = text, contentDescription = desc,
         hintText = hint, className = className,
         isClickable = clickable, isEditable = editable,
         isCheckable = checkable, isChecked = checked,
         isEnabled = enabled, stateDescription = state,
-        isFocused = focused,
+        isFocused = focused, viewId = viewId,
+        tooltipText = tooltip, parentId = parentId,
+        occludedByKeyboard = occluded,
         boundsLeft = left, boundsTop = top,
-        boundsRight = left + 200, boundsBottom = top + 80
+        boundsRight = left + width, boundsBottom = top + 80
     )
 
     @Test
@@ -435,6 +443,180 @@ class ReliabilityLogicTest {
                 name in LiveProtocol.ACCESSIBILITY_OPTIONAL_TOOLS
             )
         }
-        assertEquals(28, LiveProtocol.toolDeclarations().size)
+        assertEquals(36, LiveProtocol.toolDeclarations().size)
+    }
+
+    @Test
+    fun `submit tier classification public send vs search`() {
+        fun tier(label: String) =
+            ReliabilityLogic.classifySubmitLabel(label)
+        assertEquals(SubmitTier.TIER2_PUBLIC_SEND, tier("Send"))
+        assertEquals(SubmitTier.TIER2_PUBLIC_SEND, tier("Post"))
+        assertEquals(
+            SubmitTier.TIER2_PUBLIC_SEND, tier("Post comment")
+        )
+        assertEquals(SubmitTier.TIER2_PUBLIC_SEND, tier("Reply"))
+        assertEquals(
+            SubmitTier.TIER2_PUBLIC_SEND,
+            tier("com.google.android.youtube:id/send_button")
+        )
+        assertEquals(SubmitTier.TIER1_SEARCH, tier("Search"))
+        assertEquals(
+            SubmitTier.TIER1_SEARCH, tier("Search YouTube")
+        )
+        // Bare generic submit posts a form: Tier 2 for gating,
+        // but not an explicit public-send control.
+        assertEquals(SubmitTier.TIER2_PUBLIC_SEND, tier("Submit"))
+        assertFalse(
+            ReliabilityLogic.isPublicSendControl(
+                node(desc = "Submit", clickable = true)
+            )
+        )
+        assertTrue(
+            ReliabilityLogic.isPublicSendControl(
+                node(tooltip = "Send", clickable = true)
+            )
+        )
+        // Word boundaries: no substring false positives.
+        assertEquals(SubmitTier.NONE, tier("Sender profile"))
+        assertEquals(SubmitTier.NONE, tier("Commentary"))
+        assertEquals(SubmitTier.NONE, tier("Like"))
+    }
+
+    @Test
+    fun `resolver picks right adjacent send icon by viewId`() {
+        val nodes = listOf(
+            node(
+                1, hint = "Add a comment...", editable = true,
+                focused = true, parentId = 10, left = 0,
+                width = 700, top = 900
+            ),
+            node(
+                2, clickable = true, parentId = 10, left = 720,
+                width = 80, top = 900,
+                viewId = "com.google.android.youtube:id/send_button"
+            ),
+            // Unrelated global Post elsewhere must not win.
+            node(
+                3, text = "Post", clickable = true, parentId = 99,
+                left = 0, top = 100
+            )
+        )
+        val resolved = ReliabilityLogic.resolveSubmitActiveInput(
+            nodes,
+            preferredTier = SubmitTier.TIER2_PUBLIC_SEND
+        )
+        assertEquals(2, resolved?.node?.id)
+        assertEquals(SubmitTier.TIER2_PUBLIC_SEND, resolved?.tier)
+        assertTrue(resolved?.rightAdjacent == true)
+        assertTrue(resolved?.sibling == true)
+        // matchSendTarget uses the adjacent icon first too.
+        assertEquals(2, ReliabilityLogic.matchSendTarget(nodes)?.id)
+    }
+
+    @Test
+    fun `resolver sibling below input and unrelated rejected`() {
+        val anchor = node(
+            1, hint = "Add a comment...", editable = true,
+            focused = true, parentId = 10, left = 0, width = 900,
+            top = 900
+        )
+        // Expanded comment box: Comment button below, same parent.
+        val below = node(
+            2, text = "Comment", clickable = true, parentId = 10,
+            left = 700, width = 200, top = 1020
+        )
+        val resolved = ReliabilityLogic.resolveSubmitActiveInput(
+            listOf(anchor, below)
+        )
+        assertEquals(2, resolved?.node?.id)
+        assertTrue(resolved?.sibling == true)
+        assertFalse(resolved?.rightAdjacent == true)
+        // Same label but unrelated container + not adjacent: null.
+        val unrelated = below.copy(id = 3, parentId = 77)
+        assertNull(
+            ReliabilityLogic.resolveSubmitActiveInput(
+                listOf(anchor, unrelated)
+            )
+        )
+        // No focused input and several editables: no anchor.
+        assertNull(
+            ReliabilityLogic.resolveSubmitActiveInput(
+                listOf(
+                    anchor.copy(isFocused = false),
+                    anchor.copy(id = 4, isFocused = false),
+                    below
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `resolver skips disabled and occluded icons`() {
+        val anchor = node(
+            1, editable = true, focused = true, parentId = 10,
+            left = 0, width = 700, top = 900
+        )
+        val disabledSend = node(
+            2, desc = "Send", clickable = true, enabled = false,
+            parentId = 10, left = 720, width = 80, top = 900
+        )
+        val occludedSend = node(
+            3, desc = "Send", clickable = true, occluded = true,
+            parentId = 10, left = 720, width = 80, top = 900
+        )
+        val commentBelow = node(
+            4, text = "Comment", clickable = true, parentId = 10,
+            left = 600, width = 200, top = 1020
+        )
+        assertEquals(
+            4,
+            ReliabilityLogic.resolveSubmitActiveInput(
+                listOf(anchor, disabledSend, commentBelow)
+            )?.node?.id
+        )
+        assertNull(
+            ReliabilityLogic.resolveSubmitActiveInput(
+                listOf(anchor, occludedSend)
+            )
+        )
+        // Disabled send never matches globally either.
+        assertNull(
+            ReliabilityLogic.matchSendTarget(
+                listOf(disabledSend)
+            )
+        )
+    }
+
+    @Test
+    fun `resolver preferred tier breaks adjacent tie`() {
+        val nodes = listOf(
+            node(
+                1, hint = "Search", editable = true,
+                focused = true, parentId = 10, left = 0,
+                width = 600, top = 100
+            ),
+            node(
+                2, desc = "Search", clickable = true,
+                parentId = 10, left = 610, width = 80, top = 100
+            ),
+            node(
+                3, tooltip = "Send", clickable = true,
+                parentId = 10, left = 700, width = 80, top = 100
+            )
+        )
+        assertEquals(
+            2,
+            ReliabilityLogic.resolveSubmitActiveInput(
+                nodes, preferredTier = SubmitTier.TIER1_SEARCH
+            )?.node?.id
+        )
+        assertEquals(
+            3,
+            ReliabilityLogic.resolveSubmitActiveInput(
+                nodes,
+                preferredTier = SubmitTier.TIER2_PUBLIC_SEND
+            )?.node?.id
+        )
     }
 }

@@ -82,6 +82,23 @@
                 android:resource="@xml/shadow_accessibility_config" />
         </service>
 
+        <!--
+            Notification listener (super-assistant): reads active
+            notifications in RAM only after the user grants Notification
+            access in system Settings. Must be exported so the system
+            can bind it; BIND_NOTIFICATION_LISTENER_SERVICE restricts
+            binding to the system.
+        -->
+        <service
+            android:name=".superassistant.NovaNotificationService"
+            android:exported="true"
+            android:label="Nova notifications"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".tile.ShadowQuickTileService"
             android:exported="true"

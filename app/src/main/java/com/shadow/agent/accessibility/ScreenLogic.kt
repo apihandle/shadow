@@ -36,18 +36,32 @@ data class RawNode(
     val isEnabled: Boolean = true,
     val stateDescription: String = "",
     val occludedByKeyboard: Boolean = false,
-    val windowType: String = ""
+    val windowType: String = "",
+    /** AccessibilityNodeInfo.tooltipText (API 28+), "" below. */
+    val tooltipText: String = "",
+    /** AccessibilityNodeInfo.paneTitle (API 28+), "" below. */
+    val paneTitle: String = "",
+    /**
+     * Descendant labels aggregated onto this clickable ancestor
+     * (v1.5.2, cap [ScreenLogic.MAX_AGGREGATED_LABEL_LENGTH]):
+     * YouTube's comment Send icon often labels only a child
+     * ImageView while the clickable container is unlabelled.
+     */
+    val aggregatedLabel: String = ""
 ) {
     val centerX: Int get() = (boundsLeft + boundsRight) / 2
     val centerY: Int get() = (boundsTop + boundsBottom) / 2
     val hasLabel: Boolean
         get() = text.isNotBlank() || contentDescription.isNotBlank() ||
-            hintText.isNotBlank() || viewId.isNotBlank()
+            hintText.isNotBlank() || viewId.isNotBlank() ||
+            tooltipText.isNotBlank() || paneTitle.isNotBlank() ||
+            aggregatedLabel.isNotBlank()
 }
 
 object ScreenLogic {
 
     const val MAX_ELEMENTS = 60
+    const val MAX_AGGREGATED_LABEL_LENGTH = 120
     const val REDACTED_PASSWORD = "[REDACTED_PASSWORD]"
     const val REDACTED_CODE = "[REDACTED_CODE]"
     private val SENSITIVE_WORDS = listOf(
@@ -63,7 +77,10 @@ object ScreenLogic {
         node.isPassword -> node.copy(
             text = REDACTED_PASSWORD,
             contentDescription = REDACTED_PASSWORD,
-            hintText = ""
+            hintText = "",
+            tooltipText = "",
+            paneTitle = "",
+            aggregatedLabel = ""
         )
         node.isEditable && node.text.isNotBlank() &&
             isSensitiveLabel(node) ->
@@ -73,7 +90,8 @@ object ScreenLogic {
 
     fun isSensitiveLabel(node: RawNode): Boolean {
         val label = "${node.text} ${node.contentDescription} " +
-            "${node.hintText} ${node.viewId}".lowercase()
+            "${node.hintText} ${node.viewId} ${node.tooltipText} " +
+            "${node.paneTitle}".lowercase()
         return SENSITIVE_WORDS.any { word ->
             Regex("\\b${Regex.escape(word)}\\b").containsMatchIn(label)
         }
@@ -87,10 +105,12 @@ object ScreenLogic {
         nodes: List<RawNode>,
         cap: Int = MAX_ELEMENTS
     ): List<RawNode> {
-        val eligible = nodes.filter { node ->
-            node.isClickable || node.isEditable || node.isScrollable ||
-                node.isCheckable || node.hasLabel
-        }.map { redact(it) }
+        val eligible = aggregateDescendantLabels(nodes)
+            .filter { node ->
+                node.isClickable || node.isEditable ||
+                    node.isScrollable || node.isCheckable ||
+                    node.hasLabel
+            }.map { redact(it) }
         // Cap by priority so focused/editable/icon buttons (YouTube
         // Send, comment box) survive on dense screens, then present
         // in reading order with sequential indexes.
@@ -103,14 +123,140 @@ object ScreenLogic {
             node.isScrollable -> 5
             else -> 6
         }
-        return eligible
+        val kept = eligible
             .sortedWith(
                 compareBy({ priority(it) }, { it.boundsTop },
                     { it.boundsLeft })
             )
             .take(cap)
             .sortedWith(compareBy({ it.boundsTop }, { it.boundsLeft }))
-            .mapIndexed { index, node -> node.copy(id = index + 1) }
+        // Re-id sequentially and remap parentId to the nearest KEPT
+        // ancestor, so sibling/parent relations (comment box +
+        // Send icon under one container) survive filtering even
+        // when the container itself was decorative and dropped.
+        val newIdByOldId = HashMap<Int, Int>()
+        kept.forEachIndexed { index, node ->
+            if (node.id !in newIdByOldId) {
+                newIdByOldId[node.id] = index + 1
+            }
+        }
+        val byOldId = HashMap<Int, RawNode>()
+        nodes.forEach { if (it.id !in byOldId) byOldId[it.id] = it }
+        fun nearestKeptAncestorId(node: RawNode): Int? {
+            var parentId = node.parentId
+            var guard = 0
+            while (parentId != null && guard++ < 32) {
+                newIdByOldId[parentId]?.let { return it }
+                parentId = byOldId[parentId]?.parentId
+            }
+            return null
+        }
+        return kept.mapIndexed { index, node ->
+            node.copy(
+                id = index + 1,
+                parentId = nearestKeptAncestorId(node)
+            )
+        }
+    }
+
+    /**
+     * Aggregates descendant labels onto the nearest clickable
+     * ancestor (v1.5.2 YouTube comment hardener). A label already
+     * on a clickable node stays there; a label on a non-clickable
+     * child (icon ImageView, TextView) is credited to the closest
+     * clickable container above it, capped at
+     * [MAX_AGGREGATED_LABEL_LENGTH] chars, de-duplicated, reading
+     * order. Editable/password descendants never contribute (typed
+     * text and secrets must not leak onto a container), and the
+     * descendant centre must lie inside the ancestor bounds so
+     * stale/cross-window parent ids cannot mislabel a node.
+     */
+    fun aggregateDescendantLabels(
+        nodes: List<RawNode>
+    ): List<RawNode> {
+        if (nodes.isEmpty()) return nodes
+        val byId = HashMap<Int, RawNode>()
+        nodes.forEach { if (it.id !in byId) byId[it.id] = it }
+        val contributions = HashMap<Int, MutableList<String>>()
+        val sources = nodes
+            .filter { node ->
+                !node.isClickable && !node.isEditable &&
+                    !node.isPassword
+            }
+            .sortedWith(
+                compareBy({ it.boundsTop }, { it.boundsLeft })
+            )
+        for (source in sources) {
+            val labels = listOf(
+                source.text, source.contentDescription,
+                source.tooltipText, source.paneTitle
+            ).map { it.trim() }.filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+            if (labels.isEmpty()) continue
+            var ancestor = source.parentId?.let { byId[it] }
+            var guard = 0
+            while (ancestor != null && guard++ < 32 &&
+                !ancestor.isClickable
+            ) {
+                ancestor = ancestor.parentId?.let { byId[it] }
+            }
+            val target = ancestor ?: continue
+            val containsCentre =
+                target.boundsRight > target.boundsLeft &&
+                    target.boundsBottom > target.boundsTop &&
+                    source.centerX in
+                    target.boundsLeft..target.boundsRight &&
+                    source.centerY in
+                    target.boundsTop..target.boundsBottom
+            if (!containsCentre) continue
+            val own = listOf(
+                target.text, target.contentDescription,
+                target.tooltipText, target.paneTitle,
+                target.aggregatedLabel
+            ).map { it.trim().lowercase() }
+            val bucket = contributions.getOrPut(target.id) {
+                mutableListOf()
+            }
+            for (label in labels) {
+                if (label.lowercase() !in own &&
+                    bucket.none {
+                        it.equals(label, ignoreCase = true)
+                    }
+                ) {
+                    bucket += label
+                }
+            }
+        }
+        if (contributions.isEmpty()) return nodes
+        return nodes.map { node ->
+            val extra = contributions[node.id]
+                ?.takeIf { it.isNotEmpty() } ?: return@map node
+            val merged = listOf(node.aggregatedLabel)
+                .filter { it.isNotBlank() } + extra
+            node.copy(
+                aggregatedLabel = merged.joinToString(" · ")
+                    .take(MAX_AGGREGATED_LABEL_LENGTH).trim()
+            )
+        }
+    }
+
+    /**
+     * True when [node] bounds are clipped / partially offscreen
+     * (v1.5.2): ACTION_SHOW_ON_SCREEN should run before tapping
+     * it. Zero-size bounds are not clipped (nothing to show).
+     */
+    fun needsShowOnScreen(
+        node: RawNode,
+        screenWidthPx: Int,
+        screenHeightPx: Int
+    ): Boolean {
+        if (screenWidthPx <= 0 || screenHeightPx <= 0) return false
+        if (node.boundsRight <= node.boundsLeft ||
+            node.boundsBottom <= node.boundsTop
+        ) return false
+        return node.boundsLeft < 0 || node.boundsTop < 0 ||
+            node.boundsRight > screenWidthPx ||
+            node.boundsBottom > screenHeightPx
     }
 
     /** One element as JSON; state fields always serialized. */
@@ -121,6 +267,15 @@ object ScreenLogic {
         put("contentDescription", node.contentDescription)
         put("hintText", node.hintText)
         if (node.viewId.isNotBlank()) put("viewId", node.viewId)
+        if (node.tooltipText.isNotBlank()) {
+            put("tooltipText", node.tooltipText)
+        }
+        if (node.paneTitle.isNotBlank()) {
+            put("paneTitle", node.paneTitle)
+        }
+        if (node.aggregatedLabel.isNotBlank()) {
+            put("aggregatedLabel", node.aggregatedLabel)
+        }
         put("className", node.className)
         put("isClickable", node.isClickable)
         put("isEditable", node.isEditable)
@@ -161,7 +316,9 @@ object ScreenLogic {
     }
 
     private fun fields(node: RawNode): List<String> = listOf(
-        node.text, node.contentDescription, node.hintText, node.viewId
+        node.text, node.contentDescription, node.hintText,
+        node.viewId, node.tooltipText, node.paneTitle,
+        node.aggregatedLabel
     ).filter { it.isNotBlank() }
 
     /** Normalized viewId tail: "com.app:id/search_button" -> "search button". */
@@ -241,10 +398,10 @@ object ScreenLogic {
         if (typed.isNotEmpty()) {
             nodes.firstOrNull { node ->
                 node.isClickable &&
-                    (node.text.equals(typed, ignoreCase = true) ||
-                        node.contentDescription.equals(
-                            typed, ignoreCase = true
-                        ))
+                    listOf(
+                        node.text, node.contentDescription,
+                        node.tooltipText, node.aggregatedLabel
+                    ).any { it.equals(typed, ignoreCase = true) }
             }?.let { return it }
         }
         return SUBMIT_LABELS.firstNotNullOfOrNull { label ->
@@ -275,7 +432,11 @@ data class SwipePlan(
 data class ScrollOutcome(
     val performed: Boolean,
     val contentChanged: Boolean,
-    val method: String
+    val method: String,
+    /** Scrolls actually executed in a batched scroll (v1.5.2). */
+    val scrollsDone: Int = 1,
+    /** Batch stopped before `times` (end of page / failure). */
+    val stoppedEarly: Boolean = false
 )
 
 /**
@@ -340,6 +501,7 @@ object ScrollLogic {
         val body = ScreenLogic.filterElements(nodes)
             .joinToString("|") {
                 "${it.text}#${it.contentDescription}#" +
+                    "${it.aggregatedLabel}#${it.tooltipText}#" +
                     "${it.boundsTop}#${it.isChecked}#" +
                     "${it.stateDescription}#${it.isFocused}#" +
                     "${it.isEnabled}"
@@ -375,6 +537,38 @@ object ScrollLogic {
             "false", "0", "no" -> false
             else -> default
         }
+
+    // ---- Batched scroll (v1.5.2 `times` param) ------------------
+
+    /** Hard cap for one batched scroll call. */
+    const val MAX_SCROLL_TIMES = 30
+
+    /** Parses the scroll `times` arg ("3", "3.0") into 1..30. */
+    fun clampScrollTimes(value: String?): Int =
+        ((value?.trim()?.toIntOrNull()
+            ?: value?.trim()?.toDoubleOrNull()?.toInt()) ?: 1)
+            .coerceIn(1, MAX_SCROLL_TIMES)
+
+    fun clampScrollTimes(value: Int?): Int =
+        (value ?: 1).coerceIn(1, MAX_SCROLL_TIMES)
+
+    /**
+     * Batched-scroll loop decision after [scrollsDone] scrolls:
+     * CONTINUE / STOP_DONE (requested times reached) / STOP_END
+     * (content hash unchanged = end of page, stuck guard) /
+     * STOP_FAILED (a scroll could not be performed).
+     */
+    fun scrollBatchStep(
+        scrollsDone: Int,
+        times: Int,
+        lastContentChanged: Boolean,
+        lastPerformed: Boolean = true
+    ): String = when {
+        scrollsDone >= clampScrollTimes(times) -> "STOP_DONE"
+        scrollsDone > 0 && !lastPerformed -> "STOP_FAILED"
+        scrollsDone > 0 && !lastContentChanged -> "STOP_END"
+        else -> "CONTINUE"
+    }
 }
 
 /**

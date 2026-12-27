@@ -302,6 +302,71 @@ class ActionExecutor(
      * WebView ACTION_CLICK often no-ops). Still unchanged ->
      * NO_EFFECT_SCREEN_UNCHANGED, never claimed as success.
      */
+    /**
+     * ACTION_SHOW_ON_SCREEN before tapping a clipped / partially
+     * offscreen target (v1.5.2, e.g. a comment row half under
+     * the keyboard or a chip cut off at the screen edge), with a
+     * 200 ms settle, then re-resolves the target by label on the
+     * fresh snapshot. Returns (target, rawNodes, freshSnapshot);
+     * the inputs unchanged when no show was needed/performed.
+     */
+    private suspend fun showOnScreenIfClipped(
+        target: RawNode,
+        raw: List<RawNode>
+    ): Triple<RawNode, List<RawNode>, ScreenSnapshot?> {
+        val metrics = service.resources.displayMetrics
+        if (!ScreenLogic.needsShowOnScreen(
+                target, metrics.widthPixels, metrics.heightPixels
+            )
+        ) {
+            return Triple(target, raw, null)
+        }
+        val ancestor = ScreenLogic.clickableAncestor(raw, target)
+            ?: target
+        val node = findLiveNode { live ->
+            val bounds = android.graphics.Rect()
+            live.getBoundsInScreen(bounds)
+            kotlin.math.abs(bounds.left - ancestor.boundsLeft) <= 2 &&
+                kotlin.math.abs(bounds.top - ancestor.boundsTop) <= 2 &&
+                kotlin.math.abs(bounds.right - ancestor.boundsRight) <= 2 &&
+                kotlin.math.abs(
+                    bounds.bottom - ancestor.boundsBottom
+                ) <= 2
+        } ?: findLiveNodeAt(ancestor.centerX, ancestor.centerY) {
+            it.isClickable
+        } ?: findLiveNodeAt(target.centerX, target.centerY) { true }
+            ?: return Triple(target, raw, null)
+        val performed = runCatching {
+            node.performAction(
+                AccessibilityNodeInfo.ACTION_SHOW_ON_SCREEN
+            )
+        }.getOrDefault(false)
+        @Suppress("DEPRECATION")
+        runCatching { node.recycle() }
+        if (!performed) return Triple(target, raw, null)
+        delay(SHOW_ON_SCREEN_SETTLE_MS)
+        val fresh = service.captureSnapshot()
+        val freshRaw = fresh.elements.map { it.toRawNode() }
+        val label = ReliabilityLogic.labelOf(target).ifBlank {
+            ReliabilityLogic.labelOf(ancestor)
+        }
+        val moved = freshRaw
+            .filter { candidate ->
+                label.isNotBlank() &&
+                    ReliabilityLogic.labelOf(candidate)
+                        .equals(label, ignoreCase = true)
+            }
+            .minByOrNull { candidate ->
+                kotlin.math.abs(candidate.centerX - target.centerX) +
+                    kotlin.math.abs(candidate.centerY - target.centerY)
+            }
+        return if (moved != null) {
+            Triple(moved, freshRaw, fresh)
+        } else {
+            Triple(target, raw, fresh)
+        }
+    }
+
     suspend fun tapVerified(
         target: RawNode,
         raw: List<RawNode>,
@@ -317,12 +382,24 @@ class ActionExecutor(
                     "in snapshot); do not tap through Gboard."
             )
         }
-        val beforeHash = hashOf(before)
-        cursorOverlayManager.moveTo(target.centerX, target.centerY)
-        cursorOverlayManager.showPulse(target.centerX, target.centerY)
+        // Clipped target: scroll it fully on screen first; the
+        // verify hash is taken AFTER the show so the show itself
+        // cannot fake a successful tap.
+        val (shownTarget, shownRaw, shownSnapshot) =
+            showOnScreenIfClipped(target, raw)
+        val effectiveTarget = shownTarget
+        val beforeHash = hashOf(shownSnapshot ?: before)
+        cursorOverlayManager.moveTo(
+            effectiveTarget.centerX, effectiveTarget.centerY
+        )
+        cursorOverlayManager.showPulse(
+            effectiveTarget.centerX, effectiveTarget.centerY
+        )
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
-        val ancestor = ScreenLogic.clickableAncestor(raw, target)
+        val ancestor = ScreenLogic.clickableAncestor(
+            shownRaw, effectiveTarget
+        )
         var clickReturned = false
         if (ancestor != null) {
             val node = findLiveNodeAt(
@@ -350,7 +427,10 @@ class ActionExecutor(
         }
         // Retry once with a real gesture at exact bounds center.
         val path = Path().apply {
-            moveTo(target.centerX.toFloat(), target.centerY.toFloat())
+            moveTo(
+                effectiveTarget.centerX.toFloat(),
+                effectiveTarget.centerY.toFloat()
+            )
         }
         val gestureDone = dispatchGesture(path, TAP_MS)
         val changedAfterGesture = gestureDone &&
@@ -372,12 +452,29 @@ class ActionExecutor(
 
     /** Tap a snapshot element reliably (parent click -> gesture). */
     suspend fun tapElement(element: UiElement, raw: List<RawNode>): Boolean {
-        cursorOverlayManager.moveTo(element.centerX, element.centerY)
-        cursorOverlayManager.showPulse(element.centerX, element.centerY)
+        val targetRaw = element.toRawNode()
+        val (shown, shownRaw, _) =
+            showOnScreenIfClipped(targetRaw, raw)
+        val effective = if (shown === targetRaw) {
+            element
+        } else {
+            element.copy(
+                id = shown.id,
+                bounds = android.graphics.Rect(
+                    shown.boundsLeft, shown.boundsTop,
+                    shown.boundsRight, shown.boundsBottom
+                ),
+                centerX = shown.centerX, centerY = shown.centerY,
+                parentId = shown.parentId,
+                aggregatedLabel = shown.aggregatedLabel
+            )
+        }
+        cursorOverlayManager.moveTo(effective.centerX, effective.centerY)
+        cursorOverlayManager.showPulse(effective.centerX, effective.centerY)
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
         val ancestor = ScreenLogic.clickableAncestor(
-            raw, element.toRawNode()
+            shownRaw, effective.toRawNode()
         )
         if (ancestor != null) {
             val node = findLiveNodeAt(ancestor.centerX, ancestor.centerY) {
@@ -394,7 +491,7 @@ class ActionExecutor(
         }
         // Fallback: real gesture at bounds center.
         val path = Path().apply {
-            moveTo(element.centerX.toFloat(), element.centerY.toFloat())
+            moveTo(effective.centerX.toFloat(), effective.centerY.toFloat())
         }
         return dispatchGesture(path, TAP_MS)
     }
@@ -510,6 +607,58 @@ class ActionExecutor(
     }
 
     /**
+     * submit_active_input (v1.5.2): tap the submit icon resolved
+     * next to the focused input (right-adjacent same-row first,
+     * then sibling under the same container). Tier-gated: with
+     * [sendIntent] only an explicit Tier 2 public
+     * send/post/comment/reply control qualifies; without it a
+     * public-send control is NEVER tapped (plain submit must
+     * not post publicly) — only Tier 1 search or a bare
+     * generic submit. Single attempt + hash verification, never a
+     * double-send. True only when the screen changed.
+     */
+    suspend fun submitActiveInput(
+        sendIntent: Boolean = false
+    ): Boolean = submitActiveInputInternal(sendIntent) ==
+        "SUBMITTED"
+
+    /** SUBMITTED / TAPPED_NO_EFFECT / NOT_FOUND / TIER_BLOCKED. */
+    private suspend fun submitActiveInputInternal(
+        sendIntent: Boolean
+    ): String {
+        val before = service.captureSnapshot()
+        val raw = before.elements.map { it.toRawNode() }
+        val resolved = ReliabilityLogic.resolveSubmitActiveInput(
+            raw,
+            preferredTier = if (sendIntent) {
+                SubmitTier.TIER2_PUBLIC_SEND
+            } else {
+                SubmitTier.TIER1_SEARCH
+            }
+        ) ?: return "NOT_FOUND"
+        // Send intent needs an explicit public send/post/
+        // comment/reply control; plain submit may tap Tier 1
+        // search or a bare generic submit, never a public-send
+        // control.
+        val tierOk = if (sendIntent) {
+            ReliabilityLogic.isPublicSendControl(resolved.node)
+        } else {
+            !ReliabilityLogic.isPublicSendControl(resolved.node)
+        }
+        if (!tierOk) return "TIER_BLOCKED"
+        val element = before.elementById(resolved.node.id)
+            ?: return "NOT_FOUND"
+        val beforeHash = hashOf(before)
+        val tapped = tapElement(element, raw)
+        if (!tapped) return "NOT_FOUND"
+        return if (waitHashChange(beforeHash)) {
+            "SUBMITTED"
+        } else {
+            "TAPPED_NO_EFFECT"
+        }
+    }
+
+    /**
      * Submit after typing. With explicit send/post intent, first
      * search ALL windows for a Send/Post/Comment button (YouTube
      * paper-plane icon, often in a popup window above keyboard),
@@ -521,6 +670,15 @@ class ActionExecutor(
         sendIntent: Boolean = false
     ): Boolean {
         if (sendIntent) {
+            // Adjacent-icon resolver first (YouTube comment
+            // paper-plane next to the focused box).
+            when (submitActiveInputInternal(sendIntent = true)) {
+                "SUBMITTED" -> return true
+                // One attempt only: a second tap could
+                // double-post.
+                "TAPPED_NO_EFFECT" -> return false
+                else -> Unit // NOT_FOUND / TIER_BLOCKED: fall back
+            }
             val before = service.captureSnapshot()
             val raw = before.elements.map { it.toRawNode() }
             val send = ReliabilityLogic.matchSendTarget(raw)
@@ -568,10 +726,22 @@ class ActionExecutor(
     }
 
     private suspend fun clickSubmitButton(typedText: String): Boolean {
+        // Adjacent Tier 1 search icon next to the focused input
+        // first; a Tier 2 send/post icon is never tapped here.
+        when (submitActiveInputInternal(sendIntent = false)) {
+            "SUBMITTED", "TAPPED_NO_EFFECT" -> return true
+            else -> Unit
+        }
         val snapshot = service.captureSnapshot()
         val raw = snapshot.elements.map { it.toRawNode() }
         val target = ScreenLogic.matchSubmitTarget(raw, typedText)
             ?: return false
+        // Generic submit matching must not post publicly either:
+        // an explicit Send/Post/Comment/Reply control needs
+        // send intent, never plain submit.
+        if (ReliabilityLogic.isPublicSendControl(target)) {
+            return false
+        }
         val element = snapshot.elementById(target.id) ?: return false
         return tapElement(element, raw)
     }
@@ -614,8 +784,48 @@ class ActionExecutor(
      * Reliable scroll: ACTION_SCROLL_* on largest scrollable node,
      * else gesture swipe from display metrics. Reports whether the
      * screen content actually changed (end-of-page detection).
+     *
+     * Batched scroll (v1.5.2 `times` param): repeats the single
+     * reliable scroll [times] times (clamped 1..30), each with
+     * settle + content-hash check, stopping early when the hash
+     * stops changing (end of page) or a scroll cannot be
+     * performed. [ScrollOutcome.scrollsDone] /
+     * [ScrollOutcome.stoppedEarly] report what actually ran;
+     * contentChanged is true if any scroll changed the screen.
      */
     suspend fun scrollReliable(
+        direction: String,
+        amount: ScrollAmount = ScrollAmount.MEDIUM,
+        times: Int = 1
+    ): ScrollOutcome {
+        val wanted = ScrollLogic.clampScrollTimes(times)
+        var done = 0
+        var anyChanged = false
+        var last = ScrollOutcome(
+            performed = false, contentChanged = false,
+            method = "none", scrollsDone = 0
+        )
+        while (true) {
+            last = scrollOnce(direction, amount)
+            done++
+            anyChanged = anyChanged || last.contentChanged
+            when (ScrollLogic.scrollBatchStep(
+                scrollsDone = done, times = wanted,
+                lastContentChanged = last.contentChanged,
+                lastPerformed = last.performed
+            )) {
+                "CONTINUE" -> delay(SCROLL_BATCH_SETTLE_MS)
+                else -> break
+            }
+        }
+        return last.copy(
+            contentChanged = anyChanged,
+            scrollsDone = done,
+            stoppedEarly = done < wanted
+        )
+    }
+
+    private suspend fun scrollOnce(
         direction: String,
         amount: ScrollAmount = ScrollAmount.MEDIUM
     ): ScrollOutcome {
@@ -772,11 +982,12 @@ class ActionExecutor(
         if (!longPress) {
             return tapVerified(fresh, raw, snapshot)
         }
-        cursorOverlayManager.moveTo(fresh.centerX, fresh.centerY)
-        cursorOverlayManager.showPulse(fresh.centerX, fresh.centerY)
+        val (shownFresh, _, _) = showOnScreenIfClipped(fresh, raw)
+        cursorOverlayManager.moveTo(shownFresh.centerX, shownFresh.centerY)
+        cursorOverlayManager.showPulse(shownFresh.centerX, shownFresh.centerY)
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
-        val node = findLiveNodeAt(fresh.centerX, fresh.centerY) {
+        val node = findLiveNodeAt(shownFresh.centerX, shownFresh.centerY) {
             it.isLongClickable
         }
         if (node != null) {
@@ -790,7 +1001,7 @@ class ActionExecutor(
             if (pressed) return TapResult("LONG_PRESS_OK")
         }
         val path = Path().apply {
-            moveTo(fresh.centerX.toFloat(), fresh.centerY.toFloat())
+            moveTo(shownFresh.centerX.toFloat(), shownFresh.centerY.toFloat())
         }
         val done = dispatchGesture(path, LONG_PRESS_MS)
         return TapResult(
@@ -933,5 +1144,7 @@ class ActionExecutor(
         private const val SETTLE_POLL_MS = 175L
         private const val TAP_VERIFY_WAIT_MS = 1_200L
         private const val TAP_VERIFY_POLL_MS = 150L
+        private const val SHOW_ON_SCREEN_SETTLE_MS = 200L
+        private const val SCROLL_BATCH_SETTLE_MS = 100L
     }
 }

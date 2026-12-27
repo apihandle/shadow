@@ -92,7 +92,7 @@ class AppContainer(application: ShadowApplication) {
         }
     }
 
-    val audioEngine: AudioEngine by lazy { AudioEngine(applicationScope) }
+    val audioEngine: AudioEngine by lazy { AudioEngine(applicationScope, appContext) }
 
     val toolExecutor: ToolExecutor by lazy {
         ToolExecutor(

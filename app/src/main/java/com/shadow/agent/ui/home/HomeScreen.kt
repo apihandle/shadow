@@ -1184,7 +1184,15 @@ private fun ToolsContent(
         "prepare_sms" to "SMS draft (khud send nahi karta)",
         "prepare_whatsapp" to "WhatsApp draft (khud send nahi)",
         "open_system_panel" to "Wi-Fi/volume panel kholo",
-        "save_study_profile" to "Study profile yaad rakho"
+        "save_study_profile" to "Study profile yaad rakho",
+        "get_unread_notifications" to "Notifications padho (redacted)",
+        "reply_notification" to "Notification ka reply (confirm karke)",
+        "media_control" to "Music play/pause/next",
+        "run_routine" to "Routine chalao (Study Time...)",
+        "create_routine" to "Apni routine banao",
+        "get_device_context" to "Battery/network haal",
+        "read_clipboard_for_user" to "Copy kiya text padho (bolne par)",
+        "submit_active_input" to "Send/Post button dabao"
     )
     Column(
         modifier = Modifier

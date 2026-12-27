@@ -6,9 +6,12 @@ import com.shadow.agent.accessibility.IndexedElementCache
 import com.shadow.agent.accessibility.LaunchableApp
 import com.shadow.agent.accessibility.RawNode
 import com.shadow.agent.accessibility.ScreenLogic
+import com.shadow.agent.accessibility.ScrollLogic
 import com.shadow.agent.accessibility.StepBudget
 import com.shadow.agent.accessibility.StuckLoopDetector
 import com.shadow.agent.live.LiveProtocol
+import com.shadow.agent.study.StudyProfile
+import com.shadow.agent.study.StudyPrompt
 import com.shadow.agent.live.ToolCall
 import com.shadow.agent.live.ToolDecision
 import org.junit.Assert.assertEquals
@@ -281,5 +284,104 @@ class AgentLogicTest {
         assertTrue(json.contains("\"realtimeInput\""))
         assertTrue(json.contains("\"video\""))
         assertTrue(json.contains("image/jpeg"))
+    }
+
+    @Test
+    fun `scroll budget separate from 12 step action budget`() {
+        assertEquals(30, AgentLogic.MAX_SCROLL_STEPS_PER_REQUEST)
+        assertEquals(12, AgentLogic.MAX_STEPS_PER_REQUEST)
+        assertTrue(AgentLogic.isScrollTool("scroll"))
+        assertTrue(AgentLogic.isScrollTool("scroll_and_find"))
+        assertFalse(AgentLogic.isScrollTool("tap_element"))
+        assertEquals(30, AgentLogic.stepCapFor("scroll"))
+        assertEquals(12, AgentLogic.stepCapFor("type_text"))
+        val budget = StepBudget()
+        // Batched scrolls charge cost=times to the scroll budget.
+        repeat(3) { i ->
+            assertTrue(
+                budget.tryStepFor(
+                    "scroll", 1_000L + i, cost = 10
+                )
+            )
+        }
+        assertEquals(30, budget.scrollStepsUsed())
+        assertEquals(0, budget.remaining(isScroll = true))
+        assertFalse(budget.tryStepFor("scroll", 2_000L))
+        // Action budget untouched by scrolling.
+        assertEquals(0, budget.stepsUsed())
+        repeat(12) { i ->
+            assertTrue(budget.tryStep(3_000L + i))
+        }
+        assertFalse(budget.tryStep(4_000L))
+        // Idle gap resets both budgets; stuck guard untouched.
+        assertTrue(budget.tryStepFor("scroll", 100_000L, cost = 5))
+        assertEquals(5, budget.scrollStepsUsed())
+        assertEquals(0, budget.stepsUsed())
+        budget.reset()
+        assertEquals(30, budget.remaining(isScroll = true))
+        assertEquals(12, budget.remaining(isScroll = false))
+    }
+
+    @Test
+    fun `scroll batch times clamp and early stop logic`() {
+        assertEquals(1, ScrollLogic.clampScrollTimes(null as String?))
+        assertEquals(3, ScrollLogic.clampScrollTimes("3"))
+        assertEquals(3, ScrollLogic.clampScrollTimes("3.0"))
+        assertEquals(30, ScrollLogic.clampScrollTimes("99"))
+        assertEquals(1, ScrollLogic.clampScrollTimes("0"))
+        assertEquals(5, ScrollLogic.clampScrollTimes(5))
+        assertEquals(
+            "CONTINUE", ScrollLogic.scrollBatchStep(0, 3, false)
+        )
+        assertEquals(
+            "CONTINUE", ScrollLogic.scrollBatchStep(1, 3, true)
+        )
+        // Hash unchanged mid-batch = end of page, stop early.
+        assertEquals(
+            "STOP_END", ScrollLogic.scrollBatchStep(2, 3, false)
+        )
+        assertEquals(
+            "STOP_DONE", ScrollLogic.scrollBatchStep(3, 3, true)
+        )
+        assertEquals(
+            "STOP_FAILED",
+            ScrollLogic.scrollBatchStep(
+                1, 3, lastContentChanged = true,
+                lastPerformed = false
+            )
+        )
+    }
+
+    @Test
+    fun `study tutor screen prompt see_screen and weak logging`() {
+        val profile = StudyProfile(
+            classOrLevel = "Class 10",
+            subjects = listOf("Maths"),
+            currentTopic = "Trigonometry",
+            weakAreas = listOf("Algebra"),
+            language = "Hindi"
+        )
+        val prompt = StudyPrompt.tutorScreenPrompt(
+            profile, weakTopicHint = "Trigonometry"
+        )
+        assertTrue(prompt.contains("ye sawal samjhao"))
+        assertTrue(prompt.contains("see_screen()"))
+        assertTrue(prompt.contains("step by step"))
+        assertTrue(prompt.contains("save_study_profile"))
+        assertTrue(prompt.contains("weak"))
+        // Existing weak areas must be preserved on save.
+        assertTrue(prompt.contains("Algebra"))
+        assertTrue(prompt.contains("Trigonometry"))
+        assertTrue(prompt.contains("Hindi"))
+        // Wired into Study Mode; scroll budget in autonomy rules.
+        val study = StudyPrompt.systemInstruction(
+            profile, studyMode = true
+        )
+        assertTrue(study.contains("SCREEN-QUESTION TUTOR"))
+        val normal = StudyPrompt.systemInstruction(
+            profile, studyMode = false
+        )
+        assertTrue(normal.contains("scroll budget"))
+        assertTrue(normal.contains("times=N"))
     }
 }

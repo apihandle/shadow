@@ -27,6 +27,14 @@ import com.shadow.agent.safety.RiskLevel
 import com.shadow.agent.safety.SafetyGate
 import com.shadow.agent.study.StudyProfile
 import com.shadow.agent.study.StudyProfileStore
+import com.shadow.agent.superassistant.ClipboardReader
+import com.shadow.agent.superassistant.DeviceContextReader
+import com.shadow.agent.superassistant.MediaControllerHelper
+import com.shadow.agent.superassistant.NovaNotificationService
+import com.shadow.agent.superassistant.Routine
+import com.shadow.agent.superassistant.RoutineStep
+import com.shadow.agent.superassistant.RoutinesStore
+import com.shadow.agent.superassistant.SuperAssistantLogic
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -125,15 +133,24 @@ class ToolExecutor(
             )
         }
         val guarded = call.name !in UNGUARDED_TOOLS
+        val stepCost = when (call.name) {
+            "scroll" -> ScrollLogic.clampScrollTimes(call.args["times"])
+            "scroll_and_find" -> maxOf(
+                1, ScrollLogic.clampMaxScrolls(call.args["maxScrolls"])
+            )
+            else -> 1
+        }
         if (guarded &&
-            !stepBudget.tryStep(System.currentTimeMillis())
+            !stepBudget.tryStepFor(
+                call.name, System.currentTimeMillis(), stepCost
+            )
         ) {
             return logged(
                 call,
                 ToolOutcome(
                     ToolDecision.EXECUTE,
                     "Step budget reached (max " +
-                        "${AgentLogic.MAX_STEPS_PER_REQUEST} tool " +
+                        "${AgentLogic.stepCapFor(call.name)} tool " +
                         "steps for this request). Stop here, tell " +
                         "the user what was done and what remains, " +
                         "and wait for their next instruction."
@@ -223,6 +240,17 @@ class ToolExecutor(
             "toggle_hotspot" -> return toggleConnectivity(
                 call, kind = "hotspot"
             )
+            "get_unread_notifications" -> return unreadNotifications(call)
+            "reply_notification" -> return replyNotification(call)
+            "media_control" -> return mediaControl(call)
+            "run_routine" -> return runRoutine(call)
+            "create_routine" -> return createRoutine(call)
+            "get_device_context" -> return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Device context: " +
+                    DeviceContextReader(appContext).readFormatted()
+            )
+            "read_clipboard_for_user" -> return readClipboard()
         }
 
         val service = ShadowAccessibilityService.instance
@@ -262,6 +290,9 @@ class ToolExecutor(
         if (call.name == "see_screen") {
             return seeScreen(service)
         }
+        if (call.name == "submit_active_input") {
+            return submitActiveInput(call, service)
+        }
 
         val snapshot = service.captureSnapshot()
         val resolved = resolveTarget(planned, call, snapshot)
@@ -295,12 +326,14 @@ class ToolExecutor(
         if (call.name == "scroll") {
             val outcome = service.actionExecutor.scrollReliable(
                 direction = call.args["direction"].orEmpty(),
-                amount = ScrollLogic.parseAmount(call.args["amount"])
+                amount = ScrollLogic.parseAmount(call.args["amount"]),
+                times = ScrollLogic.clampScrollTimes(call.args["times"])
             )
             return ToolOutcome(
                 ToolDecision.EXECUTE,
                 "Done: scrolled ${call.args["direction"].orEmpty()} " +
-                    "via ${outcome.method}, contentChanged=" +
+                    "x${outcome.scrollsDone} via ${outcome.method}, " +
+                    "contentChanged=" +
                     "${outcome.contentChanged}" +
                     if (!outcome.contentChanged) {
                         " (page end reached or nothing to scroll)"
@@ -1232,6 +1265,192 @@ class ToolExecutor(
         )
     }
 
+
+    private fun unreadNotifications(call: ToolCall): ToolOutcome {
+        val service = NovaNotificationService.instance
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Notification access is not enabled. Ask the user " +
+                    "to enable Nova notifications in Settings > " +
+                    "Permissions (optional, opt-in). Do not claim " +
+                    "there are no notifications."
+            )
+        val limit = (call.args["limit"]?.toIntOrNull() ?: 10)
+            .coerceIn(1, 20)
+        val items = service.activeNotificationSummaries(limit)
+        if (items.isEmpty()) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE, "No active notifications."
+            )
+        }
+        val body = items.joinToString("\n") { n ->
+            "[${n.index}] ${n.packageName} | ${n.title} | " +
+                "${n.text}" +
+                if (n.hasReplyAction) " | reply available" else ""
+        }
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "Active notifications (sensitive text redacted):\n" + body
+        )
+    }
+
+    private fun replyNotification(call: ToolCall): ToolOutcome {
+        if (!ScrollLogic.boolArg(call.args["confirmed"])) {
+            onConfirmationNeeded(
+                "Notification reply bhejun? " +
+                    call.args["text"].orEmpty()
+            )
+            return ToolOutcome(
+                ToolDecision.NEEDS_CONFIRMATION,
+                "Tier-2: ask the user to confirm this exact " +
+                    "reply, then retry with confirmed=true. If " +
+                    "the user already explicitly instructed this " +
+                    "exact reply, pass confirmed=true directly."
+            )
+        }
+        val service = NovaNotificationService.instance
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Notification access is not enabled; cannot reply."
+            )
+        val index = call.args["index"]?.toIntOrNull()
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "reply_notification needs a notification index " +
+                    "from get_unread_notifications."
+            )
+        val ok = service.replyByIndex(
+            index, call.args["text"].orEmpty()
+        )
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (ok) "Done: notification reply sent."
+            else "Reply failed (no RemoteInput action, stale " +
+                "notification, or sensitive text refused). " +
+                "Do not claim it was sent."
+        )
+    }
+
+    private fun mediaControl(call: ToolCall): ToolOutcome {
+        val validation = SuperAssistantLogic.validateMediaAction(
+            call.args["action"]
+        )
+        val action = validation.action
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                validation.error ?: "Unknown media action."
+            )
+        val ok = MediaControllerHelper(appContext).dispatch(action)
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (ok) "Done: media ${action.name.lowercase()}."
+            else "Media control failed (no active session). " +
+                "Do not claim playback changed."
+        )
+    }
+
+    private suspend fun runRoutine(call: ToolCall): ToolOutcome {
+        val store = RoutinesStore(appContext)
+        val routine = store.find(call.args["name"].orEmpty())
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Routine not found. Available: " +
+                    store.loadAll().joinToString(", ") { it.name }
+            )
+        val results = mutableListOf<String>()
+        for (step in routine.steps) {
+            if (step.tool == "run_routine") continue
+            val args = step.args.split(";").mapNotNull { part ->
+                val kv = part.split("=", limit = 2)
+                if (kv.size == 2) kv[0].trim() to kv[1].trim()
+                else null
+            }.toMap()
+            val outcome = executeInternal(
+                ToolCall(step.tool, step.tool, args)
+            )
+            results += "${step.tool}: ${outcome.result.take(160)}"
+        }
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "Routine '${routine.name}' ran:\n" +
+                results.joinToString("\n")
+        )
+    }
+
+    private fun createRoutine(call: ToolCall): ToolOutcome {
+        val name = call.args["name"].orEmpty().trim()
+        val steps = call.args["steps"].orEmpty()
+            .split(";").mapNotNull { raw ->
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) null
+                else {
+                    val splitAt = trimmed.indexOf(' ')
+                    if (splitAt < 0) RoutineStep(trimmed, "")
+                    else RoutineStep(
+                        trimmed.substring(0, splitAt),
+                        trimmed.substring(splitAt + 1)
+                            .replace(" ", ";")
+                    )
+                }
+            }
+        if (name.isEmpty() || steps.isEmpty()) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "create_routine needs name and steps."
+            )
+        }
+        val routine = Routine(
+            id = SuperAssistantLogic.routineIdForName(name),
+            name = name, steps = steps, builtin = false
+        )
+        val ok = RoutinesStore(appContext).save(routine)
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (ok) "Done: routine '$name' saved locally."
+            else "Routine save failed (10KB local cap)."
+        )
+    }
+
+    private fun readClipboard(): ToolOutcome {
+        val read = ClipboardReader(appContext).readExplicit()
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            when {
+                read.blockedReason != null ->
+                    "Clipboard blocked: ${read.blockedReason}. " +
+                        "Do not guess its contents."
+                read.text.isNullOrEmpty() -> "Clipboard is empty."
+                else -> "Clipboard text: " + read.text
+            }
+        )
+    }
+
+    private suspend fun submitActiveInput(
+        call: ToolCall,
+        service: ShadowAccessibilityService
+    ): ToolOutcome {
+        val sendIntent = ScrollLogic.boolArg(call.args["send"])
+        if (sendIntent &&
+            !ScrollLogic.boolArg(call.args["confirmed"])
+        ) {
+            onConfirmationNeeded("Send/Post karun?")
+            return ToolOutcome(
+                ToolDecision.NEEDS_CONFIRMATION,
+                "Tier-2 public send/post: ask the user to " +
+                    "confirm, then retry confirmed=true. Explicit " +
+                    "send karo instruction counts as confirmation."
+            )
+        }
+        val ok = service.actionExecutor.submitActiveInput(sendIntent)
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (ok) "Done: submitted via adjacent button."
+            else "No adjacent Send/Post/Search button resolved " +
+                "or tap had no effect. Use see_screen + " +
+                "tap_coordinates. Do not claim it was sent."
+        )
+    }
+
     private fun describe(call: ToolCall): String = when (call.name) {
         "open_app" -> "opened ${call.args["app_name"].orEmpty()}"
         "go_home" -> "went to the home screen"
@@ -1268,6 +1487,14 @@ class ToolExecutor(
         "prepare_sms" -> "prepared SMS draft"
         "prepare_whatsapp" -> "prepared WhatsApp draft"
         "open_system_panel" -> "opened system panel"
+        "get_unread_notifications" -> "read notifications"
+        "reply_notification" -> "replied to notification"
+        "media_control" -> "controlled media"
+        "run_routine" -> "ran routine"
+        "create_routine" -> "saved routine"
+        "get_device_context" -> "checked device context"
+        "read_clipboard_for_user" -> "read clipboard"
+        "submit_active_input" -> "submitted input"
         else -> call.name
     }
 }
@@ -1280,11 +1507,16 @@ private val NATIVE_TOOLS = setOf(
     "system_action", "set_alarm", "set_timer", "open_url",
     "youtube_search", "maps_navigate", "prepare_call",
     "prepare_sms", "prepare_whatsapp", "open_system_panel",
-    "toggle_mobile_data", "toggle_hotspot"
+    "toggle_mobile_data", "toggle_hotspot",
+    "get_unread_notifications", "reply_notification",
+    "media_control", "run_routine", "create_routine",
+    "get_device_context", "read_clipboard_for_user"
 )
 
 private val UNGUARDED_TOOLS = setOf(
-    "get_screen_elements", "save_study_profile"
+    "get_screen_elements", "save_study_profile",
+    "get_unread_notifications", "get_device_context",
+    "read_clipboard_for_user", "create_routine"
 )
 
 /** Screen-changing tools watched by the stuck-loop detector. */

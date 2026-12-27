@@ -134,7 +134,11 @@ object LiveProtocol {
                 Triple("direction", "STRING",
                     "One of: up, down, left, right."),
                 Triple("amount", "STRING",
-                    "Optional: small, medium (default), large.")
+                    "Optional: small, medium (default), large."),
+                Triple("times", "INTEGER",
+                    "Optional repeat count 1-30, default 1; " +
+                        "stops early at page end. Use for " +
+                        "continuous scrolling in ONE call.")
             ),
             required = listOf("direction")
         ))
@@ -354,6 +358,80 @@ object LiveProtocol {
                 "volume, bluetooth, or battery.",
             mapOf("panel" to "wifi | internet | volume | " +
                 "bluetooth | battery")
+        ))
+        add(typedDeclaration(
+            "get_unread_notifications",
+            "Read active notifications (RAM-only, OTP/banking " +
+                "redacted). Needs optional Notification access " +
+                "enabled in Settings.",
+            listOf(Triple("limit", "INTEGER", "Optional max, default 10.")),
+            required = emptyList()
+        ))
+        add(typedDeclaration(
+            "reply_notification",
+            "Reply to a notification via RemoteInput without " +
+                "opening the app. Tier-2: only pass confirmed=true " +
+                "after the user explicitly approved this exact " +
+                "reply text (their explicit send instruction with " +
+                "the text counts; otherwise ask first).",
+            listOf(
+                Triple("index", "INTEGER", "Notification index."),
+                Triple("text", "STRING", "Exact reply text."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved sending this reply.")
+            ),
+            required = listOf("index", "text")
+        ))
+        add(declaration(
+            "media_control",
+            "Control media playback: play, pause, next, " +
+                "previous, seek_forward_30s.",
+            mapOf("action" to "play | pause | next | previous | " +
+                "seek_forward_30s")
+        ))
+        add(declaration(
+            "run_routine",
+            "Run a voice routine by name: Study Time, Good " +
+                "Night, Morning Brief, or a user-created one.",
+            mapOf("name" to "Routine name.")
+        ))
+        add(typedDeclaration(
+            "create_routine",
+            "Create/edit a local routine. steps: semicolon list " +
+                "of tool args, e.g. " +
+                "system_action action=mute;set_timer seconds=1500",
+            listOf(
+                Triple("name", "STRING", "Routine name."),
+                Triple("steps", "STRING", "Semicolon-separated steps.")
+            ),
+            required = listOf("name", "steps")
+        ))
+        add(declaration(
+            "get_device_context",
+            "Battery %, charging, connectivity, foreground app. " +
+                "On-demand only, zero polling.",
+            emptyMap()
+        ))
+        add(declaration(
+            "read_clipboard_for_user",
+            "Read clipboard ONLY when the user explicitly asks " +
+                "about copied text. OTP/card/password blocked.",
+            emptyMap()
+        ))
+        add(typedDeclaration(
+            "submit_active_input",
+            "Tap the Send/Post/Comment/Search button adjacent " +
+                "to the focused input (YouTube comment etc). " +
+                "Tier-2 for public send/post/comment/reply: " +
+                "confirmed=true only after explicit user approval " +
+                "(explicit send karo with text counts).",
+            listOf(
+                Triple("send", "BOOLEAN",
+                    "true = public send/post intent."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved sending.")
+            ),
+            required = emptyList()
         ))
         add(typedDeclaration(
             "save_study_profile",
@@ -668,6 +746,32 @@ object LiveProtocol {
             AgentActionType.OPEN_APP,
             text = "settings panel " + call.args["panel"].orEmpty()
         )
+        "get_unread_notifications" -> PlannedAction(
+            AgentActionType.WAIT, text = "read notifications"
+        )
+        "reply_notification" -> PlannedAction(
+            AgentActionType.TYPE, text = "reply draft"
+        )
+        "media_control" -> PlannedAction(
+            AgentActionType.WAIT,
+            text = "media " + call.args["action"].orEmpty()
+        )
+        "run_routine" -> PlannedAction(
+            AgentActionType.WAIT,
+            text = "routine " + call.args["name"].orEmpty()
+        )
+        "create_routine" -> PlannedAction(
+            AgentActionType.WAIT, text = "save routine"
+        )
+        "get_device_context" -> PlannedAction(
+            AgentActionType.WAIT, text = "device context"
+        )
+        "read_clipboard_for_user" -> PlannedAction(
+            AgentActionType.WAIT, text = "read clipboard"
+        )
+        "submit_active_input" -> PlannedAction(
+            AgentActionType.TAP, text = "submit input"
+        )
         // Local-only save: no screen action, WAIT keeps SafetyGate
         // in the loop without matching any blocked/confirm phrase.
         "save_study_profile" -> PlannedAction(
@@ -719,7 +823,10 @@ object LiveProtocol {
         "system_action", "set_alarm", "set_timer", "open_url",
         "youtube_search", "maps_navigate", "prepare_call",
         "prepare_sms", "prepare_whatsapp", "open_system_panel",
-        "toggle_mobile_data", "toggle_hotspot"
+        "toggle_mobile_data", "toggle_hotspot",
+        "get_unread_notifications", "reply_notification",
+        "media_control", "run_routine", "create_routine",
+        "get_device_context", "read_clipboard_for_user"
     )
 
     /** Parses one server text frame into zero or more events. */

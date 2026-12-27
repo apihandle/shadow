@@ -27,14 +27,20 @@ class ScreenLogicTest {
         focused: Boolean = false,
         password: Boolean = false,
         parentId: Int? = null,
-        top: Int = id * 100
+        top: Int = id * 100,
+        left: Int = 0,
+        right: Int = 200,
+        bottom: Int = top + 80,
+        tooltip: String = "",
+        pane: String = ""
     ) = RawNode(
         id = id, text = text, contentDescription = desc,
         hintText = hint, viewId = viewId, isClickable = clickable,
         isEditable = editable, isFocused = focused,
         isPassword = password, parentId = parentId,
-        boundsLeft = 0, boundsTop = top,
-        boundsRight = 200, boundsBottom = top + 80
+        boundsLeft = left, boundsTop = top,
+        boundsRight = right, boundsBottom = bottom,
+        tooltipText = tooltip, paneTitle = pane
     )
 
     @Test
@@ -179,5 +185,178 @@ class ScreenLogicTest {
         assertTrue(instruction.contains("NEVER tell the user to tap"))
         assertTrue(instruction.contains("submit=true"))
         assertTrue(instruction.contains("get_screen_elements"))
+    }
+
+    @Test
+    fun `descendant label aggregates onto clickable ancestor`() {
+        // YouTube comment: clickable container unlabelled, child
+        // icon carries the Send description.
+        val nodes = listOf(
+            node(
+                1, clickable = true, left = 800, right = 1000,
+                top = 900, bottom = 980
+            ),
+            node(
+                2, desc = "Send", parentId = 1, left = 840,
+                right = 960, top = 920, bottom = 960
+            )
+        )
+        val filtered = ScreenLogic.filterElements(nodes)
+        val container = filtered.first { it.isClickable }
+        assertEquals("Send", container.aggregatedLabel)
+        assertEquals(
+            container.id,
+            ScreenLogic.matchTapTarget(filtered, "Send")?.id
+        )
+        val json = ScreenLogic.snapshotJson("com.youtube", nodes)
+        assertTrue(json.contains("\"aggregatedLabel\":\"Send\""))
+    }
+
+    @Test
+    fun `aggregation caps at 120 and skips editable and password`() {
+        val longA = "A".repeat(100)
+        val longB = "B".repeat(100)
+        val nodes = listOf(
+            node(
+                1, clickable = true, left = 0, right = 1000,
+                top = 0, bottom = 400
+            ),
+            node(
+                2, text = longA, parentId = 1, left = 0,
+                right = 500, top = 10, bottom = 60
+            ),
+            node(
+                3, text = longB, parentId = 1, left = 0,
+                right = 500, top = 70, bottom = 120
+            ),
+            node(
+                4, text = "mera typed comment", editable = true,
+                parentId = 1, left = 0, right = 500,
+                top = 130, bottom = 180
+            ),
+            node(
+                5, text = "secret123", password = true,
+                editable = true, parentId = 1, left = 0,
+                right = 500, top = 190, bottom = 240
+            )
+        )
+        val aggregated = ScreenLogic.aggregateDescendantLabels(nodes)
+        val label = aggregated.first { it.id == 1 }.aggregatedLabel
+        assertTrue(label.length <= 120)
+        assertFalse(label.contains("mera typed comment"))
+        assertFalse(label.contains("secret123"))
+    }
+
+    @Test
+    fun `aggregation nearest clickable only and needs containment`() {
+        val nodes = listOf(
+            node(
+                1, clickable = true, left = 0, right = 1000,
+                top = 0, bottom = 500
+            ),
+            node(
+                2, clickable = true, parentId = 1, left = 100,
+                right = 400, top = 100, bottom = 300
+            ),
+            node(
+                3, desc = "Reply", parentId = 2, left = 150,
+                right = 350, top = 150, bottom = 250
+            ),
+            // Centre outside its clickable parent: stale parentId
+            // must not mislabel the container.
+            node(
+                4, desc = "Outside", parentId = 2, left = 800,
+                right = 900, top = 800, bottom = 900
+            )
+        )
+        val aggregated = ScreenLogic.aggregateDescendantLabels(nodes)
+        assertEquals(
+            "Reply",
+            aggregated.first { it.id == 2 }.aggregatedLabel
+        )
+        assertEquals(
+            "",
+            aggregated.first { it.id == 1 }.aggregatedLabel
+        )
+    }
+
+    @Test
+    fun `tooltip and paneTitle match and serialize`() {
+        val nodes = listOf(
+            node(
+                1, clickable = true, tooltip = "Send",
+                pane = "Comments"
+            )
+        )
+        val filtered = ScreenLogic.filterElements(nodes)
+        assertEquals(
+            1, ScreenLogic.matchTapTarget(filtered, "Send")?.id
+        )
+        val json = ScreenLogic.snapshotJson("com.youtube", nodes)
+        assertTrue(json.contains("\"tooltipText\":\"Send\""))
+        assertTrue(json.contains("\"paneTitle\":\"Comments\""))
+    }
+
+    @Test
+    fun `parentId remaps to nearest kept ancestor`() {
+        val nodes = listOf(
+            node(
+                1, text = "Comments", clickable = true,
+                left = 0, right = 1000, top = 800, bottom = 1100
+            ),
+            // Decorative container: dropped by filtering.
+            node(
+                2, parentId = 1, left = 0, right = 1000,
+                top = 850, bottom = 1000
+            ),
+            node(
+                3, hint = "Add a comment...", editable = true,
+                focused = true, parentId = 2, left = 0,
+                right = 700, top = 900, bottom = 980
+            ),
+            node(
+                4, desc = "Send", clickable = true, parentId = 2,
+                left = 720, right = 800, top = 900, bottom = 980
+            )
+        )
+        val filtered = ScreenLogic.filterElements(nodes)
+        val edit = filtered.first { it.isEditable }
+        val send = filtered.first {
+            it.contentDescription == "Send"
+        }
+        assertTrue(edit.parentId != null)
+        assertEquals(edit.parentId, send.parentId)
+    }
+
+    @Test
+    fun `needsShowOnScreen only for clipped bounds`() {
+        val inside = node(
+            1, clickable = true, left = 0, right = 500,
+            top = 0, bottom = 100
+        )
+        val clippedRight = node(
+            2, clickable = true, left = 900, right = 1200,
+            top = 0, bottom = 100
+        )
+        val clippedTop = node(
+            3, clickable = true, left = 0, right = 500,
+            top = -40, bottom = 60
+        )
+        val zeroSize = node(
+            4, clickable = true, left = 10, right = 10,
+            top = 10, bottom = 10
+        )
+        assertFalse(
+            ScreenLogic.needsShowOnScreen(inside, 1080, 2400)
+        )
+        assertTrue(
+            ScreenLogic.needsShowOnScreen(clippedRight, 1080, 2400)
+        )
+        assertTrue(
+            ScreenLogic.needsShowOnScreen(clippedTop, 1080, 2400)
+        )
+        assertFalse(
+            ScreenLogic.needsShowOnScreen(zeroSize, 1080, 2400)
+        )
     }
 }

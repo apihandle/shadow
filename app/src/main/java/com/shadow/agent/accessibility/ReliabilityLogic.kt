@@ -37,6 +37,26 @@ data class MergedScreen(
     val keyboardTopNorm: Int?
 )
 
+/**
+ * Submit-action risk tier (v1.5.2, pure): Tier 1 = search (safe,
+ * reversible), Tier 2 = public send/post/comment/reply (visible
+ * to others; gate/confirm per caller policy), NONE = not a
+ * submit control.
+ */
+enum class SubmitTier { TIER1_SEARCH, TIER2_PUBLIC_SEND, NONE }
+
+/** Resolved submit control for the active input. */
+data class SubmitTarget(
+    val node: RawNode,
+    val tier: SubmitTier,
+    /** Label field value that matched, e.g. "Send"/send_button. */
+    val matchedLabel: String,
+    /** Right-adjacent to the input on the same row. */
+    val rightAdjacent: Boolean,
+    /** Shares the input's parent container. */
+    val sibling: Boolean
+)
+
 object ReliabilityLogic {
 
     const val NO_EFFECT = "NO_EFFECT_SCREEN_UNCHANGED"
@@ -104,7 +124,8 @@ object ReliabilityLogic {
         for (node in nodes) {
             val key = listOf(
                 node.className, node.text, node.contentDescription,
-                node.hintText, node.viewId,
+                node.hintText, node.viewId, node.tooltipText,
+                node.paneTitle,
                 node.boundsLeft.toString(), node.boundsTop.toString(),
                 node.boundsRight.toString(), node.boundsBottom.toString()
             ).joinToString("|")
@@ -140,7 +161,10 @@ object ReliabilityLogic {
         if (PERMISSION_PACKAGES.any { pkg.contains(it) }) return true
         if (AgentLogic.isPaymentPackage(packageName)) return true
         val labels = nodes.flatMap {
-            listOf(it.text, it.contentDescription)
+            listOf(
+                it.text, it.contentDescription, it.tooltipText,
+                it.aggregatedLabel
+            )
         }.map { it.lowercase().trim() }
         val permissionDialog = labels.any {
             it == "allow" || it == "don't allow" ||
@@ -167,7 +191,8 @@ object ReliabilityLogic {
         }
         return nodes.any { node ->
             node.isClickable && listOf(
-                node.text, node.contentDescription
+                node.text, node.contentDescription,
+                node.tooltipText, node.aggregatedLabel
             ).any { label ->
                 label.lowercase().trim() in DISMISS_LABELS
             }
@@ -202,7 +227,10 @@ object ReliabilityLogic {
             return true
         }
         val labels = nodes.flatMap {
-            listOf(it.text, it.contentDescription)
+            listOf(
+                it.text, it.contentDescription, it.tooltipText,
+                it.aggregatedLabel
+            )
         }.map { it.lowercase().trim() }
         return labels.any {
             it == "ad" || it == "advertisement" ||
@@ -245,7 +273,8 @@ object ReliabilityLogic {
     }
 
     fun labelOf(node: RawNode): String = listOf(
-        node.text, node.contentDescription, node.hintText, node.viewId
+        node.text, node.contentDescription, node.aggregatedLabel,
+        node.tooltipText, node.hintText, node.paneTitle, node.viewId
     ).firstOrNull { it.isNotBlank() }.orEmpty()
 
     /**
@@ -270,32 +299,230 @@ object ReliabilityLogic {
     ): Boolean = packageName == "com.android.chrome" ||
         nodes.any { it.className.contains("WebView") }
 
-    /** Send/Post/Comment button for comment boxes (icon-only too). */
+    /**
+     * Send/Post/Comment button for comment boxes (icon-only too).
+     * The right-adjacent icon next to the focused input wins
+     * first ([resolveSubmitActiveInput], Tier 2 only); then a
+     * global exact-label match across text/contentDescription/
+     * tooltip/aggregatedLabel, then a word match (viewId tails
+     * like `send_button` included). Disabled buttons (empty
+     * comment box) never match.
+     */
     fun matchSendTarget(nodes: List<RawNode>): RawNode? {
+        resolveSubmitActiveInput(
+            nodes, preferredTier = SubmitTier.TIER2_PUBLIC_SEND
+        )?.takeIf {
+            it.tier == SubmitTier.TIER2_PUBLIC_SEND
+        }?.let { return it.node }
         val labels = listOf(
             "send", "post", "comment", "post comment",
             "send comment", "reply"
         )
         val candidates = nodes.filter {
-            it.isClickable && !it.occludedByKeyboard && !it.isEditable
+            it.isClickable && it.isEnabled &&
+                !it.occludedByKeyboard && !it.isEditable
         }
         return labels.firstNotNullOfOrNull { label ->
             candidates.firstOrNull { node ->
-                listOf(node.contentDescription, node.text).any {
+                submitLabelFields(node).any {
                     it.trim().equals(label, ignoreCase = true)
                 }
             }
         } ?: candidates.firstOrNull { node ->
-            val desc = node.contentDescription.lowercase()
-            desc.contains("send") || desc.contains("post comment")
+            // Explicit public-send word only: a bare generic
+            // "Submit" elsewhere is not a send button.
+            isPublicSendControl(node)
         }
     }
+
+    // ---- submit_active_input resolver + tiers (v1.5.2) ----------
+
+    /** All label fields a submit icon may hide its name in. */
+    fun submitLabelFields(node: RawNode): List<String> = listOf(
+        node.contentDescription, node.text, node.tooltipText,
+        node.aggregatedLabel, node.paneTitle, node.viewId
+    ).filter { it.isNotBlank() }
+
+    /** Normalized label words: viewId tail, `_`/`-` split. */
+    fun submitLabelWords(label: String): List<String> =
+        label.lowercase().substringAfterLast('/')
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.isNotEmpty() }
+
+    private val PUBLIC_SEND_WORDS = setOf(
+        "send", "post", "comment", "reply"
+    )
+
+    /**
+     * Tier classification (pure): send/post/comment/reply (and a
+     * bare generic "submit", which posts a form) is
+     * [SubmitTier.TIER2_PUBLIC_SEND] — a public/consequential
+     * action. An explicit "search" with no public-send word is
+     * [SubmitTier.TIER1_SEARCH]. Anything else is
+     * [SubmitTier.NONE]. Word-boundary matching only: "sender"
+     * and "commentary" do not classify.
+     */
+    fun classifySubmitLabel(label: String): SubmitTier {
+        val words = submitLabelWords(label).toSet()
+        return when {
+            words.any { it in PUBLIC_SEND_WORDS } ->
+                SubmitTier.TIER2_PUBLIC_SEND
+            "search" in words -> SubmitTier.TIER1_SEARCH
+            "submit" in words -> SubmitTier.TIER2_PUBLIC_SEND
+            else -> SubmitTier.NONE
+        }
+    }
+
+    /**
+     * True only for an explicit public send/post/comment/reply
+     * control. A bare generic "submit" classifies Tier 2 for
+     * gating, but is not a public-send control: plain submit may
+     * tap it, send intent may not rely on it alone.
+     */
+    fun isPublicSendControl(node: RawNode): Boolean =
+        submitLabelFields(node).any { field ->
+            submitLabelWords(field).any { it in PUBLIC_SEND_WORDS }
+        }
+
+    /** Tier of a node from any of its label fields. */
+    fun classifySubmitTier(node: RawNode): SubmitTier {
+        val tiers = submitLabelFields(node)
+            .map { classifySubmitLabel(it) }
+        return when {
+            SubmitTier.TIER2_PUBLIC_SEND in tiers ->
+                SubmitTier.TIER2_PUBLIC_SEND
+            SubmitTier.TIER1_SEARCH in tiers ->
+                SubmitTier.TIER1_SEARCH
+            else -> SubmitTier.NONE
+        }
+    }
+
+    /**
+     * Resolves the submit control for the ACTIVE input
+     * (submit_active_input): the focused EditText (or
+     * [focusedEditable] / the sole editable), then a clickable,
+     * enabled, non-occluded icon whose text/contentDescription/
+     * tooltip/aggregatedLabel/viewId names send/post/comment/
+     * reply/submit/search, preferring (1) right-adjacent on the
+     * same row as the input — the YouTube comment paper-plane —
+     * then (2) a sibling/cousin under the input's parent
+     * container (expanded comment box: Comment button below).
+     * Unrelated labelled buttons elsewhere on screen are NOT
+     * returned; callers fall back to [matchSendTarget] / IME.
+     * [preferredTier] breaks ties when both a search and a send
+     * icon qualify. Pure, JVM unit-tested.
+     */
+    fun resolveSubmitActiveInput(
+        nodes: List<RawNode>,
+        focusedEditable: RawNode? = null,
+        preferredTier: SubmitTier? = null
+    ): SubmitTarget? {
+        val anchor = focusedEditable
+            ?: nodes.firstOrNull { it.isEditable && it.isFocused }
+            ?: nodes.filter { it.isEditable }
+                .singleOrNull()
+            ?: return null
+        val byId = HashMap<Int, RawNode>()
+        nodes.forEach { if (it.id !in byId) byId[it.id] = it }
+        fun ancestorIds(node: RawNode): Set<Int> {
+            val ids = LinkedHashSet<Int>()
+            var parentId = node.parentId
+            var guard = 0
+            while (parentId != null && guard++ < 32) {
+                if (!ids.add(parentId)) break
+                parentId = byId[parentId]?.parentId
+            }
+            return ids
+        }
+        val anchorAncestors = ancestorIds(anchor)
+        val anchorHeight =
+            (anchor.boundsBottom - anchor.boundsTop)
+                .coerceAtLeast(1)
+        data class Scored(
+            val target: SubmitTarget,
+            val rank: Int,
+            val distance: Int
+        )
+        val scored = nodes.mapNotNull { node ->
+            if (node.id == anchor.id || !node.isClickable ||
+                !node.isEnabled || node.isEditable ||
+                node.occludedByKeyboard
+            ) return@mapNotNull null
+            val tier = classifySubmitTier(node)
+            if (tier == SubmitTier.NONE) return@mapNotNull null
+            val matched = submitLabelFields(node).firstOrNull {
+                classifySubmitLabel(it) == tier
+            }.orEmpty()
+            // Same row: vertical overlap at least half the
+            // shorter height, or centre inside the input's row.
+            val overlap = minOf(
+                anchor.boundsBottom, node.boundsBottom
+            ) - maxOf(anchor.boundsTop, node.boundsTop)
+            val shorter = minOf(
+                anchorHeight,
+                (node.boundsBottom - node.boundsTop)
+                    .coerceAtLeast(1)
+            )
+            val sameRow = overlap * 2 >= shorter ||
+                node.centerY in
+                anchor.boundsTop..anchor.boundsBottom
+            val gap = node.boundsLeft - anchor.boundsRight
+            val rightAdjacent = sameRow &&
+                node.centerX > anchor.centerX &&
+                gap >= -RIGHT_ADJACENT_OVERLAP_PX &&
+                gap <= MAX_RIGHT_ADJACENT_GAP_PX
+            // Sibling/cousin: shares the input's parent
+            // container. The container itself (an ancestor of
+            // the input) never qualifies: tapping it would
+            // only refocus the input.
+            val sibling = anchor.parentId != null &&
+                node.id !in anchorAncestors &&
+                (node.parentId == anchor.parentId ||
+                    anchor.parentId in ancestorIds(node))
+            if (!rightAdjacent && !sibling) return@mapNotNull null
+            val tierPenalty = if (preferredTier == null ||
+                tier == preferredTier
+            ) 0 else 1
+            // Lower rank wins: adjacent+sibling, adjacent,
+            // sibling; preferred tier first inside each rank.
+            val rank = when {
+                rightAdjacent && sibling -> 0
+                rightAdjacent -> 1
+                else -> 2
+            } * 2 + tierPenalty
+            val distance = if (rightAdjacent) {
+                gap.coerceAtLeast(0)
+            } else {
+                kotlin.math.abs(node.centerX - anchor.centerX) +
+                    kotlin.math.abs(node.centerY - anchor.centerY)
+            }
+            Scored(
+                SubmitTarget(
+                    node = node, tier = tier,
+                    matchedLabel = matched,
+                    rightAdjacent = rightAdjacent,
+                    sibling = sibling
+                ),
+                rank, distance
+            )
+        }
+        return scored.minWithOrNull(
+            compareBy({ it.rank }, { it.distance })
+        )?.target
+    }
+
+    /** Icon may overlap the input container edge by this much. */
+    private const val RIGHT_ADJACENT_OVERLAP_PX = 32
+
+    /** Max horizontal gap input -> submit icon, px. */
+    private const val MAX_RIGHT_ADJACENT_GAP_PX = 360
 
     // ---- Delta snapshots (token saving) -----------------------------
 
     private fun identityKey(node: RawNode): String = listOf(
         node.className, node.text, node.contentDescription,
-        node.hintText, node.viewId
+        node.hintText, node.viewId, node.tooltipText,
+        node.paneTitle, node.aggregatedLabel
     ).joinToString("|").lowercase()
 
     private fun signature(node: RawNode): String = listOf(

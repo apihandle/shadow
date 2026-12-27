@@ -42,10 +42,7 @@ class IndexedElementCache {
         elements = filtered.associate { node ->
             node.id to IndexedElement(
                 index = node.id,
-                label = listOf(
-                    node.text, node.contentDescription,
-                    node.hintText, node.viewId
-                ).firstOrNull { it.isNotBlank() }.orEmpty(),
+                label = ReliabilityLogic.labelOf(node),
                 centerX = node.centerX,
                 centerY = node.centerY,
                 boundsLeft = node.boundsLeft,
@@ -75,6 +72,27 @@ object AgentLogic {
     const val MAX_INDEX = 60
     const val MAX_STEPS_PER_REQUEST = 12
 
+    /**
+     * Separate, higher per-request budget for scroll tools
+     * (v1.5.2): scrolling to find content must not eat the
+     * 12-step action budget. Stuck-loop guard still applies.
+     */
+    const val MAX_SCROLL_STEPS_PER_REQUEST = 30
+
+    /** Tools charged to the scroll budget, not the step budget. */
+    val SCROLL_TOOLS = setOf("scroll", "scroll_and_find")
+
+    fun isScrollTool(toolName: String?): Boolean =
+        toolName?.lowercase()?.trim() in SCROLL_TOOLS
+
+    /** Per-request cap for [toolName]: scroll 30, other 12. */
+    fun stepCapFor(toolName: String?): Int =
+        if (isScrollTool(toolName)) {
+            MAX_SCROLL_STEPS_PER_REQUEST
+        } else {
+            MAX_STEPS_PER_REQUEST
+        }
+
     /** Parses an index arg ("3", "[3]", 3.0 from JSON) or null. */
     fun parseIndex(value: String?): Int? {
         val cleaned = value?.trim()
@@ -102,9 +120,7 @@ object AgentLogic {
                 ?.let { node ->
                     return IndexedElement(
                         index = node.id,
-                        label = node.text.ifBlank {
-                            node.contentDescription
-                        },
+                        label = ReliabilityLogic.labelOf(node),
                         centerX = node.centerX,
                         centerY = node.centerY,
                         boundsLeft = node.boundsLeft,
@@ -122,7 +138,7 @@ object AgentLogic {
                 ?: return null
             return IndexedElement(
                 index = match.id,
-                label = match.text.ifBlank { match.contentDescription },
+                label = ReliabilityLogic.labelOf(match),
                 centerX = match.centerX,
                 centerY = match.centerY,
                 boundsLeft = match.boundsLeft,
@@ -243,29 +259,92 @@ object AgentLogic {
  */
 class StepBudget(
     private val maxSteps: Int = AgentLogic.MAX_STEPS_PER_REQUEST,
-    private val resetGapMs: Long = 30_000L
+    private val resetGapMs: Long = 30_000L,
+    private val maxScrollSteps: Int =
+        AgentLogic.MAX_SCROLL_STEPS_PER_REQUEST
 ) {
     private var steps = 0
+    private var scrollSteps = 0
     private var lastStepAtMs = 0L
 
-    /** Records one step; false when the budget is exhausted. */
-    @Synchronized
-    fun tryStep(nowMs: Long): Boolean {
-        if (lastStepAtMs != 0L && nowMs - lastStepAtMs > resetGapMs) {
+    private fun maybeResetWindow(nowMs: Long) {
+        if (lastStepAtMs != 0L &&
+            nowMs - lastStepAtMs > resetGapMs
+        ) {
             steps = 0
+            scrollSteps = 0
         }
         lastStepAtMs = nowMs
-        if (steps >= maxSteps) return false
-        steps++
-        return true
     }
+
+    /**
+     * Records [cost] steps against the scroll budget when
+     * [isScroll] (cap [maxScrollSteps], default 30) or the
+     * action budget otherwise (cap [maxSteps], default 12).
+     * The budgets are independent: scrolls never consume action
+     * steps and vice versa. A batched scroll should pass
+     * cost = times so one call cannot bypass the scroll cap.
+     * False (nothing recorded) when the budget cannot cover it.
+     */
+    @Synchronized
+    fun tryStep(
+        nowMs: Long,
+        isScroll: Boolean = false,
+        cost: Int = 1
+    ): Boolean {
+        maybeResetWindow(nowMs)
+        val charge = cost.coerceAtLeast(1)
+        return if (isScroll) {
+            if (scrollSteps + charge > maxScrollSteps) {
+                false
+            } else {
+                scrollSteps += charge
+                true
+            }
+        } else {
+            if (steps + charge > maxSteps) {
+                false
+            } else {
+                steps += charge
+                true
+            }
+        }
+    }
+
+    /** [tryStep] routed by tool name (scroll tools -> scroll cap). */
+    @Synchronized
+    fun tryStepFor(
+        toolName: String?,
+        nowMs: Long,
+        cost: Int = 1
+    ): Boolean = tryStep(
+        nowMs,
+        isScroll = AgentLogic.isScrollTool(toolName),
+        cost = cost
+    )
 
     @Synchronized
     fun stepsUsed(): Int = steps
 
     @Synchronized
+    fun stepsUsed(isScroll: Boolean): Int =
+        if (isScroll) scrollSteps else steps
+
+    @Synchronized
+    fun scrollStepsUsed(): Int = scrollSteps
+
+    /** Remaining budget, e.g. to clamp a batched scroll `times`. */
+    @Synchronized
+    fun remaining(isScroll: Boolean): Int = if (isScroll) {
+        (maxScrollSteps - scrollSteps).coerceAtLeast(0)
+    } else {
+        (maxSteps - steps).coerceAtLeast(0)
+    }
+
+    @Synchronized
     fun reset() {
         steps = 0
+        scrollSteps = 0
         lastStepAtMs = 0L
     }
 }

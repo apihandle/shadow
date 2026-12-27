@@ -399,6 +399,28 @@ fun SettingsScreen(
                 PermissionRow("Microphone", micGranted)
                 PermissionRow("Notifications", notifGranted)
                 PermissionRow("Accessibility Control", accessibilityOn)
+                PermissionRow(
+                    "Notification Reader (optional)",
+                    com.shadow.agent.superassistant
+                        .NovaNotificationService.isEnabled(context)
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Notification access on karo (optional)",
+                    color = ShadowAmber,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable {
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent(
+                                    "android.settings." +
+                                        "ACTION_NOTIFICATION_" +
+                                        "LISTENER_SETTINGS"
+                                )
+                            )
+                        }
+                    }
+                )
                 if (!accessibilityOn) {
                     Spacer(Modifier.height(8.dp))
                     Text(

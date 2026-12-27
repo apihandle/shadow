@@ -29,7 +29,13 @@ import kotlinx.coroutines.launch
  * Playback: 24 kHz 16-bit PCM mono via a streaming [AudioTrack];
  * [flushPlayback] stops queued audio immediately on barge-in.
  */
-class AudioEngine(private val scope: CoroutineScope) {
+class AudioEngine(
+    private val scope: CoroutineScope,
+    context: android.content.Context? = null
+) {
+    private val ducker = context?.let {
+        com.shadow.agent.superassistant.AudioDucker(it)
+    }
 
     private val micRunning = AtomicBoolean(false)
     private var micJob: Job? = null
@@ -138,6 +144,7 @@ class AudioEngine(private val scope: CoroutineScope) {
         _playbackAmplitude.value = pcmAmplitude(bytes, bytes.size)
         _isSpeaking.value = true
         lastPlaybackAtMs = System.currentTimeMillis()
+        ducker?.acquire()
         synchronized(playbackLock) {
             val track = ensureTrack() ?: return
             track.write(bytes, 0, bytes.size)
@@ -148,6 +155,7 @@ class AudioEngine(private val scope: CoroutineScope) {
     fun flushPlayback() {
         _playbackAmplitude.value = 0f
         _isSpeaking.value = false
+        ducker?.release()
         synchronized(playbackLock) {
             audioTrack?.let { track ->
                 runCatching {
@@ -160,6 +168,7 @@ class AudioEngine(private val scope: CoroutineScope) {
     }
 
     fun releasePlayback() {
+        ducker?.release()
         synchronized(playbackLock) {
             runCatching { audioTrack?.stop() }
             runCatching { audioTrack?.release() }
@@ -209,6 +218,7 @@ class AudioEngine(private val scope: CoroutineScope) {
         ) {
             _isSpeaking.value = false
             _playbackAmplitude.value = 0f
+            ducker?.release()
         }
     }
 
