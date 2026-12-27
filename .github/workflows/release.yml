@@ -37,4 +37,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.5.4 Nova-v1.5.4-universal.apk --repo apihandle/shadow --title "Nova v1.5.4" --notes "Nova v1.5.4 - default assistant, ghost tile, mini orb."
+          gh release create v1.5.4 Nova-v1.5.4-universal.apk --repo apihandle/shadow --title "Nova v1.5.4" --notes "Nova v1.5.4 - ask nova selection, share receiver, offline router."
