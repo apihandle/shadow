@@ -100,20 +100,20 @@ class AudioEngine(
             }
             runCatching { candidate?.release() }
         }
-        val record = record ?: return false
+        val activeRecord = record ?: return false
         preProcessor.attach(
-            record.audioSessionId,
+            activeRecord.audioSessionId,
             userEnabled = preProcessingEnabled()
         )
-        audioRecord = record
+        audioRecord = activeRecord
         micRunning.set(true)
-        record.startRecording()
+        activeRecord.startRecording()
         micJob = scope.launch(Dispatchers.IO) {
             try {
                 val framer = PcmFramer(MIC_FRAME_BYTES)
                 val buffer = ByteArray(MIC_FRAME_BYTES)
                 while (isActive && micRunning.get()) {
-                    val read = record.read(buffer, 0, buffer.size)
+                    val read = activeRecord.read(buffer, 0, buffer.size)
                     if (read > 0) {
                         _micAmplitude.value =
                             pcmAmplitude(buffer, read)
