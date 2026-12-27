@@ -187,6 +187,25 @@ class ShadowAccessibilityService : AccessibilityService() {
      * Callers MUST run the SafetyGate privacy guard first.
      */
     suspend fun takeScreenshotJpeg(): ByteArray? {
+        val bitmap = takeScreenshotBitmap() ?: return null
+        return try {
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 60, out)
+            out.toByteArray()
+        } catch (error: Exception) {
+            null
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /**
+     * Same capture as [takeScreenshotJpeg] but returns the
+     * downscaled bitmap itself (v1.5.7 screen OCR). The CALLER
+     * owns the bitmap and must recycle it. Callers MUST run the
+     * SafetyGate privacy guard first.
+     */
+    suspend fun takeScreenshotBitmap(): Bitmap? {
         if (Build.VERSION.SDK_INT < 30) return null
         val result = withTimeoutOrNull(5_000L) {
             suspendCancellableCoroutine<ScreenshotResult?> { cont ->
@@ -236,11 +255,8 @@ class ShadowAccessibilityService : AccessibilityService() {
             } else {
                 software
             }
-            val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 60, out)
-            if (scaled !== software) scaled.recycle()
-            software.recycle()
-            out.toByteArray()
+            if (scaled !== software) software.recycle()
+            scaled
         } catch (error: Exception) {
             null
         } finally {

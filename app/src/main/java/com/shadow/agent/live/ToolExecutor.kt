@@ -36,6 +36,14 @@ import com.shadow.agent.superassistant.SuperAssistantLogic.Routine
 import com.shadow.agent.superassistant.SuperAssistantLogic.RoutineStep
 import com.shadow.agent.superassistant.RoutinesStore
 import com.shadow.agent.superassistant.SuperAssistantLogic
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import com.shadow.agent.focus.FocusLogic
+import com.shadow.agent.focus.FocusStatsReader
+import com.shadow.agent.ocr.NovaOcrEngine
+import com.shadow.agent.ocr.OcrFrameHolder
+import com.shadow.agent.ocr.OcrLogic
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -215,6 +223,15 @@ class ToolExecutor(
         }
         if (call.name == "start_revision_quiz") {
             return startRevisionQuiz(call)
+        }
+        // Read-only v1.5.7 tools: on-device OCR (screen path
+        // SafetyGate-blocked like see_screen inside) and opt-in
+        // focus stats. Neither counts against the step budget.
+        if (call.name == "extract_text_from_image") {
+            return extractTextFromImage(call)
+        }
+        if (call.name == "get_focus_stats") {
+            return getFocusStats()
         }
         // Tier-2 biometric gate (v1.5.6): when the opt-in lock is
         // on, a confirmed Tier-2 action (notification reply,
@@ -872,6 +889,173 @@ class ToolExecutor(
         }
     }
 
+
+    /**
+     * extract_text_from_image (v1.5.7): on-device ML Kit OCR.
+     * Screen source reuses the accessibility screenshot path with
+     * the exact see_screen SafetyGate block; camera/shared OCR
+     * the one-shot RAM frame the lens/share flow deposited, or
+     * honestly direct the user to capture/share first. When the
+     * unbundled Play Services model is unavailable or OCR fails,
+     * falls back to sending the RAM-only vision JPEG.
+     */
+    private suspend fun extractTextFromImage(
+        call: ToolCall
+    ): ToolOutcome {
+        val source = OcrLogic.parseSource(call.args["source"])
+        val script = OcrLogic.parseScript(call.args["script"])
+        return when (source) {
+            OcrLogic.Source.SCREEN -> ocrScreen(script)
+            OcrLogic.Source.CAMERA, OcrLogic.Source.SHARED -> {
+                val jpeg = OcrFrameHolder.take(source)
+                    ?: return ToolOutcome(
+                        ToolDecision.EXECUTE,
+                        OcrLogic.unavailableResult(source)
+                    )
+                val bitmap = BitmapFactory.decodeByteArray(
+                    jpeg, 0, jpeg.size
+                ) ?: return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "The waiting ${OcrLogic.sourceName(source)} " +
+                        "image could not be decoded for OCR. " +
+                        OcrLogic.unavailableResult(source)
+                )
+                ocrBitmap(source, script, bitmap, jpeg)
+            }
+        }
+    }
+
+    /** Screen OCR: SafetyGate block first, like see_screen. */
+    private suspend fun ocrScreen(
+        script: OcrLogic.Script
+    ): ToolOutcome {
+        val service = ShadowAccessibilityService.instance
+            ?: run {
+                onAccessibilityNeeded()
+                return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    OcrLogic.unavailableResult(
+                        OcrLogic.Source.SCREEN
+                    )
+                )
+            }
+        if (Build.VERSION.SDK_INT < 30) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Screen OCR needs Android 11 or newer for the " +
+                    "screenshot path; this phone is older. Use " +
+                    "get_screen_elements, or share a photo to " +
+                    "Nova and use source=shared."
+            )
+        }
+        val snap = service.captureSnapshot()
+        val raw = snap.elements.map { it.toRawNode() }
+        val gateVerdict = safetyGate.evaluate(
+            action = PlannedAction(
+                AgentActionType.WAIT,
+                text = "extract text from image"
+            ),
+            target = snap.elements.firstOrNull {
+                it.isEditable && it.isFocused
+            },
+            packageName = snap.packageName,
+            screenText = snap.compactPromptText,
+            strictMode = strictMode()
+        )
+        if (gateVerdict.level == RiskLevel.BLOCKED ||
+            AgentLogic.screenshotBlocked(snap.packageName, raw)
+        ) {
+            return ToolOutcome(
+                ToolDecision.BLOCKED,
+                AgentLogic.SCREENSHOT_BLOCKED_MESSAGE +
+                    ": password/OTP field or banking/UPI/payment " +
+                    "app is on screen. Do not retry OCR or " +
+                    "see_screen here."
+            )
+        }
+        val bitmap = service.takeScreenshotBitmap()
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Screenshot for OCR failed. Use " +
+                    "get_screen_elements, or scroll and try " +
+                    "extract_text_from_image again."
+            )
+        // Vision-fallback JPEG made BEFORE OCR consumes (and
+        // recycles) the bitmap; sent only if the model fails.
+        val fallbackJpeg = runCatching {
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 60, out)
+            out.toByteArray()
+        }.getOrNull()
+        return ocrBitmap(
+            OcrLogic.Source.SCREEN, script, bitmap, fallbackJpeg
+        )
+    }
+
+    /**
+     * Runs the engine (which recycles [bitmap] in finally) and
+     * maps the outcome: redacted text, honest empty, or vision
+     * JPEG fallback when the model is unavailable/fails.
+     */
+    private suspend fun ocrBitmap(
+        source: OcrLogic.Source,
+        script: OcrLogic.Script,
+        bitmap: Bitmap,
+        fallbackJpeg: ByteArray?
+    ): ToolOutcome {
+        val result = NovaOcrEngine.recognize(bitmap, script)
+        return when {
+            result.kind == OcrLogic.OutcomeKind.TEXT ->
+                ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    OcrLogic.successResult(
+                        source, script, result.text
+                    )
+                )
+            result.kind == OcrLogic.OutcomeKind.EMPTY ->
+                ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    OcrLogic.emptyResult(source, script)
+                )
+            OcrLogic.shouldFallbackToVision(result.kind) &&
+                fallbackJpeg != null -> {
+                onScreenImage(fallbackJpeg)
+                ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "On-device OCR model is not ready yet " +
+                        "(${result.kind.name.lowercase()}), so " +
+                        "the ${OcrLogic.sourceName(source)} " +
+                        "image was sent as a vision JPEG " +
+                        "instead (${fallbackJpeg.size} bytes). " +
+                        "Read the text from the image. OCR will " +
+                        "work offline once Play Services " +
+                        "finishes downloading the model."
+                )
+            }
+            else -> ToolOutcome(
+                ToolDecision.EXECUTE,
+                "On-device OCR failed (${result.detail}) and " +
+                    "no vision fallback was available. Tell " +
+                    "the user honestly; do not invent text."
+            )
+        }
+    }
+
+    /**
+     * get_focus_stats (v1.5.7): opt-in, on-demand only. Zero
+     * polling, zero stored history.
+     */
+    private fun getFocusStats(): ToolOutcome {
+        val topApps = FocusStatsReader.topAppsToday(appContext)
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                FocusLogic.NOT_GRANTED_MESSAGE
+            )
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            FocusLogic.summarize(topApps)
+        )
+    }
 
     /** see_screen: privacy guard, screenshot, stream to Live. */
     private suspend fun seeScreen(
@@ -1599,6 +1783,8 @@ class ToolExecutor(
         "save_study_profile" -> "saved the study profile"
         "save_study_flashcard" -> "saved a flashcard"
         "start_revision_quiz" -> "started revision quiz"
+        "extract_text_from_image" -> "read text from image (OCR)"
+        "get_focus_stats" -> "checked focus stats"
         "see_screen" -> "looked at the screen"
         "tap_coordinates" -> "tapped coordinates"
         "long_press" -> "long-pressed the element"
@@ -1645,7 +1831,9 @@ private val UNGUARDED_TOOLS = setOf(
     "get_screen_elements", "save_study_profile",
     "save_study_flashcard", "start_revision_quiz",
     "get_unread_notifications", "get_device_context",
-    "read_clipboard_for_user", "create_routine"
+    "read_clipboard_for_user", "create_routine",
+    // v1.5.7 read-only tools: no step-budget cost.
+    "extract_text_from_image", "get_focus_stats"
 )
 
 /** Screen-changing tools watched by the stuck-loop detector. */

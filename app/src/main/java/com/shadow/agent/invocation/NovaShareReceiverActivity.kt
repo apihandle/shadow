@@ -19,6 +19,8 @@ import androidx.lifecycle.lifecycleScope
 import com.shadow.agent.ShadowApplication
 import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.ShadowTheme
+import com.shadow.agent.ocr.OcrFrameHolder
+import com.shadow.agent.ocr.OcrLogic
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -148,6 +150,10 @@ class NovaShareReceiverActivity : ComponentActivity() {
         val jpeg = withContext(Dispatchers.IO) {
             runCatching { decodeImageJpeg(uri) }.getOrNull()
         } ?: return false
+        // v1.5.7: one-shot RAM frame for
+        // extract_text_from_image(source=shared); consumed by
+        // first OCR, expires in 5 min, never written to disk.
+        OcrFrameHolder.deposit(OcrLogic.Source.SHARED, jpeg)
         val container = (application as ShadowApplication).container
         if (!container.geminiLiveClient.sendScreenImage(jpeg)) {
             return false

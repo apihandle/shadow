@@ -250,6 +250,20 @@ object StudyPrompt {
             "again with graded_card_id and grade 0..5 (0=blank, " +
             "3=correct with effort, 5=perfect) before the next " +
             "card. Never invent cards that were not returned. " +
+            "OCR & FOCUS (v1.5.7): for text-only pages (notes, " +
+            "PDF text, is photo ka text nikalo) prefer " +
+            "extract_text_from_image (source=screen|camera|" +
+            "shared, script=latin for English, devanagari for " +
+            "Hindi) over see_screen — it runs on-device and " +
+            "redacts secrets; it is blocked on password/OTP/" +
+            "banking screens exactly like see_screen. Camera/" +
+            "shared OCR needs the user's shutter/share first; " +
+            "if the result says no image is waiting, tell them " +
+            "that one step. When the user asks today's app " +
+            "usage or study focus, call get_focus_stats and " +
+            "report only its numbers; if usage access is off, " +
+            "explain the Settings -> Focus Insights step and " +
+            "never invent usage. " +
             "CAMERA: you cannot open the camera yourself; if " +
             "the user wants a textbook/notebook photo solved, " +
             "tell them to tap the Camera lens button " +

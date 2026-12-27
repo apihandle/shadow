@@ -34,6 +34,14 @@
     <uses-permission
         android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
+    <!-- Focus Insights (v1.5.7): opt-in usage access, granted
+         only via Settings -> Focus Insights ->
+         ACTION_USAGE_ACCESS_SETTINGS. Verified via AppOpsManager,
+         never checkSelfPermission. Zero polling, no history DB. -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+
     <!-- In-app auto-update installer (user-approved per install). -->
     <uses-permission
         android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -69,6 +77,14 @@
         android:theme="@style/Theme.Shadow"
         android:usesCleartextTraffic="false"
         tools:targetApi="35">
+
+        <!-- Unbundled ML Kit OCR models (v1.5.7): Play Services
+             downloads Latin + Devanagari text recognition at
+             install/update; APK stays ~260 KB/script lighter.
+             OCR falls back to vision JPEG until ready. -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="ocr,ocr_devanagari" />
 
         <activity
             android:name=".MainActivity"

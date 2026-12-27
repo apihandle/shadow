@@ -277,6 +277,15 @@ class FlashcardStore(context: Context) {
         loadAll(), System.currentTimeMillis()
     )
 
+    /**
+     * Replaces the whole deck (backup restore / rollback).
+     * Bounds are re-enforced by [FlashcardLogic.prune].
+     */
+    @Synchronized
+    fun replaceAll(cards: List<Flashcard>) {
+        persist(cards)
+    }
+
     private fun persist(cards: List<Flashcard>) {
         val bounded = FlashcardLogic.prune(cards)
         prefs.edit()

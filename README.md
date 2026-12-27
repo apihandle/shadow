@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.6 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.7 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -91,6 +91,28 @@ AccessibilityService.
   pruning): `save_study_flashcard` + `start_revision_quiz` voice
   tools (38 tools total), Study-tab flip/grade quiz, SAF JSON/CSV
   export, zero background alarms.
+
+## v1.5.7 — On-device Hindi/English OCR, Focus Insights & .novabak backup
+
+- `extract_text_from_image(source=screen|camera|shared,
+  script=latin|devanagari)`: unbundled Play Services ML Kit Text
+  Recognition v2 (Latin 19.0.2 + Devanagari 16.0.2, models in Play
+  Services, ~260KB/script APK overhead), RAM-only with bitmap
+  recycle in finally, SafetyGate password/payment block like
+  `see_screen`, OTP/card/UPI/password redaction on extracted text,
+  vision-JPEG fallback until the model downloads. Camera/shared OCR
+  the one-shot RAM frame from the lens/share flow (5-min expiry).
+- `get_focus_stats` (40 tools total): opt-in UsageStats
+  INTERVAL_DAILY from local midnight, AppOps-verified
+  (unsafeCheckOpNoThrow API 29+ / checkOpNoThrow 26-28, never
+  checkSelfPermission), Settings -> Focus Insights opt-in row,
+  top-apps summary + Study Time suggestion, zero polling/DB.
+- Settings -> Data & Backup: `.novabak` export/restore via SAF
+  CreateDocument/OpenDocument (schemaVersion 1, study profile +
+  flashcards + custom routines + safe prefs only; API keys,
+  keystore material and notification/clipboard data never read or
+  exported), 1MB import cap, validate-before-commit with atomic
+  rollback on malformed files.
 
 ## Build
 

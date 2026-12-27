@@ -139,6 +139,93 @@ fun SettingsScreen(
     ) { granted -> btGranted = granted }
     val accessibilityOn = accessibilityConnected ||
         isAccessibilityEnabled(context)
+    // Focus Insights (v1.5.7): opt-in usage access status.
+    var focusGranted by remember {
+        mutableStateOf(
+            com.shadow.agent.focus.FocusStatsReader
+                .hasUsageAccess(context)
+        )
+    }
+    // Data & Backup (v1.5.7): .novabak SAF export/restore.
+    val backupManager = remember(context) {
+        com.shadow.agent.backup.BackupManager(
+            context.applicationContext, container.preferencesStore
+        )
+    }
+    var backupMessage by remember { mutableStateOf<String?>(null) }
+    var backupBusy by remember { mutableStateOf(false) }
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(
+            com.shadow.agent.backup.BackupLogic.MIME_TYPE
+        )
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        backupBusy = true
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val json = backupManager.exportJson()
+            val ok = json != null && runCatching {
+                context.contentResolver.openOutputStream(uri)
+                    ?.use {
+                        it.write(json.toByteArray(Charsets.UTF_8))
+                    } != null
+            }.getOrDefault(false)
+            backupBusy = false
+            backupMessage = if (ok) {
+                "Backup save ho gaya (.novabak). Isme API key " +
+                    "ya koi secret nahi hai."
+            } else {
+                "Backup export nahi ho paya."
+            }
+        }
+    }
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        backupBusy = true
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            // 1 MB cap enforced while reading: never load an
+            // oversized file fully into memory.
+            val cap = com.shadow.agent.backup.BackupLogic
+                .MAX_IMPORT_BYTES
+            val bytes = runCatching {
+                context.contentResolver.openInputStream(uri)
+                    ?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > cap) break
+                            out.write(buffer, 0, read)
+                        }
+                        if (total > cap) null else out.toByteArray()
+                    }
+            }.getOrNull()
+            backupMessage = when {
+                bytes == null ->
+                    "Backup file padh nahi paya ya 1 MB se " +
+                        "badi hai — restore nahi kiya."
+                else -> when (
+                    val result = backupManager.importJson(
+                        String(bytes, Charsets.UTF_8), bytes.size
+                    )
+                ) {
+                    is com.shadow.agent.backup.BackupManager
+                        .ImportResult.Restored -> {
+                        studyProfile = studyStore.load()
+                        result.summary
+                    }
+                    is com.shadow.agent.backup.BackupManager
+                        .ImportResult.Failed -> result.reason
+                }
+            }
+            backupBusy = false
+        }
+    }
+
 
     ShadowBackdrop {
         Column(
@@ -837,6 +924,127 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Focus Insights") {
+                Text(
+                    "Opt-in: on karne par Nova sirf poochhne par " +
+                        "aaj ke top apps aur screen time batata " +
+                        "hai (get_focus_stats). Koi background " +
+                        "tracking ya history save nahi hoti.",
+                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                PermissionRow(
+                    "Usage access",
+                    granted = focusGranted
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            com.shadow.agent.focus
+                                .FocusStatsReader
+                                .openUsageAccessSettings(context)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            if (focusGranted) {
+                                "Usage Access Settings"
+                            } else {
+                                "Usage Access On Karo"
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            focusGranted = com.shadow.agent.focus
+                                .FocusStatsReader
+                                .hasUsageAccess(context)
+                        }
+                    ) {
+                        Text(
+                            "Refresh",
+                            color = ShadowTextSecondary
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Data & Backup") {
+                Text(
+                    "Study profile, flashcards, custom routines " +
+                        "aur safe settings ka .novabak backup. " +
+                        "API key, keystore secret, notification " +
+                        "ya clipboard data kabhi backup me nahi " +
+                        "jata. Koi storage permission nahi " +
+                        "chahiye — file tum khud choose karte ho.",
+                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                if (backupMessage != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        backupMessage!!,
+                        color = ShadowTextPrimary, fontSize = 14.sp
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            backupExportLauncher.launch(
+                                com.shadow.agent.backup
+                                    .BackupLogic.FILE_NAME
+                            )
+                        },
+                        enabled = !backupBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            "Export Backup",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            backupImportLauncher.launch(
+                                arrayOf(
+                                    com.shadow.agent.backup
+                                        .BackupLogic.MIME_TYPE,
+                                    "application/octet-stream",
+                                    "*/*"
+                                )
+                            )
+                        },
+                        enabled = !backupBusy
+                    ) {
+                        Text(
+                            "Restore Backup",
+                            color = ShadowAmber,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }

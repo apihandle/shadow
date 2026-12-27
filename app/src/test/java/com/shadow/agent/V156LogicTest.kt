@@ -23,7 +23,7 @@ import org.junit.Test
 
 /**
  * v1.5.6: CameraX idle timer, Keystore-vault AES-GCM, biometric
- * branching, SM-2 flashcards, and the 38-tool declaration set.
+ * branching, SM-2 flashcards, and the tool declaration set (40 since v1.5.7).
  */
 class V156LogicTest {
 
@@ -294,11 +294,11 @@ class V156LogicTest {
     // ---- Tools ----------------------------------------------------
 
     @Test
-    fun `38 tools including flashcard and quiz no camera tool`() {
+    fun `40 tools including flashcard quiz ocr focus no camera tool`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(38, names.size)
+        assertEquals(40, names.size)
         assertEquals(names.size, names.toSet().size)
         assertTrue("save_study_flashcard" in names)
         assertTrue("start_revision_quiz" in names)

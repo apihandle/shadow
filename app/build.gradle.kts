@@ -15,8 +15,8 @@ android {
         applicationId = "com.shadow.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.5.6"
+        versionCode = 16
+        versionName = "1.5.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -165,6 +165,13 @@ dependencies {
     implementation("androidx.camera:camera-camera2:1.4.1")
     implementation("androidx.camera:camera-lifecycle:1.4.1")
     implementation("androidx.camera:camera-view:1.4.1")
+
+    // On-device OCR (v1.5.7): UNBUNDLED Play Services ML Kit
+    // Text Recognition v2 — Latin + Devanagari (Hindi). Models
+    // download via Play Services; NOT the heavy bundled
+    // com.google.mlkit:text-recognition artifacts.
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.2")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition-devanagari:16.0.2")
 
     // BiometricPrompt opt-in lock (v1.5.6). FragmentActivity host.
     implementation("androidx.biometric:biometric:1.1.0")

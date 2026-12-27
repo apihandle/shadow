@@ -53,6 +53,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import com.shadow.agent.ocr.OcrFrameHolder
+import com.shadow.agent.ocr.OcrLogic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
@@ -192,6 +194,16 @@ fun CameraLensSheet(
                                     providerHolder.provider = provider
                                 },
                                 onCaptured = { jpeg ->
+                                    // v1.5.7: one-shot RAM frame
+                                    // for extract_text_from_image
+                                    // (source=camera); consumed by
+                                    // first OCR, expires in 5 min.
+                                    if (jpeg != null) {
+                                        OcrFrameHolder.deposit(
+                                            OcrLogic.Source.CAMERA,
+                                            jpeg
+                                        )
+                                    }
                                     scope.launch(Dispatchers.Main) {
                                         idleTimer.touch(
                                             System.currentTimeMillis()

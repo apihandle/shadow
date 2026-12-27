@@ -487,6 +487,38 @@ object LiveProtocol {
             ),
             required = emptyList()
         ))
+        add(typedDeclaration(
+            "extract_text_from_image",
+            "On-device offline OCR (Hindi + English): extract " +
+                "text from the screen, the last camera-lens " +
+                "photo, or the last shared image. Prefer this " +
+                "over see_screen for text-only pages (notes, " +
+                "PDF text, 'is photo ka text nikalo'). Blocked " +
+                "on password/OTP and banking/UPI/payment " +
+                "screens; secrets in the text are redacted. " +
+                "Camera/shared need the user's capture/share " +
+                "first — the result says so honestly when no " +
+                "image is waiting.",
+            listOf(
+                Triple("source", "STRING",
+                    "screen (default) | camera | shared."),
+                Triple("script", "STRING",
+                    "latin (default, English) | devanagari " +
+                        "(Hindi).")
+            ),
+            required = emptyList()
+        ))
+        add(declaration(
+            "get_focus_stats",
+            "Today's top foreground apps and screen time " +
+                "since local midnight (opt-in usage access; " +
+                "on-demand only, no tracking). Use when the " +
+                "user asks how long they used an app today or " +
+                "to check study focus. If access is not " +
+                "granted the result explains the one Settings " +
+                "step; never invent numbers.",
+            emptyMap()
+        ))
     }
 
     private fun typedDeclaration(
@@ -818,6 +850,16 @@ object LiveProtocol {
         "start_revision_quiz" -> PlannedAction(
             AgentActionType.WAIT, text = "start revision quiz"
         )
+        // Read-only on-device OCR: WAIT keeps SafetyGate in the
+        // loop; the executor additionally blocks password/
+        // payment screens exactly like see_screen.
+        "extract_text_from_image" -> PlannedAction(
+            AgentActionType.WAIT, text = "extract text from image"
+        )
+        // Read-only opt-in usage summary.
+        "get_focus_stats" -> PlannedAction(
+            AgentActionType.WAIT, text = "focus stats"
+        )
         else -> null
     }
 
@@ -868,7 +910,10 @@ object LiveProtocol {
         "toggle_mobile_data", "toggle_hotspot",
         "get_unread_notifications", "reply_notification",
         "media_control", "run_routine", "create_routine",
-        "get_device_context", "read_clipboard_for_user"
+        "get_device_context", "read_clipboard_for_user",
+        // OCR camera/shared and focus stats need no
+        // accessibility; screen OCR checks inside the executor.
+        "extract_text_from_image", "get_focus_stats"
     )
 
     /** Parses one server text frame into zero or more events. */
