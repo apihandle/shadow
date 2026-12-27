@@ -43,6 +43,7 @@ object LocalCommandRouter {
         if (text.isEmpty() || text.length > 80) return null
         val words = text.split(' ')
 
+        studyDnd(text, words)?.let { return it }
         flashlight(text, words)?.let { return it }
         volume(text, words)?.let { return it }
         battery(text)?.let { return it }
@@ -63,6 +64,32 @@ object LocalCommandRouter {
         words.any { it in OFF_WORDS } -> false
         words.any { it in ON_WORDS } -> true
         else -> null
+    }
+
+    // "study dnd on", "focus mode chalu karo", "dnd band karo",
+    // "disturb mat karo" (on). Zero-quota local DND toggle.
+    private fun studyDnd(
+        text: String,
+        words: List<String>
+    ): LocalCommand? {
+        val mentions = text.contains("study dnd") ||
+            text.contains("focus mode") ||
+            text.contains("focus dnd") ||
+            words.any { it == "dnd" } ||
+            text.contains("disturb mat")
+        if (!mentions) return null
+        // Questions about focus are conversation, not a toggle.
+        if (text.contains("kitna") || text.contains("check")) {
+            return null
+        }
+        val enable = when {
+            text.contains("disturb mat") -> true
+            else -> hasOnOff(words) ?: return null
+        }
+        return LocalCommand(
+            "set_study_dnd",
+            mapOf("enable" to enable.toString())
+        )
     }
 
     private fun flashlight(

@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.8 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.9 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -153,3 +153,28 @@ reconnect. Website: https://shadowx-seven.vercel.app
   (< 20 KB, local only) with Copy/Clear in
   Settings → Diagnostics; profileinstaller + curated
   baseline-prof.txt for cold start / Home / Mini Orb.
+
+## v1.5.9 — Echo cancellation, Study DND & edge-to-edge
+
+- Hardware AEC + NoiseSuppressor on the Gemini Live mic
+  (VOICE_COMMUNICATION, plain MIC fallback only if an OEM fails
+  to initialise it), released idempotently in finally on every
+  teardown. Settings -> Voice & Launch toggle (default ON) shows
+  honest hardware availability; unavailable HAL = graceful no-op.
+- `set_study_dnd` (43 tools total) + offline router ("study dnd
+  on", "focus mode chalu/band karo", "disturb mat karo") +
+  Settings -> Study Focus DND opt-in. Sets
+  INTERRUPTION_FILTER_PRIORITY only (never NONE; alarms and
+  priority calls still ring), snapshots the exact prior filter
+  in DataStore (`nova_prior_dnd_filter`), restores it on Study
+  exit / toggle off / startup recovery after a kill. Policy
+  access is requested only on explicit user action.
+- Edge-to-edge: enableEdgeToEdge + adjustResize, root display
+  cutout + IME insets (per-screen system-bar padding retained),
+  `enableOnBackInvokedCallback="true"` with PredictiveBackHandler
+  for Settings/Study sub-screens.
+- 16 KB page-size readiness: CI must gate the release APK with
+  `zipalign -c -P 16 -v 4 Nova-v1.5.9-universal.apk` (workflow
+  files are edited via the GitHub web UI, not from this repo
+  checkout — add the step to android-ci/release workflows and
+  verify bundled arm64-v8a .so alignment there).

@@ -82,7 +82,13 @@ class ToolExecutor(
      */
     private val onLanguageChanged:
         suspend (com.shadow.agent.language.NovaLanguage) -> Unit =
-        {}
+        {},
+    /**
+     * Study Focus DND toggle (v1.5.9): returns the Hinglish
+     * result line. Wired by the container to StudyDndManager.
+     */
+    private val onStudyDnd: suspend (Boolean) -> String =
+        { "Study Focus DND abhi available nahi hai." }
 ) {
 
     /** Last snapshot sent to the model (delta snapshots). */
@@ -244,6 +250,10 @@ class ToolExecutor(
         // handoff is confirmed-only inside; language is local.
         if (call.name == "set_nova_language") {
             return setNovaLanguage(call)
+        }
+        // v1.5.9: Study Focus DND, local, no accessibility.
+        if (call.name == "set_study_dnd") {
+            return setStudyDnd(call)
         }
         // Tier-2 biometric gate (v1.5.6): when the opt-in lock is
         // on, a confirmed Tier-2 action (notification reply,
@@ -1216,6 +1226,15 @@ class ToolExecutor(
         )
     }
 
+    /** set_study_dnd (v1.5.9): priority-only, snapshot/restore. */
+    private suspend fun setStudyDnd(call: ToolCall): ToolOutcome {
+        val enable = call.args["enable"]?.lowercase() in
+            setOf("true", "1", "on", "yes")
+        return ToolOutcome(
+            ToolDecision.EXECUTE, onStudyDnd(enable)
+        )
+    }
+
     /** see_screen: privacy guard, screenshot, stream to Live. */
     private suspend fun seeScreen(
         service: ShadowAccessibilityService
@@ -1946,6 +1965,7 @@ class ToolExecutor(
         "get_focus_stats" -> "checked focus stats"
         "scan_qr_code" -> "scanned QR code"
         "set_nova_language" -> "changed language"
+        "set_study_dnd" -> "toggled study focus DND"
         "see_screen" -> "looked at the screen"
         "tap_coordinates" -> "tapped coordinates"
         "long_press" -> "long-pressed the element"
@@ -1996,7 +2016,7 @@ private val UNGUARDED_TOOLS = setOf(
     // v1.5.7 read-only tools: no step-budget cost.
     "extract_text_from_image", "get_focus_stats",
     // v1.5.8: QR explain/confirm + local language switch.
-    "scan_qr_code", "set_nova_language"
+    "scan_qr_code", "set_nova_language", "set_study_dnd"
 )
 
 /** Screen-changing tools watched by the stuck-loop detector. */

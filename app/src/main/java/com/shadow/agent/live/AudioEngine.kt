@@ -5,9 +5,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
-import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -31,7 +28,12 @@ import kotlinx.coroutines.launch
  */
 class AudioEngine(
     private val scope: CoroutineScope,
-    context: android.content.Context? = null
+    context: android.content.Context? = null,
+    /**
+     * Hardware AEC/NS toggle (v1.5.9, Settings, default ON).
+     * Read at mic start so toggling applies to the next session.
+     */
+    private val preProcessingEnabled: () -> Boolean = { true }
 ) {
     private val ducker = context?.let {
         com.shadow.agent.superassistant.AudioDucker(it)
@@ -40,8 +42,9 @@ class AudioEngine(
     private val micRunning = AtomicBoolean(false)
     private var micJob: Job? = null
     private var audioRecord: AudioRecord? = null
-    private var echoCanceler: AcousticEchoCanceler? = null
-    private var noiseSuppressor: NoiseSuppressor? = null
+
+    /** AEC/NS handles for the live mic session (v1.5.9). */
+    private val preProcessor = AudioPreProcessorController()
 
     private var audioTrack: AudioTrack? = null
     private val playbackLock = Any()
@@ -76,36 +79,55 @@ class AudioEngine(
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuffer <= 0) return false
-        val record = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                MIC_SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuffer, MIC_FRAME_BYTES * 4)
-            )
-        }.getOrNull() ?: return false
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            return false
+        // VOICE_COMMUNICATION first (platform voice processing);
+        // plain MIC only if an OEM fails to initialise it.
+        var record: AudioRecord? = null
+        for (source in AudioPreProcessorLogic.SOURCE_ORDER) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    MIC_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuffer, MIC_FRAME_BYTES * 4)
+                )
+            }.getOrNull()
+            if (candidate != null &&
+                candidate.state == AudioRecord.STATE_INITIALIZED
+            ) {
+                record = candidate
+                break
+            }
+            runCatching { candidate?.release() }
         }
-        attachEffects(record.audioSessionId)
+        val record = record ?: return false
+        preProcessor.attach(
+            record.audioSessionId,
+            userEnabled = preProcessingEnabled()
+        )
         audioRecord = record
         micRunning.set(true)
         record.startRecording()
         micJob = scope.launch(Dispatchers.IO) {
-            val framer = PcmFramer(MIC_FRAME_BYTES)
-            val buffer = ByteArray(MIC_FRAME_BYTES)
-            while (isActive && micRunning.get()) {
-                val read = record.read(buffer, 0, buffer.size)
-                if (read > 0) {
-                    _micAmplitude.value = pcmAmplitude(buffer, read)
-                    framer.offer(buffer, read).forEach(onFrame)
-                } else if (read < 0) {
-                    break
+            try {
+                val framer = PcmFramer(MIC_FRAME_BYTES)
+                val buffer = ByteArray(MIC_FRAME_BYTES)
+                while (isActive && micRunning.get()) {
+                    val read = record.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        _micAmplitude.value =
+                            pcmAmplitude(buffer, read)
+                        framer.offer(buffer, read).forEach(onFrame)
+                    } else if (read < 0) {
+                        break
+                    }
                 }
+                framer.flush()?.let(onFrame)
+            } finally {
+                // Native AEC/NS handles never outlive capture,
+                // even on read error / cancellation (idempotent).
+                preProcessor.release()
             }
-            framer.flush()?.let(onFrame)
         }
         return true
     }
@@ -115,25 +137,13 @@ class AudioEngine(
         micRunning.set(false)
         micJob?.cancel()
         micJob = null
-        runCatching { audioRecord?.stop() }
-        runCatching { audioRecord?.release() }
-        audioRecord = null
-        runCatching { echoCanceler?.release() }
-        runCatching { noiseSuppressor?.release() }
-        echoCanceler = null
-        noiseSuppressor = null
-    }
-
-    private fun attachEffects(sessionId: Int) {
-        if (AcousticEchoCanceler.isAvailable()) {
-            echoCanceler = runCatching {
-                AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-            }.getOrNull()
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            noiseSuppressor = runCatching {
-                NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-            }.getOrNull()
+        try {
+            runCatching { audioRecord?.stop() }
+            runCatching { audioRecord?.release() }
+        } finally {
+            audioRecord = null
+            // Idempotent: also released by the capture finally.
+            preProcessor.release()
         }
     }
 

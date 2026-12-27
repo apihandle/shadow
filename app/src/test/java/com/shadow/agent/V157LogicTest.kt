@@ -414,11 +414,11 @@ class V157LogicTest {
     // ---- Tools ----------------------------------------------------
 
     @Test
-    fun `42 tools including ocr and focus stats mapped`() {
+    fun `43 tools including ocr and focus stats mapped`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(42, names.size)
+        assertEquals(43, names.size)
         assertEquals(names.size, names.toSet().size)
         assertTrue("extract_text_from_image" in names)
         assertTrue("get_focus_stats" in names)

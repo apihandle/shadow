@@ -93,11 +93,18 @@ class AppContainer(application: ShadowApplication) {
     var biometricLockEnabled: Boolean = false
         private set
 
+    /** Hardware AEC/NS toggle (v1.5.9), mirrored from DataStore. */
+    @Volatile
+    var audioPreProcessingEnabled: Boolean = true
+        private set
+
     init {
         applicationScope.launch {
             preferencesStore.preferences.collect { prefs ->
                 safetyStrictMode = prefs.safetyStrictMode
                 biometricLockEnabled = prefs.biometricLockEnabled
+                audioPreProcessingEnabled =
+                    prefs.audioPreProcessingEnabled
                 // Per-app language (v1.5.8): keep Live reply
                 // language in sync with the persisted choice.
                 geminiLiveClient.languageModeSync(prefs.novaLanguage)
@@ -110,7 +117,40 @@ class AppContainer(application: ShadowApplication) {
         }
     }
 
-    val audioEngine: AudioEngine by lazy { AudioEngine(applicationScope, appContext) }
+    val audioEngine: AudioEngine by lazy {
+        AudioEngine(applicationScope, appContext) {
+            audioPreProcessingEnabled
+        }
+    }
+
+    /** Study Focus DND (v1.5.9): priority-only, snapshot/restore. */
+    val studyDndManager:
+        com.shadow.agent.focus.StudyDndManager by lazy {
+        com.shadow.agent.focus.StudyDndManager.create(
+            appContext, preferencesStore.dndSnapshotStore
+        )
+    }
+
+    /**
+     * Explicit DND toggle from voice/local command/Settings.
+     * Without policy access this is the one moment Settings may
+     * open (explicit user request); never on startup.
+     */
+    suspend fun setStudyDnd(enable: Boolean): String {
+        val outcome = if (enable) {
+            studyDndManager.enable()
+        } else {
+            studyDndManager.disable()
+        }
+        if (outcome == com.shadow.agent.focus.StudyDndManager
+                .Outcome.NEEDS_POLICY_ACCESS
+        ) {
+            com.shadow.agent.focus.StudyDndManager
+                .openPolicyAccessSettings(appContext)
+        }
+        return com.shadow.agent.focus.StudyDndLogic
+            .resultText(outcome)
+    }
 
     /** Bluetooth earbuds routing for Live sessions (v1.5.5). */
     val audioRouter: NovaAudioRouter by lazy {
@@ -138,7 +178,8 @@ class AppContainer(application: ShadowApplication) {
             },
             onLanguageChanged = { language ->
                 applyLanguage(language)
-            }
+            },
+            onStudyDnd = { enable -> setStudyDnd(enable) }
         )
     }
 
@@ -215,7 +256,8 @@ class AppContainer(application: ShadowApplication) {
             geminiLiveClient.appendLocalExchange(
                 trimmed,
                 "Abhi internet nahi hai. Offline me main " +
-                    "flashlight, volume, alarm, timer, battery " +
+                    "flashlight, volume, alarm, timer, battery, " +
+                    "study dnd " +
                     "aur app kholna kar sakta hun — jaise " +
                     "\"torch on karo\" ya \"battery kitni hai\"."
             )

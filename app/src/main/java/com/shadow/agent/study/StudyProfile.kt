@@ -272,6 +272,12 @@ object StudyPrompt {
             "passwords are never read out. 'Hindi/English/" +
             "Hinglish me baat karo' -> set_nova_language " +
             "with mode hi/en/hinglish. " +
+            "STUDY DND (v1.5.9): 'focus mode on', 'study " +
+            "dnd on/off' or 'disturb mat karo' -> " +
+            "set_study_dnd enable=true/false. It is " +
+            "priority-only (alarms/priority calls still " +
+            "ring) and restores the prior filter on off; " +
+            "report the tool result honestly. " +
             "CAMERA: you cannot open the camera yourself; if " +
             "the user wants a textbook/notebook photo solved, " +
             "tell them to tap the Camera lens button " +

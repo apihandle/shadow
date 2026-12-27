@@ -540,6 +540,23 @@ object LiveProtocol {
             ),
             required = listOf("mode")
         ))
+        add(typedDeclaration(
+            "set_study_dnd",
+            "Study Focus Do-Not-Disturb on/off. ON sets " +
+                "priority-only DND (alarms and priority calls " +
+                "still ring, never total silence) after " +
+                "snapshotting the user's exact prior filter; " +
+                "OFF restores that prior filter. Use when the " +
+                "user says 'focus mode on', 'study dnd on/off' " +
+                "or 'disturb mat karo padhai ke time'. If " +
+                "policy access is not granted the result " +
+                "explains the one Settings step.",
+            listOf(
+                Triple("enable", "BOOLEAN",
+                    "true = focus DND on, false = restore prior.")
+            ),
+            required = listOf("enable")
+        ))
         add(declaration(
             "get_focus_stats",
             "Today's top foreground apps and screen time " +
@@ -903,6 +920,9 @@ object LiveProtocol {
         "set_nova_language" -> PlannedAction(
             AgentActionType.WAIT, text = "set nova language"
         )
+        "set_study_dnd" -> PlannedAction(
+            AgentActionType.WAIT, text = "set study focus dnd"
+        )
         else -> null
     }
 
@@ -957,7 +977,7 @@ object LiveProtocol {
         // OCR camera/shared and focus stats need no
         // accessibility; screen OCR checks inside the executor.
         "extract_text_from_image", "get_focus_stats",
-        "scan_qr_code", "set_nova_language"
+        "scan_qr_code", "set_nova_language", "set_study_dnd"
     )
 
     /** Parses one server text frame into zero or more events. */

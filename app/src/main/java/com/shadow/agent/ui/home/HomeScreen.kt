@@ -1200,7 +1200,8 @@ private fun ToolsContent(
         "extract_text_from_image" to "Photo/screen se text nikalo (OCR)",
         "get_focus_stats" to "Aaj ka screen time / focus",
         "scan_qr_code" to "QR scan karo (bina camera permission)",
-        "set_nova_language" to "Language badlo (Hinglish/Hindi/English)"
+        "set_nova_language" to "Language badlo (Hinglish/Hindi/English)",
+        "set_study_dnd" to "Study Focus DND on/off (priority only)"
     )
     Column(
         modifier = Modifier

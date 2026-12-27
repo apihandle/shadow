@@ -72,6 +72,8 @@ import com.shadow.agent.ui.common.SoftCard
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowPalette
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /**
  * Study Mode (v1.4.0): teacher persona over the existing Gemini Live
@@ -117,6 +119,21 @@ fun StudyScreen(
     // instruction on the client. Connecting stays on mic/text tap.
     LaunchedEffect(Unit) {
         client.reconnectWithMode(true, profile)
+        // Study Focus DND (v1.5.9): only when the user opted in
+        // AND policy access is already granted — entering Study
+        // never pops a Settings screen unasked.
+        val prefs = container.preferencesStore.preferences
+            .let { flow ->
+                kotlinx.coroutines.withTimeoutOrNull(500) {
+                    flow.first()
+                }
+            }
+        if (prefs?.studyDndOptIn == true &&
+            com.shadow.agent.focus.StudyDndManager
+                .hasPolicyAccess(context)
+        ) {
+            container.studyDndManager.enable()
+        }
     }
     LaunchedEffect(editOpen) {
         while (true) {
@@ -191,6 +208,11 @@ fun StudyScreen(
         // Restore normal mode (reconnects live, or just stores the
         // mode for the next connect while offline).
         client.reconnectWithMode(false, profile)
+        // Auto-restore the exact prior DND filter (v1.5.9);
+        // no-op when no Nova DND session is active.
+        container.applicationScope.launch {
+            container.studyDndManager.disable()
+        }
         onExit()
     }
 

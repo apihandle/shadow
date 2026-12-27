@@ -2,6 +2,7 @@ package com.shadow.agent
 
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -23,7 +24,9 @@ import com.shadow.agent.ui.study.StudyScreen
 import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowTheme
+import com.shadow.agent.ui.novaEdgeToEdgePadding
 import com.shadow.agent.ui.theme.ThemeLogic
+import kotlinx.coroutines.launch
 
 private enum class RootScreen { SPLASH, ONBOARDING, HOME, SETTINGS, STUDY }
 
@@ -44,6 +47,12 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val container = (application as ShadowApplication).container
+        // Study Focus DND startup recovery (v1.5.9): a dangling
+        // snapshot means a previous session died mid-DND —
+        // restore the user's exact prior filter. No-op otherwise.
+        container.applicationScope.launch {
+            container.studyDndManager.recoverOnStartup()
+        }
         // 6h-throttled, non-blocking, silent offline.
         container.appUpdateManager.autoCheckOnLaunch()
         setContent {
@@ -80,7 +89,36 @@ private fun ShadowRoot(container: AppContainer) {
             modifier = Modifier
                 .fillMaxSize()
                 .background(LocalShadowPalette.current.backgroundStart)
+                // Edge-to-edge (v1.5.9): cutout + keyboard insets
+                // at the root; per-screen system-bar padding
+                // already covers status/nav bars.
+                .novaEdgeToEdgePadding()
         ) {
+            // Predictive back (v1.5.9): sub-screens return Home
+            // with the Android 14+ gesture preview; API 26-33
+            // falls back to a normal back press. Study exit also
+            // restores normal mode + prior DND filter.
+            PredictiveBackHandler(
+                enabled = screen == RootScreen.SETTINGS ||
+                    screen == RootScreen.STUDY
+            ) { progress ->
+                try {
+                    progress.collect { }
+                    val client = container.geminiLiveClient
+                    if (client.isStudyMode) {
+                        client.reconnectWithMode(
+                            false, client.currentStudyProfile
+                        )
+                        container.applicationScope.launch {
+                            container.studyDndManager.disable()
+                        }
+                    }
+                    screen = RootScreen.HOME
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    // Gesture cancelled: stay on the sub-screen.
+                    throw e
+                }
+            }
             when (screen) {
                 RootScreen.SPLASH -> SplashScreen(
                     onFinished = {

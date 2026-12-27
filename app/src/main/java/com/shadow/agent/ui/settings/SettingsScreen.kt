@@ -163,6 +163,14 @@ fun SettingsScreen(
     var diagnosticsMessage by remember {
         mutableStateOf<String?>(null)
     }
+    // Study Focus DND (v1.5.9): opt-in policy access status.
+    var dndPolicyGranted by remember {
+        mutableStateOf(
+            com.shadow.agent.focus.StudyDndManager
+                .hasPolicyAccess(context)
+        )
+    }
+    var dndMessage by remember { mutableStateOf<String?>(null) }
     val backupExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(
             com.shadow.agent.backup.BackupLogic.MIME_TYPE
@@ -793,6 +801,54 @@ fun SettingsScreen(
                         )
                     )
                 }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Hardware Echo & Noise Cancellation",
+                            color = ShadowTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            com.shadow.agent.live
+                                .AudioPreProcessorLogic.statusText(
+                                    userEnabled = prefs
+                                        ?.audioPreProcessingEnabled
+                                        ?: true,
+                                    echoCancelerAvailable =
+                                        com.shadow.agent.live
+                                            .AudioPreProcessorController
+                                            .hardwareEchoCancelerAvailable(),
+                                    noiseSuppressorAvailable =
+                                        com.shadow.agent.live
+                                            .AudioPreProcessorController
+                                            .hardwareNoiseSuppressorAvailable()
+                                ),
+                            color = ShadowTextSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                    Switch(
+                        checked = prefs
+                            ?.audioPreProcessingEnabled ?: true,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                container.preferencesStore
+                                    .setAudioPreProcessingEnabled(
+                                        enabled
+                                    )
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ShadowBackground,
+                            checkedTrackColor = ShadowAmber
+                        )
+                    )
+                }
             }
 
             Spacer(Modifier.height(16.dp))
@@ -990,6 +1046,142 @@ fun SettingsScreen(
                             color = ShadowTextSecondary
                         )
                     }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Study Focus DND") {
+                Text(
+                    "Opt-in: Study Mode me sirf priority calls " +
+                        "aur alarms bajenge (kabhi total " +
+                        "silence nahi). Study khatm hote hi " +
+                        "pehle wali notification setting exact " +
+                        "wapas ho jayegi.",
+                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                PermissionRow(
+                    "Do Not Disturb access",
+                    granted = dndPolicyGranted
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Study Mode me auto DND",
+                            color = ShadowTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            if (dndPolicyGranted) {
+                                "Access mil gaya hai."
+                            } else {
+                                "On karne par ek baar DND " +
+                                    "access dena hoga."
+                            },
+                            color = ShadowTextSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                    Switch(
+                        checked = prefs?.studyDndOptIn ?: false,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                container.preferencesStore
+                                    .setStudyDndOptIn(enabled)
+                                if (enabled &&
+                                    !com.shadow.agent.focus
+                                        .StudyDndManager
+                                        .hasPolicyAccess(context)
+                                ) {
+                                    com.shadow.agent.focus
+                                        .StudyDndManager
+                                        .openPolicyAccessSettings(
+                                            context
+                                        )
+                                    dndMessage =
+                                        "Nova ko DND access do, " +
+                                            "phir wapas aakar " +
+                                            "Refresh dabao."
+                                }
+                                dndPolicyGranted =
+                                    com.shadow.agent.focus
+                                        .StudyDndManager
+                                        .hasPolicyAccess(context)
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ShadowBackground,
+                            checkedTrackColor = ShadowAmber
+                        )
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                dndMessage =
+                                    container.setStudyDnd(true)
+                                dndPolicyGranted =
+                                    com.shadow.agent.focus
+                                        .StudyDndManager
+                                        .hasPolicyAccess(context)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            "Focus DND On",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                dndMessage =
+                                    container.setStudyDnd(false)
+                            }
+                        }
+                    ) {
+                        Text(
+                            "Off / Restore",
+                            color = ShadowTextSecondary
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            dndPolicyGranted =
+                                com.shadow.agent.focus
+                                    .StudyDndManager
+                                    .hasPolicyAccess(context)
+                        }
+                    ) {
+                        Text(
+                            "Refresh",
+                            color = ShadowTextSecondary
+                        )
+                    }
+                }
+                if (dndMessage != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        dndMessage!!,
+                        color = ShadowTextSecondary,
+                        fontSize = 13.sp
+                    )
                 }
             }
 

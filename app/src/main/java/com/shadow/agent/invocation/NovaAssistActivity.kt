@@ -49,6 +49,7 @@ import com.shadow.agent.ui.theme.ShadowSurface
 import com.shadow.agent.ui.theme.ShadowTextPrimary
 import com.shadow.agent.ui.theme.ShadowTextSecondary
 import com.shadow.agent.ui.theme.ShadowTheme
+import com.shadow.agent.ui.novaEdgeToEdgePadding
 
 /**
  * Translucent Mini Orb sheet (v1.5.3): opened by ACTION_ASSIST
@@ -268,6 +269,7 @@ private fun MiniOrbSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .novaEdgeToEdgePadding()
                 .padding(16.dp)
                 .clip(RoundedCornerShape(28.dp))
                 .background(ShadowSurface)

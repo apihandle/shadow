@@ -150,7 +150,7 @@ class StudyProfileTest {
     }
 
     @Test
-    fun `setup json switches instruction and declares 42 tools`() {
+    fun `setup json switches instruction and declares 43 tools`() {
         fun setupText(studyMode: Boolean, profile: StudyProfile?): String {
             val setup = Json.parseToJsonElement(
                 LiveProtocol.buildSetupJson(
@@ -162,7 +162,7 @@ class StudyProfileTest {
                 "functionDeclarations"]!!.jsonArray.map {
                 it.jsonObject["name"]!!.jsonPrimitive.content
             }
-            assertEquals(42, names.size)
+            assertEquals(43, names.size)
             assertTrue(names.contains("save_study_profile"))
             return setup["systemInstruction"]!!.jsonObject["parts"]!!
                 .jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content

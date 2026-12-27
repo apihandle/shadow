@@ -3,6 +3,7 @@ package com.shadow.agent.core
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -11,6 +12,7 @@ import com.shadow.agent.live.LiveProtocol
 import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.ThemeLogic
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 /** Immutable snapshot of the user's persisted Shadow settings. */
@@ -33,7 +35,18 @@ data class ShadowPreferences(
      */
     val biometricLockEnabled: Boolean = false,
     /** Per-app language (v1.5.8): hinglish | hi | en. */
-    val novaLanguage: NovaLanguage = NovaLanguage.DEFAULT
+    val novaLanguage: NovaLanguage = NovaLanguage.DEFAULT,
+    /**
+     * Hardware echo/noise cancellation (v1.5.9). Default ON;
+     * attaches only when the OEM HAL actually offers AEC/NS.
+     */
+    val audioPreProcessingEnabled: Boolean = true,
+    /**
+     * Study Focus DND opt-in (v1.5.9): when ON, entering Study
+     * Mode sets INTERRUPTION_FILTER_PRIORITY and exiting restores
+     * the exact prior filter. OFF by default.
+     */
+    val studyDndOptIn: Boolean = false
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -60,7 +73,10 @@ class PreferencesStore(
                 stored[KEY_BIOMETRIC_LOCK] ?: false,
             novaLanguage = NovaLanguage.decode(
                 stored[KEY_NOVA_LANGUAGE]
-            )
+            ),
+            audioPreProcessingEnabled =
+                stored[KEY_AUDIO_PREPROCESSING] ?: true,
+            studyDndOptIn = stored[KEY_STUDY_DND_OPT_IN] ?: false
         )
     }
 
@@ -110,6 +126,38 @@ class PreferencesStore(
         dataStore.edit { it[KEY_NOVA_LANGUAGE] = language.mode }
     }
 
+    suspend fun setAudioPreProcessingEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_AUDIO_PREPROCESSING] = enabled }
+    }
+
+    suspend fun setStudyDndOptIn(enabled: Boolean) {
+        dataStore.edit { it[KEY_STUDY_DND_OPT_IN] = enabled }
+    }
+
+    // ---- Study DND snapshot (v1.5.9) ------------------------------
+    // One integer: the interruption filter from before Nova set
+    // PRIORITY. Cleared immediately after restore.
+
+    suspend fun readPriorDndFilter(): Int? =
+        dataStore.data.first()[KEY_PRIOR_DND_FILTER]
+
+    suspend fun writePriorDndFilter(filter: Int) {
+        dataStore.edit { it[KEY_PRIOR_DND_FILTER] = filter }
+    }
+
+    suspend fun clearPriorDndFilter() {
+        dataStore.edit { it.remove(KEY_PRIOR_DND_FILTER) }
+    }
+
+    /** DndSnapshotStore view over this DataStore. */
+    val dndSnapshotStore: com.shadow.agent.focus.DndSnapshotStore
+        get() = object : com.shadow.agent.focus.DndSnapshotStore {
+            override suspend fun read(): Int? = readPriorDndFilter()
+            override suspend fun write(filter: Int) =
+                writePriorDndFilter(filter)
+            override suspend fun clear() = clearPriorDndFilter()
+        }
+
     suspend fun setAppearanceMode(mode: AppearanceMode) {
         dataStore.edit {
             it[KEY_APPEARANCE_MODE] = ThemeLogic.encode(mode)
@@ -138,5 +186,11 @@ class PreferencesStore(
             booleanPreferencesKey("biometric_lock_enabled")
         private val KEY_NOVA_LANGUAGE =
             stringPreferencesKey("nova_language")
+        private val KEY_AUDIO_PREPROCESSING =
+            booleanPreferencesKey("audio_preprocessing_enabled")
+        private val KEY_STUDY_DND_OPT_IN =
+            booleanPreferencesKey("study_dnd_opt_in")
+        private val KEY_PRIOR_DND_FILTER =
+            intPreferencesKey("nova_prior_dnd_filter")
     }
 }
