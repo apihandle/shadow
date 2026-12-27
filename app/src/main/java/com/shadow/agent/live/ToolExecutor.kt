@@ -31,8 +31,8 @@ import com.shadow.agent.superassistant.ClipboardReader
 import com.shadow.agent.superassistant.DeviceContextReader
 import com.shadow.agent.superassistant.MediaControllerHelper
 import com.shadow.agent.superassistant.NovaNotificationService
-import com.shadow.agent.superassistant.Routine
-import com.shadow.agent.superassistant.RoutineStep
+import com.shadow.agent.superassistant.SuperAssistantLogic.Routine
+import com.shadow.agent.superassistant.SuperAssistantLogic.RoutineStep
 import com.shadow.agent.superassistant.RoutinesStore
 import com.shadow.agent.superassistant.SuperAssistantLogic
 import kotlinx.coroutines.delay

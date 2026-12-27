@@ -338,7 +338,7 @@ class ActionExecutor(
             ?: return Triple(target, raw, null)
         val performed = runCatching {
             node.performAction(
-                AccessibilityNodeInfo.ACTION_SHOW_ON_SCREEN
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id
             )
         }.getOrDefault(false)
         @Suppress("DEPRECATION")
