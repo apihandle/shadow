@@ -434,6 +434,97 @@ fun SettingsScreen(
                 }
             }
 
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Voice & Launch") {
+                Text(
+                    "Nova ko Default Assistant banao (optional)",
+                    color = ShadowAmber,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable {
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent(
+                                    android.provider.Settings
+                                        .ACTION_VOICE_INPUT_SETTINGS
+                                )
+                            )
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(
+                                    android.content.Intent(
+                                        android.provider.Settings
+                                            .ACTION_SETTINGS
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Phir power button hold / home long-press se " +
+                        "kisi bhi app ke upar Nova khulega. Quick " +
+                        "Settings me 'Ask Nova' tile bhi add kar " +
+                        "sakte ho.",
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "\"Hey Nova\" wake word",
+                            color = ShadowTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            com.shadow.agent.invocation
+                                .InvocationLogic.wakeStatusText(
+                                    com.shadow.agent.invocation
+                                        .InvocationLogic
+                                        .wakeDecision(
+                                            com.shadow.agent
+                                                .invocation
+                                                .InvocationLogic
+                                                .WakeEnvironment(
+                                                    userOptIn =
+                                                        prefs
+                                                            ?.wakeWordOptIn
+                                                            ?: false,
+                                                    batteryPercent =
+                                                        100,
+                                                    charging = true,
+                                                    batterySaverOn =
+                                                        false,
+                                                    inCall = false,
+                                                    screenOn = true
+                                                )
+                                        )
+                                ),
+                            color = ShadowTextSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                    Switch(
+                        checked = prefs?.wakeWordOptIn ?: false,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                container.preferencesStore
+                                    .setWakeWordOptIn(enabled)
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ShadowBackground,
+                            checkedTrackColor = ShadowAmber
+                        )
+                    )
+                }
+            }
+
             Spacer(Modifier.height(16.dp))
             SectionCard("SafetyGate") {
                 Row(

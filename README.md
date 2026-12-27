@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.2 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.3 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -34,6 +34,18 @@ AccessibilityService.
 - **Design:** soft-3D obsidian (`#0A0A0D`, warm amber `#F5A623`
   accents, 22-28dp soft surfaces, no harsh borders), micro-pointer
   cursor themes.
+
+## v1.5.3 — Instant invocation
+
+- Optional system default assistant (VoiceInteractionService +
+  ACTION_ASSIST Mini Orb sheet over any app; opt-in in
+  Settings → Voice & Launch) and an "Ask Nova" Quick Settings
+  tile (API 34+ PendingIntent, API 26-33 Intent fallback).
+- "Hey Nova" wake word is OFF by default and no trained model is
+  bundled yet, so no background mic ever runs; Zero-Harm guards
+  (battery <15% unplugged, Battery Saver, calls, screen-off
+  unplugged) and the VAD gate are implemented and unit-tested
+  ready for a future model.
 
 ## Build
 

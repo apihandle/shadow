@@ -22,7 +22,9 @@ data class ShadowPreferences(
     val lastUpdateCheckAtMs: Long = 0L,
     val dismissedUpdateVersion: String? = null,
     /** Light (default) or Dark appearance, persisted as appearance_mode. */
-    val appearanceMode: AppearanceMode = ThemeLogic.DEFAULT
+    val appearanceMode: AppearanceMode = ThemeLogic.DEFAULT,
+    /** Wake-word opt-in (v1.5.3). OFF by default; no model bundled yet. */
+    val wakeWordOptIn: Boolean = false
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -43,7 +45,8 @@ class PreferencesStore(
             dismissedUpdateVersion = stored[KEY_DISMISSED_UPDATE],
             appearanceMode = ThemeLogic.decode(
                 stored[KEY_APPEARANCE_MODE]
-            )
+            ),
+            wakeWordOptIn = stored[KEY_WAKE_WORD_OPT_IN] ?: false
         )
     }
 
@@ -81,6 +84,10 @@ class PreferencesStore(
         }
     }
 
+    suspend fun setWakeWordOptIn(enabled: Boolean) {
+        dataStore.edit { it[KEY_WAKE_WORD_OPT_IN] = enabled }
+    }
+
     suspend fun setAppearanceMode(mode: AppearanceMode) {
         dataStore.edit {
             it[KEY_APPEARANCE_MODE] = ThemeLogic.encode(mode)
@@ -103,5 +110,7 @@ class PreferencesStore(
             stringPreferencesKey("dismissed_update_version")
         private val KEY_APPEARANCE_MODE =
             stringPreferencesKey("appearance_mode")
+        private val KEY_WAKE_WORD_OPT_IN =
+            booleanPreferencesKey("wake_word_opt_in")
     }
 }

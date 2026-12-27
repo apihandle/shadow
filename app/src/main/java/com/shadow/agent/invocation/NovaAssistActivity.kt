@@ -1,0 +1,228 @@
+package com.shadow.agent.invocation
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.shadow.agent.MainActivity
+import com.shadow.agent.ShadowApplication
+import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.ui.theme.AppearanceMode
+import com.shadow.agent.ui.theme.ShadowAmber
+import com.shadow.agent.ui.theme.ShadowSurface
+import com.shadow.agent.ui.theme.ShadowTextPrimary
+import com.shadow.agent.ui.theme.ShadowTextSecondary
+import com.shadow.agent.ui.theme.ShadowTheme
+
+/**
+ * Translucent Mini Orb sheet (v1.5.3): opened by ACTION_ASSIST
+ * (default-assistant gesture), the Quick Settings tile, or the
+ * voice-interaction session, floating over the current app.
+ * excludeFromRecents + noHistory in the manifest; scrim tap or
+ * back dismisses instantly. Orb tap starts/stops the real Gemini
+ * Live voice session; without an API key it routes to Nova main
+ * for onboarding instead of pretending to listen.
+ */
+class NovaAssistActivity : ComponentActivity() {
+
+    private var pendingMicStart = false
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val container = (application as ShadowApplication).container
+        if (granted) {
+            container.geminiLiveClient.startMic()
+        } else {
+            container.geminiLiveClient.reportMicPermissionDenied()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val container = (application as ShadowApplication).container
+        val route = InvocationLogic.assistRoute(
+            intent?.action, container.apiKeyStore.hasApiKey()
+        )
+        if (route == InvocationLogic.AssistRoute.OPEN_MAIN) {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            )
+            finish()
+            return
+        }
+        setContent {
+            val connection by container.geminiLiveClient
+                .connectionState.collectAsState()
+            LaunchedEffect(connection) {
+                if (pendingMicStart &&
+                    connection == ConnectionState.CONNECTED
+                ) {
+                    pendingMicStart = false
+                    if (ContextCompat.checkSelfPermission(
+                            this@NovaAssistActivity,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        container.geminiLiveClient.startMic()
+                    }
+                }
+            }
+            ShadowTheme(appearance = AppearanceMode.DARK) {
+                MiniOrbSheet(
+                    connection = container.geminiLiveClient
+                        .connectionState.collectAsState().value,
+                    micActive = container.geminiLiveClient
+                        .micActive.collectAsState().value,
+                    error = container.geminiLiveClient
+                        .errorMessage.collectAsState().value,
+                    onOrbTap = { toggleVoice() },
+                    onDismiss = { finish() },
+                    onOpenNova = {
+                        startActivity(
+                            Intent(this, MainActivity::class.java)
+                                .addFlags(
+                                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                )
+                        )
+                        finish()
+                    }
+                )
+            }
+        }
+    }
+
+    private fun toggleVoice() {
+        val container = (application as ShadowApplication).container
+        val client = container.geminiLiveClient
+        val micGranted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        when {
+            client.micActive.value -> client.stopMic()
+            client.connectionState.value ==
+                ConnectionState.CONNECTED -> {
+                if (micGranted) client.startMic()
+                else micPermissionLauncher.launch(
+                    Manifest.permission.RECORD_AUDIO
+                )
+            }
+            client.connectionState.value ==
+                ConnectionState.CONNECTING -> Unit
+            else -> {
+                pendingMicStart = true
+                container.connectLive()
+                if (!micGranted) {
+                    micPermissionLauncher.launch(
+                        Manifest.permission.RECORD_AUDIO
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniOrbSheet(
+    connection: ConnectionState,
+    micActive: Boolean,
+    error: String?,
+    onOrbTap: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenNova: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable { onDismiss() },
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+                .clip(RoundedCornerShape(28.dp))
+                .background(ShadowSurface)
+                .clickable(enabled = false) {}
+                .padding(horizontal = 24.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(88.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (micActive) ShadowAmber
+                        else ShadowTextSecondary
+                    )
+                    .clickable { onOrbTap() },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "N", color = Color.Black, fontSize = 34.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+            Text(
+                when {
+                    micActive -> "Sun raha hun, bolo..."
+                    connection == ConnectionState.CONNECTING ->
+                        "Connect ho raha hai..."
+                    connection == ConnectionState.CONNECTED ->
+                        "Orb dabao aur bolo"
+                    else -> "Nova se baat karne ke liye orb dabao"
+                },
+                color = ShadowTextPrimary, fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+            if (!error.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    error, color = ShadowAmber, fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "Nova kholo", color = ShadowAmber,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable { onOpenNova() }
+            )
+        }
+    }
+}
