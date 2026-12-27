@@ -508,6 +508,38 @@ object LiveProtocol {
             ),
             required = emptyList()
         ))
+        add(typedDeclaration(
+            "scan_qr_code",
+            "Scan a QR code with the zero-permission Play " +
+                "Services scanner (no CAMERA permission). " +
+                "First call (confirmed=false) only reads and " +
+                "explains: website host (raw-IP/punycode " +
+                "flagged), UPI merchant + amount, or Wi-Fi " +
+                "SSID (password never read out). Read that " +
+                "explanation to the user and ask; ONLY after " +
+                "they say yes call again with confirmed=true " +
+                "to open the link / their UPI app. Never " +
+                "auto-pay, never touch a UPI PIN screen.",
+            listOf(
+                Triple("confirmed", "BOOLEAN",
+                    "false first; true only after the user " +
+                        "confirmed the explained destination.")
+            ),
+            required = emptyList()
+        ))
+        add(typedDeclaration(
+            "set_nova_language",
+            "Switch Nova's per-app + reply language: " +
+                "hinglish | hi | en. Use when the user says " +
+                "'pure Hindi me baat karo', 'English me bolo' " +
+                "or 'Hinglish me baat karo'. Does not change " +
+                "the phone's system language.",
+            listOf(
+                Triple("mode", "STRING",
+                    "hinglish | hi | en")
+            ),
+            required = listOf("mode")
+        ))
         add(declaration(
             "get_focus_stats",
             "Today's top foreground apps and screen time " +
@@ -582,7 +614,9 @@ object LiveProtocol {
         voiceName: String,
         includeSpeechConfig: Boolean = true,
         studyMode: Boolean = false,
-        profile: StudyProfile? = null
+        profile: StudyProfile? = null,
+        language: com.shadow.agent.language.NovaLanguage =
+            com.shadow.agent.language.NovaLanguage.DEFAULT
     ): String =
         buildJsonObject {
             putJsonObject("setup") {
@@ -607,7 +641,7 @@ object LiveProtocol {
                             put(
                                 "text",
                                 StudyPrompt.systemInstruction(
-                                    profile, studyMode
+                                    profile, studyMode, language
                                 )
                             )
                         })
@@ -860,6 +894,15 @@ object LiveProtocol {
         "get_focus_stats" -> PlannedAction(
             AgentActionType.WAIT, text = "focus stats"
         )
+        // QR scan: WAIT keeps SafetyGate in the loop; the
+        // executor enforces explain-first + confirmed handoff
+        // (UPI/link never open on the first call).
+        "scan_qr_code" -> PlannedAction(
+            AgentActionType.WAIT, text = "scan qr code"
+        )
+        "set_nova_language" -> PlannedAction(
+            AgentActionType.WAIT, text = "set nova language"
+        )
         else -> null
     }
 
@@ -913,7 +956,8 @@ object LiveProtocol {
         "get_device_context", "read_clipboard_for_user",
         // OCR camera/shared and focus stats need no
         // accessibility; screen OCR checks inside the executor.
-        "extract_text_from_image", "get_focus_stats"
+        "extract_text_from_image", "get_focus_stats",
+        "scan_qr_code", "set_nova_language"
     )
 
     /** Parses one server text frame into zero or more events. */

@@ -8,7 +8,6 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -38,7 +37,7 @@ import kotlinx.coroutines.withContext
  * text/URL shares go to normal Nova. Shared text is capped and
  * OTP/card-redacted before it can reach Gemini.
  */
-class NovaShareReceiverActivity : ComponentActivity() {
+class NovaShareReceiverActivity : androidx.appcompat.app.AppCompatActivity() {
 
     private var preview by mutableStateOf("")
     private var status by mutableStateOf<String?>("Share mil gaya...")

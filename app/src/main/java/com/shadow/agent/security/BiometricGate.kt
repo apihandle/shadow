@@ -33,6 +33,12 @@ object BiometricGate {
         activityRef = WeakReference(activity)
     }
 
+    /** Foreground host activity, if any (QR scanner, v1.5.8). */
+    fun currentActivity(): FragmentActivity? =
+        activityRef?.get()?.takeIf {
+            !it.isFinishing && !it.isDestroyed
+        }
+
     fun unregister(activity: FragmentActivity) {
         if (activityRef?.get() === activity) activityRef = null
     }

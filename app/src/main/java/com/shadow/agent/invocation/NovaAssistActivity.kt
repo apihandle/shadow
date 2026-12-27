@@ -59,7 +59,7 @@ import com.shadow.agent.ui.theme.ShadowTheme
  * Live voice session; without an API key it routes to Nova main
  * for onboarding instead of pretending to listen.
  */
-class NovaAssistActivity : androidx.fragment.app.FragmentActivity() {
+class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
 
     private var pendingMicStart = false
 

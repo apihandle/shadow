@@ -264,6 +264,14 @@ object StudyPrompt {
             "report only its numbers; if usage access is off, " +
             "explain the Settings -> Focus Insights step and " +
             "never invent usage. " +
+            "QR & LANGUAGE (v1.5.8): 'QR scan karo' -> " +
+            "scan_qr_code confirmed=false first; read the " +
+            "explained host/merchant/amount aloud and ask; " +
+            "only on the user's yes call confirmed=true. " +
+            "Never auto-pay or touch a UPI PIN. Wi-Fi " +
+            "passwords are never read out. 'Hindi/English/" +
+            "Hinglish me baat karo' -> set_nova_language " +
+            "with mode hi/en/hinglish. " +
             "CAMERA: you cannot open the camera yourself; if " +
             "the user wants a textbook/notebook photo solved, " +
             "tell them to tap the Camera lens button " +
@@ -369,6 +377,15 @@ object StudyPrompt {
      * conversationally, save it via save_study_profile, then teach.
      */
     fun systemInstruction(
+        profile: StudyProfile?,
+        studyMode: Boolean,
+        language: com.shadow.agent.language.NovaLanguage =
+            com.shadow.agent.language.NovaLanguage.DEFAULT
+    ): String =
+        systemInstructionBase(profile, studyMode) + " " +
+            language.replyDirective
+
+    private fun systemInstructionBase(
         profile: StudyProfile?,
         studyMode: Boolean
     ): String {

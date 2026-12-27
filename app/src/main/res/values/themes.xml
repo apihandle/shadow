@@ -6,7 +6,10 @@
         interface itself; this theme only guarantees the window, status bar
         and navigation bar start in the same carbon black with no flash.
     -->
-    <style name="Theme.Shadow" parent="@android:style/Theme.Material.NoActionBar">
+    <!-- AppCompat parent (v1.5.8): MainActivity is an
+         AppCompatActivity for per-app language; Compose
+         still draws the whole interface. -->
+    <style name="Theme.Shadow" parent="@style/Theme.AppCompat.NoActionBar">
         <item name="android:windowBackground">#09090B</item>
         <item name="android:colorBackground">#09090B</item>
         <item name="android:statusBarColor">#09090B</item>
@@ -21,9 +24,9 @@
 
 
     <!-- Translucent Mini Orb sheet over the current app. -->
-    <style name="Theme.Nova.Assist" parent="@android:style/Theme.Translucent.NoTitleBar">
-        <item name="android:windowBackground">@android:color/transparent</item>
+    <style name="Theme.Nova.Assist" parent="@style/Theme.AppCompat.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:backgroundDimEnabled">false</item>

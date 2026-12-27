@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import com.shadow.agent.language.NovaLanguage
 import com.shadow.agent.live.LiveProtocol
 import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.ThemeLogic
@@ -30,7 +31,9 @@ data class ShadowPreferences(
      * confirmed actions. OFF by default; can only turn on when
      * BiometricManager reports success for the prompt flags.
      */
-    val biometricLockEnabled: Boolean = false
+    val biometricLockEnabled: Boolean = false,
+    /** Per-app language (v1.5.8): hinglish | hi | en. */
+    val novaLanguage: NovaLanguage = NovaLanguage.DEFAULT
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -54,7 +57,10 @@ class PreferencesStore(
             ),
             wakeWordOptIn = stored[KEY_WAKE_WORD_OPT_IN] ?: false,
             biometricLockEnabled =
-                stored[KEY_BIOMETRIC_LOCK] ?: false
+                stored[KEY_BIOMETRIC_LOCK] ?: false,
+            novaLanguage = NovaLanguage.decode(
+                stored[KEY_NOVA_LANGUAGE]
+            )
         )
     }
 
@@ -100,6 +106,10 @@ class PreferencesStore(
         dataStore.edit { it[KEY_BIOMETRIC_LOCK] = enabled }
     }
 
+    suspend fun setNovaLanguage(language: NovaLanguage) {
+        dataStore.edit { it[KEY_NOVA_LANGUAGE] = language.mode }
+    }
+
     suspend fun setAppearanceMode(mode: AppearanceMode) {
         dataStore.edit {
             it[KEY_APPEARANCE_MODE] = ThemeLogic.encode(mode)
@@ -126,5 +136,7 @@ class PreferencesStore(
             booleanPreferencesKey("wake_word_opt_in")
         private val KEY_BIOMETRIC_LOCK =
             booleanPreferencesKey("biometric_lock_enabled")
+        private val KEY_NOVA_LANGUAGE =
+            stringPreferencesKey("nova_language")
     }
 }

@@ -76,7 +76,9 @@ class LiveProtocolTest {
                 "submit_active_input",
                 "save_study_profile",
                 "save_study_flashcard", "start_revision_quiz",
-                "extract_text_from_image", "get_focus_stats"
+                "extract_text_from_image",
+                "scan_qr_code", "set_nova_language",
+                "get_focus_stats"
             ),
             names
         )

@@ -15,8 +15,8 @@ android {
         applicationId = "com.shadow.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.5.7"
+        versionCode = 17
+        versionName = "1.5.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -75,6 +75,13 @@ android {
             "-opt-in=kotlin.RequiresOptIn",
             "-Xjvm-default=all"
         )
+    }
+
+    // Per-app language (v1.5.8): AGP generates the API 33+
+    // locales config from values-hi / values-en; no manual
+    // locales_config.xml (would conflict).
+    androidResources {
+        generateLocaleConfig = true
     }
 
     buildFeatures {
@@ -172,6 +179,18 @@ dependencies {
     // com.google.mlkit:text-recognition artifacts.
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.2")
     implementation("com.google.android.gms:play-services-mlkit-text-recognition-devanagari:16.0.2")
+
+    // Per-app language (v1.5.8): AppCompatActivity hosts +
+    // AppCompatDelegate.setApplicationLocales (API 26-35).
+    implementation("androidx.appcompat:appcompat:1.7.0")
+
+    // Zero-permission QR scanner (v1.5.8): Play Services code
+    // scanner UI; Nova never requests CAMERA for QR.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+
+    // Baseline Profile installer (v1.5.8) + curated
+    // src/main/baseline-prof.txt for cold start / Home / Mini Orb.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 
     // BiometricPrompt opt-in lock (v1.5.6). FragmentActivity host.
     implementation("androidx.biometric:biometric:1.1.0")

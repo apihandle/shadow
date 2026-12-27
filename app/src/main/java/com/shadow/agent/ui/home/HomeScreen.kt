@@ -1196,7 +1196,11 @@ private fun ToolsContent(
         "read_clipboard_for_user" to "Copy kiya text padho (bolne par)",
         "submit_active_input" to "Send/Post button dabao",
         "save_study_flashcard" to "Revision flashcard save karo",
-        "start_revision_quiz" to "SM-2 revision quiz lo"
+        "start_revision_quiz" to "SM-2 revision quiz lo",
+        "extract_text_from_image" to "Photo/screen se text nikalo (OCR)",
+        "get_focus_stats" to "Aaj ka screen time / focus",
+        "scan_qr_code" to "QR scan karo (bina camera permission)",
+        "set_nova_language" to "Language badlo (Hinglish/Hindi/English)"
     )
     Column(
         modifier = Modifier

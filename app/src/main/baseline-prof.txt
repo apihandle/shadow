@@ -1,0 +1,30 @@
+# Nova baseline profile (v1.5.8): cold startup, Home UI,
+# Mini Orb. Curated class rules; profileinstaller applies
+# them at install so first frames skip JIT on budget phones.
+Lcom/shadow/agent/ShadowApplication;
+Lcom/shadow/agent/AppContainer;
+Lcom/shadow/agent/MainActivity;
+Lcom/shadow/agent/core/PreferencesStore;
+Lcom/shadow/agent/core/OnboardingLogic;
+Lcom/shadow/agent/live/LiveProtocol;
+Lcom/shadow/agent/live/GeminiLiveClient;
+Lcom/shadow/agent/live/ToolExecutor;
+Lcom/shadow/agent/live/AudioEngine;
+Lcom/shadow/agent/live/ApiKeyStore;
+Lcom/shadow/agent/invocation/NovaAssistActivity;
+Lcom/shadow/agent/invocation/InvocationLogic;
+Lcom/shadow/agent/safety/SafetyGate;
+Lcom/shadow/agent/update/AppUpdateManager;
+Lcom/shadow/agent/language/NovaLanguage;
+Lcom/shadow/agent/diagnostics/CrashRing;
+Lcom/shadow/agent/ui/common/ShadowUi;
+Lcom/shadow/agent/ui/home/HomeScreen;
+Lcom/shadow/agent/ui/onboarding/OnboardingScreen;
+Lcom/shadow/agent/ui/settings/SettingsScreen;
+Lcom/shadow/agent/ui/splash/SplashScreen;
+Lcom/shadow/agent/ui/study/StudyScreen;
+Lcom/shadow/agent/ui/theme/Appearance;
+Lcom/shadow/agent/ui/theme/Color;
+Lcom/shadow/agent/ui/theme/Theme;
+Lcom/shadow/agent/ui/theme/Type;
+Lcom/shadow/agent/ui/update/UpdateUi;

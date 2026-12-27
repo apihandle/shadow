@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nova</string>
+    <string name="accessibility_service_label">Nova Agent</string>
+    <string name="quick_tile_label">Nova se poochho</string>
+    <string name="nova_widget_label">Nova</string>
+    <string name="nova_widget_description">Nova se baat karo, Study Tutor aur top routine — ek tap me.</string>
+</resources>

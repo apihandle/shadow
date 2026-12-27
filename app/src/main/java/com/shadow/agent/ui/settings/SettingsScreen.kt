@@ -154,6 +154,15 @@ fun SettingsScreen(
     }
     var backupMessage by remember { mutableStateOf<String?>(null) }
     var backupBusy by remember { mutableStateOf(false) }
+    // Diagnostics (v1.5.8): local crash ring, zero telemetry.
+    var crashCount by remember {
+        mutableStateOf(
+            com.shadow.agent.diagnostics.CrashRing.count(context)
+        )
+    }
+    var diagnosticsMessage by remember {
+        mutableStateOf<String?>(null)
+    }
     val backupExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(
             com.shadow.agent.backup.BackupLogic.MIME_TYPE
@@ -1042,6 +1051,108 @@ fun SettingsScreen(
                     ) {
                         Text(
                             "Restore Backup",
+                            color = ShadowAmber,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Language & Voice") {
+                Text(
+                    "Nova ki app + jawab ki language. Phone ki " +
+                        "system language nahi badlegi. Voice se " +
+                        "bhi bol sakte ho: \"pure Hindi me baat " +
+                        "karo\".",
+                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                com.shadow.agent.language.NovaLanguage.entries
+                    .forEach { language ->
+                        ChoiceRow(
+                            label = language.displayName,
+                            selected = prefs?.novaLanguage ==
+                                language
+                        ) {
+                            scope.launch {
+                                container.applyLanguage(language)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Diagnostics") {
+                Text(
+                    "Crash log sirf is phone par rehta hai " +
+                        "(last 3, secrets hatakar, 20 KB se " +
+                        "kam). Koi cloud telemetry nahi. Abhi " +
+                        crashCount + " crash saved hain.",
+                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                if (diagnosticsMessage != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        diagnosticsMessage!!,
+                        color = ShadowTextPrimary, fontSize = 14.sp
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            val log = com.shadow.agent
+                                .diagnostics.CrashRing.read(context)
+                            if (log.isBlank()) {
+                                diagnosticsMessage =
+                                    "Koi crash log nahi hai."
+                            } else {
+                                val clipboard = context
+                                    .getSystemService(
+                                        android.content.Context
+                                            .CLIPBOARD_SERVICE
+                                    ) as android.content
+                                        .ClipboardManager
+                                clipboard.setPrimaryClip(
+                                    android.content.ClipData
+                                        .newPlainText(
+                                            "Nova crash log", log
+                                        )
+                                )
+                                diagnosticsMessage =
+                                    "Sanitized crash log copy " +
+                                        "ho gaya."
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            "Copy Sanitized Crash Log",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            com.shadow.agent.diagnostics
+                                .CrashRing.clear(context)
+                            crashCount = 0
+                            diagnosticsMessage =
+                                "Crash logs clear ho gaye."
+                        }
+                    ) {
+                        Text(
+                            "Clear Crash Logs",
                             color = ShadowAmber,
                             fontWeight = FontWeight.SemiBold
                         )

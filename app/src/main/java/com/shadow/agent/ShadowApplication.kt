@@ -37,6 +37,9 @@ class ShadowApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Zero-telemetry crash ring (v1.5.8): local only,
+        // chains to the previous handler.
+        com.shadow.agent.diagnostics.CrashRing.install(this)
         // Dynamic launcher shortcuts (v1.5.5): <=4, best-effort.
         NovaShortcuts.pushDynamic(this)
         ShadowAccessibilityService.killSwitchCallback = {
@@ -95,6 +98,9 @@ class AppContainer(application: ShadowApplication) {
             preferencesStore.preferences.collect { prefs ->
                 safetyStrictMode = prefs.safetyStrictMode
                 biometricLockEnabled = prefs.biometricLockEnabled
+                // Per-app language (v1.5.8): keep Live reply
+                // language in sync with the persisted choice.
+                geminiLiveClient.languageModeSync(prefs.novaLanguage)
                 ShadowAccessibilityService.instance
                     ?.cursorOverlayManager?.setTheme(
                         com.shadow.agent.overlay.CursorTheme
@@ -129,6 +135,9 @@ class AppContainer(application: ShadowApplication) {
             biometricGate = { title ->
                 com.shadow.agent.security.BiometricGate
                     .authenticate(appContext, title)
+            },
+            onLanguageChanged = { language ->
+                applyLanguage(language)
             }
         )
     }
@@ -148,6 +157,21 @@ class AppContainer(application: ShadowApplication) {
             networkMonitor = networkMonitor,
             audioRouter = audioRouter
         )
+    }
+
+    /**
+     * Language switch (v1.5.8) from Settings or voice tool:
+     * persist, apply AppCompat per-app locale on the main
+     * thread, and reconnect Live with the new instruction.
+     */
+    suspend fun applyLanguage(
+        language: com.shadow.agent.language.NovaLanguage
+    ) {
+        preferencesStore.setNovaLanguage(language)
+        kotlinx.coroutines.withContext(Dispatchers.Main) {
+            com.shadow.agent.language.NovaLanguage.apply(language)
+        }
+        geminiLiveClient.setLanguageMode(language)
     }
 
     /** True when [text] is an exact offline local command. */

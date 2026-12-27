@@ -3,7 +3,6 @@ package com.shadow.agent.invocation
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -27,7 +26,7 @@ import kotlinx.coroutines.launch
  * result is returned via setResult only after the user explicitly
  * taps "Use this text".
  */
-class NovaProcessTextActivity : ComponentActivity() {
+class NovaProcessTextActivity : androidx.appcompat.app.AppCompatActivity() {
 
     private var sanitized by mutableStateOf(
         TextShareLogic.Sanitized("", false, false)

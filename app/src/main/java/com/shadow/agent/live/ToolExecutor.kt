@@ -75,7 +75,14 @@ class ToolExecutor(
      * success. Gates Tier-2 confirmed actions when the lock is on.
      */
     private val biometricGate: suspend (String) -> Boolean =
-        { false }
+        { false },
+    /**
+     * Persists + applies a language switch (v1.5.8): DataStore,
+     * AppCompat per-app locale, Live instruction reconnect.
+     */
+    private val onLanguageChanged:
+        suspend (com.shadow.agent.language.NovaLanguage) -> Unit =
+        {}
 ) {
 
     /** Last snapshot sent to the model (delta snapshots). */
@@ -233,6 +240,11 @@ class ToolExecutor(
         if (call.name == "get_focus_stats") {
             return getFocusStats()
         }
+        // v1.5.8: zero-permission QR + per-app language. QR
+        // handoff is confirmed-only inside; language is local.
+        if (call.name == "set_nova_language") {
+            return setNovaLanguage(call)
+        }
         // Tier-2 biometric gate (v1.5.6): when the opt-in lock is
         // on, a confirmed Tier-2 action (notification reply,
         // public send/post submit, type_text send) needs biometric
@@ -256,6 +268,11 @@ class ToolExecutor(
                         "confirm again."
                 )
             }
+        }
+        // QR after the biometric gate: a confirmed UPI/link
+        // handoff is Tier-2 when the lock is on.
+        if (call.name == "scan_qr_code") {
+            return scanQrCode(call)
         }
         // Native shortcuts: no accessibility needed for flashlight,
         // volume, alarm, timer, URL (global actions check inside).
@@ -680,6 +697,8 @@ class ToolExecutor(
         call.name == "submit_active_input" ->
             ScrollLogic.boolArg(call.args["send"]) &&
                 ScrollLogic.boolArg(call.args["confirmed"])
+        call.name == "scan_qr_code" ->
+            ScrollLogic.boolArg(call.args["confirmed"])
         call.name == "type_text" ->
             ScrollLogic.boolArg(call.args["send"])
         else -> false
@@ -1054,6 +1073,146 @@ class ToolExecutor(
         return ToolOutcome(
             ToolDecision.EXECUTE,
             FocusLogic.summarize(topApps)
+        )
+    }
+
+    /**
+     * Last scanned QR awaiting user confirmation (v1.5.8).
+     * Confirmation is tied to THIS payload: confirmed=true with
+     * nothing pending scans fresh and explains first, so a link
+     * or UPI handoff can never open unexplained.
+     */
+    @Volatile
+    private var pendingQr: com.shadow.agent.qr.QrLogic.QrPayload? =
+        null
+
+    /**
+     * scan_qr_code (v1.5.8): Play Services scanner, zero CAMERA
+     * permission. URL/UPI explain first, open only on the
+     * confirmed second call; Wi-Fi opens the panel with the
+     * password stripped; plain text is returned redacted.
+     */
+    private suspend fun scanQrCode(call: ToolCall): ToolOutcome {
+        val confirmed = ScrollLogic.boolArg(call.args["confirmed"])
+        val pending = pendingQr
+        if (confirmed && pending != null) {
+            pendingQr = null
+            return openQrHandoff(pending)
+        }
+        val activity = com.shadow.agent.security.BiometricGate
+            .currentActivity()
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "QR scan ke liye Nova app screen par hona " +
+                    "chahiye. User ko bolo Nova kholkar phir " +
+                    "'QR scan karo' bole. Camera permission " +
+                    "nahi chahiye."
+            )
+        return when (
+            val result = com.shadow.agent.qr.NovaQrScanner
+                .scan(activity)
+        ) {
+            is com.shadow.agent.qr.NovaQrScanner.ScanResult
+                .Failed -> ToolOutcome(
+                ToolDecision.EXECUTE, result.reason
+            )
+            is com.shadow.agent.qr.NovaQrScanner.ScanResult
+                .Scanned -> {
+                val payload = com.shadow.agent.qr.QrLogic
+                    .classify(result.payload)
+                when (payload.kind) {
+                    com.shadow.agent.qr.QrLogic.Kind.WIFI -> {
+                        openWifiPanel()
+                        ToolOutcome(
+                            ToolDecision.EXECUTE,
+                            com.shadow.agent.qr.QrLogic
+                                .summary(payload)
+                        )
+                    }
+                    com.shadow.agent.qr.QrLogic.Kind.TEXT ->
+                        ToolOutcome(
+                            ToolDecision.EXECUTE,
+                            com.shadow.agent.qr.QrLogic.summary(
+                                payload.copy(
+                                    text = SuperAssistantLogic
+                                        .redactNotificationText(
+                                            payload.text
+                                        )
+                                )
+                            )
+                        )
+                    else -> {
+                        pendingQr = payload
+                        ToolOutcome(
+                            ToolDecision.NEEDS_CONFIRMATION,
+                            com.shadow.agent.qr.QrLogic
+                                .summary(payload)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /** Confirmed URL/UPI handoff; payment itself stays manual. */
+    private fun openQrHandoff(
+        payload: com.shadow.agent.qr.QrLogic.QrPayload
+    ): ToolOutcome {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(payload.raw))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = runCatching {
+            appContext.startActivity(intent)
+        }.isSuccess
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            when {
+                !opened && payload.kind ==
+                    com.shadow.agent.qr.QrLogic.Kind.UPI ->
+                    "Koi UPI app nahi mili jo ye QR khole. " +
+                        "Payment shuru nahi hua."
+                !opened ->
+                    "Link kholne wala app nahi mila."
+                payload.kind ==
+                    com.shadow.agent.qr.QrLogic.Kind.UPI ->
+                    "User ki UPI app khol di hai merchant " +
+                        payload.merchant.ifBlank { "(naam nahi)" } +
+                        " ke liye. PIN aur payment user khud " +
+                        "karega — Nova ne auto-pay nahi kiya. " +
+                        "Amount dobara check karne ko bolo."
+                else ->
+                    "Link khol diya: " + payload.host +
+                        ". User ko bolo page par kuch bhi " +
+                        "password/OTP daalne se pehle host " +
+                        "dobara check kare."
+            }
+        )
+    }
+
+    private fun openWifiPanel() {
+        val intent = if (Build.VERSION.SDK_INT >= 29) {
+            Intent(Settings.Panel.ACTION_WIFI)
+        } else {
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { appContext.startActivity(intent) }
+    }
+
+    /** set_nova_language (v1.5.8): hinglish | hi | en. */
+    private suspend fun setNovaLanguage(
+        call: ToolCall
+    ): ToolOutcome {
+        val language = com.shadow.agent.language.NovaLanguage
+            .fromMode(call.args["mode"])
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Language samajh nahi aayi. Options: " +
+                    "hinglish, hi (Hindi), en (English)."
+            )
+        onLanguageChanged(language)
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "Nova ki language " + language.displayName +
+                " kar di hai. Ab isi language me jawab do."
         )
     }
 
@@ -1785,6 +1944,8 @@ class ToolExecutor(
         "start_revision_quiz" -> "started revision quiz"
         "extract_text_from_image" -> "read text from image (OCR)"
         "get_focus_stats" -> "checked focus stats"
+        "scan_qr_code" -> "scanned QR code"
+        "set_nova_language" -> "changed language"
         "see_screen" -> "looked at the screen"
         "tap_coordinates" -> "tapped coordinates"
         "long_press" -> "long-pressed the element"
@@ -1833,7 +1994,9 @@ private val UNGUARDED_TOOLS = setOf(
     "get_unread_notifications", "get_device_context",
     "read_clipboard_for_user", "create_routine",
     // v1.5.7 read-only tools: no step-budget cost.
-    "extract_text_from_image", "get_focus_stats"
+    "extract_text_from_image", "get_focus_stats",
+    // v1.5.8: QR explain/confirm + local language switch.
+    "scan_qr_code", "set_nova_language"
 )
 
 /** Screen-changing tools watched by the stuck-loop detector. */

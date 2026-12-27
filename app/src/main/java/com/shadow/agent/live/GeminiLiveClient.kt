@@ -106,6 +106,50 @@ class GeminiLiveClient(
     @Volatile private var studyMode: Boolean = false
     @Volatile private var studyProfile: StudyProfile? = null
 
+    /** Per-app/reply language (v1.5.8) for the next setup. */
+    @Volatile
+    var languageMode: com.shadow.agent.language.NovaLanguage =
+        com.shadow.agent.language.NovaLanguage.DEFAULT
+        private set
+
+    /**
+     * Switches reply language: stores it and, when a session is
+     * live, reconnects so the new system instruction applies.
+     * While disconnected it only stores for the next connect.
+     */
+    /** Pref-collect sync: store, reconnect only if live+changed. */
+    fun languageModeSync(
+        language: com.shadow.agent.language.NovaLanguage
+    ) {
+        if (language == languageMode) return
+        val state = _connectionState.value
+        if (state == ConnectionState.CONNECTED ||
+            state == ConnectionState.CONNECTING
+        ) {
+            setLanguageMode(language)
+        } else {
+            languageMode = language
+        }
+    }
+
+    fun setLanguageMode(
+        language: com.shadow.agent.language.NovaLanguage
+    ) {
+        if (language == languageMode) return
+        languageMode = language
+        val state = _connectionState.value
+        if (state != ConnectionState.CONNECTED &&
+            state != ConnectionState.CONNECTING
+        ) return
+        if (lastApiKey.isNullOrBlank()) return
+        disconnect()
+        speechConfigFallbackTried = false
+        userWantsSession = true
+        reconnectAttempts = 0
+        networkMonitor?.start()
+        openSocket(includeSpeechConfig = true)
+    }
+
     /** True while the Live session is (or will connect) in Study Mode. */
     val isStudyMode: Boolean get() = studyMode
 
@@ -427,7 +471,8 @@ class GeminiLiveClient(
                 LiveProtocol.buildSetupJson(
                     model, voiceName, includeSpeechConfig,
                     studyMode = listenerStudyMode,
-                    profile = listenerProfile
+                    profile = listenerProfile,
+                    language = languageMode
                 )
             )
         }

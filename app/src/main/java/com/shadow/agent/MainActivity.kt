@@ -38,7 +38,7 @@ private enum class RootScreen { SPLASH, ONBOARDING, HOME, SETTINGS, STUDY }
  * here; otherwise the light default would render their white text on
  * the light gradient. Recoloring them is a separate follow-up.
  */
-class MainActivity : androidx.fragment.app.FragmentActivity() {
+class MainActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

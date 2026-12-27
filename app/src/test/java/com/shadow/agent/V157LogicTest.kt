@@ -23,7 +23,7 @@ import org.junit.Test
 /**
  * v1.5.7: on-device OCR redaction/fallback, Focus Insights
  * AppOps branching + midnight aggregation, .novabak secret
- * stripping / 1 MB cap / malformed rejection, 40-tool set.
+ * stripping / 1 MB cap / malformed rejection, 42-tool set.
  */
 class V157LogicTest {
 
@@ -414,11 +414,11 @@ class V157LogicTest {
     // ---- Tools ----------------------------------------------------
 
     @Test
-    fun `40 tools including ocr and focus stats mapped`() {
+    fun `42 tools including ocr and focus stats mapped`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(40, names.size)
+        assertEquals(42, names.size)
         assertEquals(names.size, names.toSet().size)
         assertTrue("extract_text_from_image" in names)
         assertTrue("get_focus_stats" in names)

@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.7 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.8 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -102,7 +102,7 @@ AccessibilityService.
   `see_screen`, OTP/card/UPI/password redaction on extracted text,
   vision-JPEG fallback until the model downloads. Camera/shared OCR
   the one-shot RAM frame from the lens/share flow (5-min expiry).
-- `get_focus_stats` (40 tools total): opt-in UsageStats
+- `get_focus_stats` (42 tools total since v1.5.8): opt-in UsageStats
   INTERVAL_DAILY from local midnight, AppOps-verified
   (unsafeCheckOpNoThrow API 29+ / checkOpNoThrow 26-28, never
   checkSelfPermission), Settings -> Focus Insights opt-in row,
@@ -134,3 +134,22 @@ Requires JDK 17 and Android SDK 35. No NDK/CMake needed.
 
 Sessions auto-disconnect after 120 seconds idle; tap the pill to
 reconnect. Website: https://shadowx-seven.vercel.app
+
+## v1.5.8 — QR scanner, per-app language & diagnostics
+
+- `scan_qr_code` (42 tools total): Google Play Services code
+  scanner, zero CAMERA permission. URLs explained first
+  (raw-IP/punycode flagged), UPI merchant + amount read out
+  before a confirmed Tier-2 handoff to the user's UPI app
+  (never auto-pay/PIN), Wi-Fi SSID only — password stripped,
+  panel opened for manual connect.
+- Per-app language Hinglish / Hindi / English
+  (`set_nova_language` + Settings → Language & Voice) via
+  AppCompatDelegate (generateLocaleConfig API 33+,
+  AppLocalesMetadataHolderService API 26-32); Gemini reply
+  instruction follows the same choice. System language
+  untouched.
+- Zero-telemetry crash ring: last 3 sanitized traces
+  (< 20 KB, local only) with Copy/Clear in
+  Settings → Diagnostics; profileinstaller + curated
+  baseline-prof.txt for cold start / Home / Mini Orb.
