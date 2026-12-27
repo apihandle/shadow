@@ -89,9 +89,9 @@ object ScreenLogic {
     }
 
     fun isSensitiveLabel(node: RawNode): Boolean {
-        val label = "${node.text} ${node.contentDescription} " +
+        val label = ("${node.text} ${node.contentDescription} " +
             "${node.hintText} ${node.viewId} ${node.tooltipText} " +
-            "${node.paneTitle}".lowercase()
+            node.paneTitle).lowercase()
         return SENSITIVE_WORDS.any { word ->
             Regex("\\b${Regex.escape(word)}\\b").containsMatchIn(label)
         }

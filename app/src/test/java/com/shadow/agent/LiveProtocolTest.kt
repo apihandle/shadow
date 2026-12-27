@@ -70,6 +70,10 @@ class LiveProtocolTest {
                 "youtube_search", "maps_navigate",
                 "prepare_call", "prepare_sms",
                 "prepare_whatsapp", "open_system_panel",
+                "get_unread_notifications", "reply_notification",
+                "media_control", "run_routine", "create_routine",
+                "get_device_context", "read_clipboard_for_user",
+                "submit_active_input",
                 "save_study_profile"
             ),
             names
