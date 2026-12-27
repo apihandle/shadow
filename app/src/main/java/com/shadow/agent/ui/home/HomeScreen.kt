@@ -189,16 +189,16 @@ fun HomeScreen(
     fun sendInput() {
         val text = input.trim()
         if (text.isEmpty()) return
-        if (OnboardingLogic.needsApiKeyPrompt(hasKey)) {
+        // Offline local commands need no API key (v1.5.4).
+        if (!container.isLocalCommand(text) &&
+            OnboardingLogic.needsApiKeyPrompt(hasKey)
+        ) {
             keyPrompt = true
             return
         }
         input = ""
         sheetOpen = true
-        if (connection != ConnectionState.CONNECTED) {
-            container.connectLive()
-        }
-        client.sendText(text)
+        container.handleUserText(text)
     }
 
     fun sendQuickPrompt(text: String) {

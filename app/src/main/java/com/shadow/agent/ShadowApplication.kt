@@ -13,6 +13,8 @@ import com.shadow.agent.live.ApiKeyStore
 import com.shadow.agent.live.AudioEngine
 import com.shadow.agent.live.GeminiLiveClient
 import com.shadow.agent.live.ToolExecutor
+import com.shadow.agent.offline.LocalCommandRouter
+import com.shadow.agent.offline.NetworkMonitor
 import com.shadow.agent.safety.SafetyGate
 import com.shadow.agent.update.AppUpdateManager
 import kotlinx.coroutines.CoroutineScope
@@ -111,14 +113,71 @@ class AppContainer(application: ShadowApplication) {
         )
     }
 
+    /** Event-driven connectivity for Live reconnects (v1.5.4). */
+    val networkMonitor: NetworkMonitor by lazy {
+        NetworkMonitor(appContext)
+    }
+
     /** Real-time Gemini Live voice + TTS session. */
     val geminiLiveClient: GeminiLiveClient by lazy {
         GeminiLiveClient(
             scope = applicationScope,
             audioEngine = audioEngine,
             toolExecutor = { call -> toolExecutor.execute(call) },
-            onEmergencyStop = { toolExecutor.emergencyStop() }
+            onEmergencyStop = { toolExecutor.emergencyStop() },
+            networkMonitor = networkMonitor
         )
+    }
+
+    /** True when [text] is an exact offline local command. */
+    fun isLocalCommand(text: String): Boolean =
+        LocalCommandRouter.parse(text) != null
+
+    /**
+     * Typed-input entry point (v1.5.4): exact local commands
+     * (flashlight, volume, alarm, timer, battery, open app/panel,
+     * Hinglish + English) run on-device through the same
+     * SafetyGate-checked ToolExecutor with zero cloud round-trip —
+     * online or offline, no API key needed. Everything else goes
+     * to Gemini Live as before; when offline and not a local
+     * command, Nova says so honestly instead of queueing silently.
+     */
+    fun handleUserText(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val local = LocalCommandRouter.parse(trimmed)
+        if (local != null) {
+            applicationScope.launch {
+                val outcome = runCatching {
+                    toolExecutor.execute(
+                        local.toToolCall(
+                            "local-" + System.currentTimeMillis()
+                        )
+                    )
+                }.getOrNull()
+                geminiLiveClient.appendLocalExchange(
+                    trimmed,
+                    outcome?.result
+                        ?: "Local command chal nahi paya."
+                )
+            }
+            return
+        }
+        if (!networkMonitor.isOnline() &&
+            geminiLiveClient.connectionState.value !=
+            com.shadow.agent.live.ConnectionState.CONNECTED
+        ) {
+            geminiLiveClient.appendLocalExchange(
+                trimmed,
+                "Abhi internet nahi hai. Offline me main " +
+                    "flashlight, volume, alarm, timer, battery " +
+                    "aur app kholna kar sakta hun — jaise " +
+                    "\"torch on karo\" ya \"battery kitni hai\"."
+            )
+            return
+        }
+        connectLive()
+        geminiLiveClient.sendText(trimmed)
     }
 
     /** In-app auto-update (signed API, SHA-256 verified). */

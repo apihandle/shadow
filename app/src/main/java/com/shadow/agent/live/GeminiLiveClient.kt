@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import com.shadow.agent.offline.BackoffPolicy
+import com.shadow.agent.offline.NetworkMonitor
 import com.shadow.agent.study.StudyProfile
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -49,7 +51,13 @@ class GeminiLiveClient(
     private val audioEngine: AudioEngine,
     private val toolExecutor: suspend (ToolCall) -> ToolOutcome,
     /** Voice barge-in while tools run = emergency stop. */
-    private val onEmergencyStop: () -> Unit = {}
+    private val onEmergencyStop: () -> Unit = {},
+    /**
+     * Event-driven connectivity for jittered reconnects (v1.5.4).
+     * Null in tests / when unavailable: reconnects then rely on the
+     * backoff schedule alone.
+     */
+    private val networkMonitor: NetworkMonitor? = null
 ) {
 
     private val _connectionState =
@@ -102,6 +110,24 @@ class GeminiLiveClient(
     /** Profile the current/next setup was built with, if any. */
     val currentStudyProfile: StudyProfile? get() = studyProfile
 
+    // -- Reconnect state (v1.5.4) ------------------------------------
+    /** True from connect() until manual disconnect/idle timeout. */
+    @Volatile private var userWantsSession = false
+    @Volatile private var reconnectAttempts = 0
+    private var reconnectJob: Job? = null
+    @Volatile private var awaitingNetwork = false
+
+    init {
+        // Network back while a reconnect is paused offline: resume
+        // immediately instead of waiting out the backoff.
+        networkMonitor?.addOnAvailable {
+            if (awaitingNetwork && userWantsSession) {
+                awaitingNetwork = false
+                scheduleReconnect(immediate = true)
+            }
+        }
+    }
+
     /** Texts typed before setupComplete; flushed on setup. */
     private val pendingTexts = PendingTextQueue()
     private val lastActivityAtMs = AtomicLong(0L)
@@ -137,6 +163,9 @@ class GeminiLiveClient(
         this.studyMode = studyMode
         studyProfile = profile
         speechConfigFallbackTried = false
+        userWantsSession = true
+        reconnectAttempts = 0
+        networkMonitor?.start()
         openSocket(includeSpeechConfig = true)
     }
 
@@ -162,6 +191,9 @@ class GeminiLiveClient(
         if (unchanged || lastApiKey.isNullOrBlank()) return
         disconnect()
         speechConfigFallbackTried = false
+        userWantsSession = true
+        reconnectAttempts = 0
+        networkMonitor?.start()
         openSocket(includeSpeechConfig = true)
     }
 
@@ -177,6 +209,9 @@ class GeminiLiveClient(
             _connectionState.value == ConnectionState.CONNECTED
         ) return
         speechConfigFallbackTried = false
+        userWantsSession = true
+        reconnectAttempts = 0
+        networkMonitor?.start()
         openSocket(includeSpeechConfig = true)
     }
 
@@ -237,6 +272,11 @@ class GeminiLiveClient(
     }
 
     fun disconnect(reason: String? = null) {
+        userWantsSession = false
+        awaitingNetwork = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+        networkMonitor?.stop()
         cancelActiveTools()
         stopMic()
         audioEngine.flushPlayback()
@@ -406,6 +446,8 @@ class GeminiLiveClient(
                 when (event) {
                     ServerEvent.SetupComplete -> {
                         setupComplete = true
+                        reconnectAttempts = 0
+                        awaitingNetwork = false
                         setupTimeoutJob?.cancel()
                         _errorMessage.value = null
                         transition(ConnectionEvent.SETUP_COMPLETE)
@@ -507,6 +549,7 @@ class GeminiLiveClient(
             _errorMessage.value = LiveProtocol.friendlyError(
                 response?.code, t.message
             )
+            scheduleReconnect()
         }
 
         override fun onClosing(
@@ -540,6 +583,7 @@ class GeminiLiveClient(
             transition(ConnectionEvent.SOCKET_CLOSED)
             _errorMessage.value =
                 LiveProtocol.closeErrorMessage(code, reason)
+            scheduleReconnect()
         }
 
         /** Returns true if a no-speechConfig retry was started. */
@@ -552,6 +596,68 @@ class GeminiLiveClient(
             openSocket(includeSpeechConfig = false)
             return true
         }
+    }
+
+    /**
+     * Jittered exponential-backoff reconnect (v1.5.4): 1s/2s/4s/8s,
+     * max 4 attempts, paused while offline (NetworkCallback resumes
+     * it the moment a network returns). Stale pre-drop TTS audio is
+     * flushed before every attempt so Nova never replays garbled
+     * speech. Manual disconnect cancels everything.
+     */
+    private fun scheduleReconnect(immediate: Boolean = false) {
+        if (!userWantsSession || lastApiKey.isNullOrBlank()) return
+        if (!BackoffPolicy.canRetry(reconnectAttempts)) {
+            _errorMessage.value =
+                "Connection baar-baar toot raha hai. Internet " +
+                    "check karke Retry dabao."
+            return
+        }
+        val online = networkMonitor?.isOnline() ?: true
+        if (!online && !immediate) {
+            // Pause offline: zero radio/battery burn, attempts kept.
+            awaitingNetwork = true
+            networkMonitor?.start()
+            _errorMessage.value =
+                "Internet gaya hai. Wapas aate hi Nova khud " +
+                    "connect ho jayega."
+            return
+        }
+        reconnectJob?.cancel()
+        val attempt = reconnectAttempts + 1
+        val jitter = (kotlin.random.Random.nextDouble() * 2.0) - 1.0
+        val delayMs = if (immediate) {
+            0L
+        } else {
+            BackoffPolicy.delayMs(attempt, jitter) ?: return
+        }
+        reconnectJob = scope.launch(Dispatchers.Default) {
+            if (delayMs > 0) delay(delayMs)
+            if (!userWantsSession) return@launch
+            if (networkMonitor?.isOnline() == false) {
+                awaitingNetwork = true
+                return@launch
+            }
+            reconnectAttempts = attempt
+            audioEngine.flushPlayback() // discard stale PCM
+            speechConfigFallbackTried = false
+            openSocket(includeSpeechConfig = true)
+        }
+    }
+
+    /**
+     * Appends an offline local-command exchange to the transcript
+     * (v1.5.4): the typed command and Nova's on-device reply, with
+     * zero cloud round-trip.
+     */
+    fun appendLocalExchange(userText: String, reply: String) {
+        finalizePartial(ChatRole.USER)
+        finalizePartial(ChatRole.SHADOW)
+        _messages.update { list ->
+            list + ChatMessage(role = ChatRole.USER, text = userText) +
+                ChatMessage(role = ChatRole.SHADOW, text = reply)
+        }
+        touchActivity()
     }
 
     /**

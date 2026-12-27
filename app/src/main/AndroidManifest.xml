@@ -88,6 +88,54 @@
         </activity>
 
         <!--
+            "Ask Nova" text-selection action (v1.5.4): appears
+            beside Copy/Paste on highlighted text in any app.
+            Translucent Mini Orb sheet, never in Recents.
+        -->
+        <activity
+            android:name=".invocation.NovaProcessTextActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="Ask Nova"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Nova.Assist">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            Share-sheet receiver (v1.5.4): Share -> Nova for
+            text/URLs, homework images and PDFs. Content is
+            streamed in RAM only; zero storage permission.
+        -->
+        <activity
+            android:name=".invocation.NovaShareReceiverActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="Ask Nova"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Nova.Assist">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+        </activity>
+
+        <!--
             Default digital assistant registration (v1.5.3).
             OS-triggered only; BIND_VOICE_INTERACTION restricts
             binding to the system.
