@@ -1196,8 +1196,9 @@ class ToolExecutor(
                     ToolDecision.EXECUTE,
                     "Done: $label turned " +
                         (if (enable) "ON" else "OFF") +
-                        " (verified switch state)."
-                ) + screenSuffix(service)
+                        " (verified switch state)." +
+                        screenSuffix(service)
+                )
             }
         }
         return ToolOutcome(
