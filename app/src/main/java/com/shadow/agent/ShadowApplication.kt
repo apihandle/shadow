@@ -15,7 +15,9 @@ import com.shadow.agent.live.GeminiLiveClient
 import com.shadow.agent.live.ToolExecutor
 import com.shadow.agent.offline.LocalCommandRouter
 import com.shadow.agent.offline.NetworkMonitor
+import com.shadow.agent.live.NovaAudioRouter
 import com.shadow.agent.safety.SafetyGate
+import com.shadow.agent.shortcuts.NovaShortcuts
 import com.shadow.agent.update.AppUpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +37,8 @@ class ShadowApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Dynamic launcher shortcuts (v1.5.5): <=4, best-effort.
+        NovaShortcuts.pushDynamic(this)
         ShadowAccessibilityService.killSwitchCallback = {
             // Double Volume-Down: emergency stop + disconnect.
             container.toolExecutor.emergencyStop()
@@ -96,6 +100,11 @@ class AppContainer(application: ShadowApplication) {
 
     val audioEngine: AudioEngine by lazy { AudioEngine(applicationScope, appContext) }
 
+    /** Bluetooth earbuds routing for Live sessions (v1.5.5). */
+    val audioRouter: NovaAudioRouter by lazy {
+        NovaAudioRouter(appContext) { audioEngine.releaseDucking() }
+    }
+
     val toolExecutor: ToolExecutor by lazy {
         ToolExecutor(
             appContext = appContext,
@@ -125,7 +134,8 @@ class AppContainer(application: ShadowApplication) {
             audioEngine = audioEngine,
             toolExecutor = { call -> toolExecutor.execute(call) },
             onEmergencyStop = { toolExecutor.emergencyStop() },
-            networkMonitor = networkMonitor
+            networkMonitor = networkMonitor,
+            audioRouter = audioRouter
         )
     }
 

@@ -57,7 +57,9 @@ class GeminiLiveClient(
      * Null in tests / when unavailable: reconnects then rely on the
      * backoff schedule alone.
      */
-    private val networkMonitor: NetworkMonitor? = null
+    private val networkMonitor: NetworkMonitor? = null,
+    /** Bluetooth earbuds routing (v1.5.5); null in tests. */
+    private val audioRouter: NovaAudioRouter? = null
 ) {
 
     private val _connectionState =
@@ -216,6 +218,9 @@ class GeminiLiveClient(
     }
 
     private fun openSocket(includeSpeechConfig: Boolean) {
+        // Route mic/TTS to connected earbuds for this session;
+        // idempotent, phone fallback when unavailable (v1.5.5).
+        audioRouter?.start()
         _errorMessage.value = null
         setupComplete = false
         transition(ConnectionEvent.CONNECT_REQUESTED)
@@ -248,6 +253,7 @@ class GeminiLiveClient(
                 }
                 webSocket = null
                 stopMic()
+                audioRouter?.stop()
                 transition(ConnectionEvent.SETUP_TIMEOUT)
                 _errorMessage.value = LiveProtocol.SETUP_TIMEOUT_MESSAGE
             }
@@ -272,6 +278,8 @@ class GeminiLiveClient(
     }
 
     fun disconnect(reason: String? = null) {
+        // Idempotent: clear BT route, MODE_NORMAL, abandon focus.
+        audioRouter?.stop()
         userWantsSession = false
         awaitingNetwork = false
         reconnectJob?.cancel()
@@ -544,6 +552,7 @@ class GeminiLiveClient(
             setupComplete = false
             setupTimeoutJob?.cancel()
             stopMic()
+            audioRouter?.stop()
             if (!wasSetup && trySpeechConfigFallback()) return
             transition(ConnectionEvent.TRANSPORT_FAILURE)
             _errorMessage.value = LiveProtocol.friendlyError(
@@ -567,6 +576,7 @@ class GeminiLiveClient(
             setupComplete = false
             setupTimeoutJob?.cancel()
             stopMic()
+            audioRouter?.stop()
             if (code == 1000) {
                 if (_connectionState.value == ConnectionState.CONNECTED ||
                     _connectionState.value == ConnectionState.CONNECTING

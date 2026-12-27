@@ -167,6 +167,11 @@ class AudioEngine(
         }
     }
 
+    /** Abandons ducking focus (audio-router teardown, v1.5.5). */
+    fun releaseDucking() {
+        ducker?.release()
+    }
+
     fun releasePlayback() {
         ducker?.release()
         synchronized(playbackLock) {

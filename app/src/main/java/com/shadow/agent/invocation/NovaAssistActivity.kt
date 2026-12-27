@@ -37,6 +37,10 @@ import androidx.core.content.ContextCompat
 import com.shadow.agent.MainActivity
 import com.shadow.agent.ShadowApplication
 import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.live.ToolCall
+import com.shadow.agent.study.StudyProfileStore
+import com.shadow.agent.widget.NovaWidgetLogic
+import kotlinx.coroutines.launch
 import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.ShadowAmber
 import com.shadow.agent.ui.theme.ShadowSurface
@@ -82,6 +86,8 @@ class NovaAssistActivity : ComponentActivity() {
             finish()
             return
         }
+        handleWidgetAction(intent)
+        if (isFinishing) return
         setContent {
             val connection by container.geminiLiveClient
                 .connectionState.collectAsState()
@@ -119,6 +125,64 @@ class NovaAssistActivity : ComponentActivity() {
                         finish()
                     }
                 )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleWidgetAction(intent)
+    }
+
+    /**
+     * Widget/shortcut entry (v1.5.5): Talk = plain Mini Orb,
+     * Study = teacher mode on the next/live session, Routine =
+     * run it through the SafetyGate-checked ToolExecutor and
+     * show the honest result, Quick Ask = main text input.
+     */
+    private fun handleWidgetAction(intent: Intent?) {
+        val container = (application as ShadowApplication).container
+        val action = NovaWidgetLogic.Action.fromId(
+            intent?.getStringExtra(NovaWidgetLogic.EXTRA_ACTION)
+        )
+        when (action) {
+            NovaWidgetLogic.Action.TALK -> Unit
+            NovaWidgetLogic.Action.STUDY -> {
+                val profile = runCatching {
+                    StudyProfileStore(applicationContext).load()
+                }.getOrNull()
+                container.geminiLiveClient
+                    .reconnectWithMode(true, profile)
+            }
+            NovaWidgetLogic.Action.ROUTINE -> {
+                val routine = intent?.getStringExtra(
+                    NovaWidgetLogic.EXTRA_ROUTINE
+                ) ?: NovaWidgetLogic.DEFAULT_TOP_ROUTINE
+                container.applicationScope.launch {
+                    val outcome = runCatching {
+                        container.toolExecutor.execute(
+                            ToolCall(
+                                id = "widget-routine-" +
+                                    System.currentTimeMillis(),
+                                name = "run_routine",
+                                args = mapOf("name" to routine)
+                            )
+                        )
+                    }.getOrNull()
+                    container.geminiLiveClient.appendLocalExchange(
+                        "$routine routine chalao",
+                        outcome?.result
+                            ?: "Routine chal nahi paya."
+                    )
+                }
+            }
+            NovaWidgetLogic.Action.QUICK_ASK -> {
+                startActivity(
+                    Intent(this, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                )
+                finish()
             }
         }
     }

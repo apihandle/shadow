@@ -3,6 +3,8 @@ package com.shadow.agent.ui.settings
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -121,6 +123,18 @@ fun SettingsScreen(
     } else {
         true
     }
+    var btGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < 31 ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val btPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> btGranted = granted }
     val accessibilityOn = accessibilityConnected ||
         isAccessibilityEnabled(context)
 
@@ -399,6 +413,26 @@ fun SettingsScreen(
                 PermissionRow("Microphone", micGranted)
                 PermissionRow("Notifications", notifGranted)
                 PermissionRow("Accessibility Control", accessibilityOn)
+                PermissionRow(
+                    "Bluetooth Earbuds (optional)",
+                    btGranted
+                )
+                if (!btGranted &&
+                    Build.VERSION.SDK_INT >= 31
+                ) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Earbuds ke liye Bluetooth on karo (optional)",
+                        color = ShadowAmber,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            btPermissionLauncher.launch(
+                                Manifest.permission
+                                    .BLUETOOTH_CONNECT
+                            )
+                        }
+                    )
+                }
                 PermissionRow(
                     "Notification Reader (optional)",
                     com.shadow.agent.superassistant

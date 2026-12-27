@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Zero-polling: updatePeriodMillis=0, no periodic wakeups. -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/nova_widget_description"
+    android:initialLayout="@layout/nova_glance_widget_initial"
+    android:minWidth="160dp"
+    android:minHeight="56dp"
+    android:minResizeWidth="160dp"
+    android:minResizeHeight="56dp"
+    android:maxResizeWidth="360dp"
+    android:maxResizeHeight="56dp"
+    android:previewImage="@drawable/ic_nova_mic"
+    android:resizeMode="horizontal"
+    android:targetCellWidth="4"
+    android:targetCellHeight="1"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen" />

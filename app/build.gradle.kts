@@ -15,8 +15,8 @@ android {
         applicationId = "com.shadow.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.5.4"
+        versionCode = 14
+        versionName = "1.5.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -137,6 +137,10 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.5")
+
+    // Jetpack Glance home-screen widget (v1.5.5). 1.1.1 matches
+    // the Compose BOM 2024.12 / Kotlin 2.0.21 toolchain above.
+    implementation("androidx.glance:glance-appwidget:1.1.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 

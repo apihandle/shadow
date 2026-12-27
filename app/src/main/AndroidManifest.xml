@@ -21,6 +21,15 @@
     <uses-permission
         android:name="com.android.alarm.permission.SET_ALARM" />
 
+    <!-- Bluetooth earbuds routing for Live sessions (v1.5.5).
+         Optional runtime permission (API 31+): without it Nova
+         gracefully uses phone mic/speaker. MODIFY_AUDIO_SETTINGS
+         is needed for MODE_IN_COMMUNICATION / SCO routing. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission
+        android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
     <!-- In-app auto-update installer (user-approved per install). -->
     <uses-permission
         android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -222,6 +231,24 @@
                 android:name="android.service.quicksettings.TOGGLEABLE_TILE"
                 android:value="true" />
         </service>
+
+        <!--
+            Zero-polling Glance home widget (v1.5.5):
+            updatePeriodMillis=0, refreshes only on placement,
+            resize or tap. Never starts a foreground service.
+        -->
+        <receiver
+            android:name=".widget.NovaGlanceWidgetReceiver"
+            android:exported="true"
+            android:label="@string/nova_widget_label">
+            <intent-filter>
+                <action
+                    android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/nova_glance_widget_info" />
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

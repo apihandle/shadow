@@ -8,4 +8,7 @@
 
     <string name="quick_tile_label">Ask Nova</string>
 
+    <string name="nova_widget_description">Talk to Nova, Study Tutor aur top routine — ek tap me.</string>
+    <string name="nova_widget_label">Nova</string>
+
 </resources>

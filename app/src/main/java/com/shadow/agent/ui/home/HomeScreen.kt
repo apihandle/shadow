@@ -81,6 +81,8 @@ import com.shadow.agent.core.OnboardingLogic
 import com.shadow.agent.live.ChatMessage
 import com.shadow.agent.live.ChatRole
 import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.shortcuts.NovaShortcuts
+import com.shadow.agent.superassistant.RoutinesStore
 import com.shadow.agent.ui.common.ShadowBackdrop
 import com.shadow.agent.ui.common.SoftCard
 import com.shadow.agent.ui.common.isAccessibilityEnabled
@@ -1243,6 +1245,77 @@ private fun ToolsContent(
                         )
                     }
                 }
+            }
+        }
+        // Routines + pin-to-home (v1.5.5)
+        val pinContext = LocalContext.current
+        val routines = remember(pinContext) {
+            runCatching {
+                RoutinesStore(pinContext).loadAll()
+            }.getOrDefault(emptyList())
+        }
+        var pinMessage by remember { mutableStateOf<String?>(null) }
+        if (routines.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "Routines",
+                color = palette.textPrimary,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(8.dp))
+            routines.forEach { routine ->
+                SoftCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                ) {
+                    Row(
+                        verticalAlignment =
+                            Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                routine.name,
+                                color = palette.textPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                routine.steps.joinToString(", ") {
+                                    it.tool
+                                },
+                                color = palette.textSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
+                        Text(
+                            "Pin to Home",
+                            color = palette.accent,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable {
+                                pinMessage = if (
+                                    NovaShortcuts
+                                        .requestPinRoutine(
+                                            pinContext,
+                                            routine.name
+                                        )
+                                ) {
+                                    "Launcher se pin confirm karo."
+                                } else {
+                                    "Is launcher par pin " +
+                                        "support nahi hai."
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            pinMessage?.let { msg ->
+                Text(
+                    msg,
+                    color = palette.textSecondary,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(8.dp))
             }
         }
         if (safetyLog.isNotEmpty()) {

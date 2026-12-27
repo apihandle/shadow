@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.4 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.5 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -63,6 +63,19 @@ AccessibilityService.
   zero cloud round-trip, and Gemini Live reconnects after network
   drops with jittered backoff (1s/2s/4s/8s, max 4), pausing while
   offline and flushing stale audio.
+
+## v1.5.5 — Glance widget, shortcuts & Bluetooth earbuds
+
+- Zero-polling Jetpack Glance home widget (2x1 / 4x1,
+  updatePeriodMillis=0): Talk, Study and your top routine in one
+  tap, Light/Dark adaptive, vector icons only.
+- Four dynamic launcher shortcuts (Talk, Study Tutor, Morning
+  Brief, Quick Ask) plus "Pin to Home" for any routine from the
+  Tools tab.
+- Gemini Live sessions route mic/TTS to connected Bluetooth
+  earbuds (LE Audio / SCO on API 31+, SCO fallback on API 26-30)
+  with idempotent teardown back to phone audio; optional
+  Bluetooth permission in Settings, graceful phone fallback.
 
 ## Build
 
