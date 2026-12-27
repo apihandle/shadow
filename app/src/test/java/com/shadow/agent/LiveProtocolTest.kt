@@ -74,7 +74,8 @@ class LiveProtocolTest {
                 "media_control", "run_routine", "create_routine",
                 "get_device_context", "read_clipboard_for_user",
                 "submit_active_input",
-                "save_study_profile"
+                "save_study_profile",
+                "save_study_flashcard", "start_revision_quiz"
             ),
             names
         )

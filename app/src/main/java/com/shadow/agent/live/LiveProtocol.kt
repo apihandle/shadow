@@ -453,6 +453,40 @@ object LiveProtocol {
             ),
             required = listOf("classOrLevel", "subjects", "language")
         ))
+        add(typedDeclaration(
+            "save_study_flashcard",
+            "Save one SM-2 revision flashcard on-device after " +
+                "explaining a concept or solving a problem (voice, " +
+                "see_screen, or camera photo). Offer it first; " +
+                "save when the user agrees or asks to remember it.",
+            listOf(
+                Triple("topic", "STRING",
+                    "Subject/topic, e.g. Maths - Quadratic Equations."),
+                Triple("front", "STRING",
+                    "Question side of the card."),
+                Triple("back", "STRING",
+                    "Answer side: short, exam-ready.")
+            ),
+            required = listOf("topic", "front", "back")
+        ))
+        add(typedDeclaration(
+            "start_revision_quiz",
+            "Start/continue the SM-2 voice revision quiz: returns " +
+                "due flashcards, weakest first. Ask ONE card's " +
+                "front at a time and wait. After the user answers, " +
+                "call again with graded_card_id + grade (0=blank, " +
+                "3=correct with effort, 5=perfect) to record the " +
+                "grade and get the next due cards.",
+            listOf(
+                Triple("topic", "STRING",
+                    "Optional topic filter."),
+                Triple("graded_card_id", "STRING",
+                    "Optional id of the card just answered."),
+                Triple("grade", "INTEGER",
+                    "Optional SM-2 quality 0..5 for graded_card_id.")
+            ),
+            required = emptyList()
+        ))
     }
 
     private fun typedDeclaration(
@@ -777,6 +811,13 @@ object LiveProtocol {
         "save_study_profile" -> PlannedAction(
             AgentActionType.WAIT, text = "save study profile"
         )
+        // Local-only flashcard store: same WAIT treatment.
+        "save_study_flashcard" -> PlannedAction(
+            AgentActionType.WAIT, text = "save study flashcard"
+        )
+        "start_revision_quiz" -> PlannedAction(
+            AgentActionType.WAIT, text = "start revision quiz"
+        )
         else -> null
     }
 
@@ -820,6 +861,7 @@ object LiveProtocol {
     /** Tools that work without the accessibility service. */
     val ACCESSIBILITY_OPTIONAL_TOOLS = setOf(
         "open_settings", "web_search", "save_study_profile",
+        "save_study_flashcard", "start_revision_quiz",
         "system_action", "set_alarm", "set_timer", "open_url",
         "youtube_search", "maps_navigate", "prepare_call",
         "prepare_sms", "prepare_whatsapp", "open_system_panel",

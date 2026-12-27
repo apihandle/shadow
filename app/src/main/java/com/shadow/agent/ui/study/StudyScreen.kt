@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
@@ -50,6 +51,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,6 +61,10 @@ import com.shadow.agent.AppContainer
 import com.shadow.agent.core.OnboardingLogic
 import com.shadow.agent.live.ChatRole
 import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.camera.CameraLensSheet
+import com.shadow.agent.camera.CameraLogic
+import com.shadow.agent.study.FlashcardLogic
+import com.shadow.agent.study.FlashcardStore
 import com.shadow.agent.study.StudyProfile
 import com.shadow.agent.study.StudyProfileStore
 import com.shadow.agent.ui.common.ShadowBackdrop
@@ -99,6 +106,7 @@ fun StudyScreen(
     var profile by remember { mutableStateOf(store.load()) }
     var input by remember { mutableStateOf("") }
     var editOpen by remember { mutableStateOf(false) }
+    var cameraOpen by remember { mutableStateOf(false) }
     var resetConfirmOpen by remember { mutableStateOf(false) }
     var hasKey by remember {
         mutableStateOf(container.apiKeyStore.hasApiKey())
@@ -164,6 +172,13 @@ fun StudyScreen(
     fun sendInput() {
         val text = input.trim()
         if (text.isEmpty()) return
+        // Typed camera request opens the lens sheet (v1.5.6 UI
+        // action; the model itself cannot open the camera).
+        if (CameraLogic.isCameraRequest(text)) {
+            input = ""
+            cameraOpen = true
+            return
+        }
         if (OnboardingLogic.needsApiKeyPrompt(hasKey)) return
         input = ""
         if (connection != ConnectionState.CONNECTED) {
@@ -212,6 +227,31 @@ fun StudyScreen(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 1.sp
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .shadow(6.dp, RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
+                        .background(palette.card)
+                        .semantics {
+                            contentDescription = "see_camera_frame"
+                        }
+                        .clickable { cameraOpen = true }
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.PhotoCamera,
+                        contentDescription = null,
+                        tint = palette.textPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        "  Camera lens",
+                        color = palette.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
                     )
                 }
                 Row(
@@ -339,6 +379,9 @@ fun StudyScreen(
                         }
                     }
                 }
+
+                Spacer(Modifier.height(16.dp))
+                FlashcardsSection(palette = palette)
 
                 if (!hasKey) {
                     Spacer(Modifier.height(16.dp))
@@ -581,6 +624,216 @@ fun StudyScreen(
                 }
             }
         )
+    }
+
+    if (cameraOpen) {
+        CameraLensSheet(
+            onDismiss = { cameraOpen = false },
+            onCaptureJpeg = { jpeg ->
+                if (connection != ConnectionState.CONNECTED) {
+                    container.connectLive()
+                    false
+                } else {
+                    val sent = client.sendScreenImage(jpeg)
+                    if (sent) {
+                        client.sendText(
+                            "Camera photo dekho aur is sawal ko " +
+                                "step by step solve karo."
+                        )
+                    }
+                    sent
+                }
+            }
+        )
+    }
+}
+
+/**
+ * Flashcards section (v1.5.6): due count, card list, flip/grade
+ * SM-2 quiz, SAF JSON/CSV export. Zero background alarms — this
+ * only reads/writes when the Study tab is open.
+ */
+@Composable
+private fun FlashcardsSection(palette: ShadowPalette) {
+    val context = LocalContext.current
+    val store = remember(context) {
+        FlashcardStore(context.applicationContext)
+    }
+    var cards by remember { mutableStateOf(store.loadAll()) }
+    var flippedId by remember { mutableStateOf<String?>(null) }
+    var exportMessage by remember { mutableStateOf<String?>(null) }
+
+    // Reflect cards saved by voice (save_study_flashcard) live.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2_000L)
+            val fresh = store.loadAll()
+            if (fresh != cards) cards = fresh
+        }
+    }
+
+    fun writeExport(uri: android.net.Uri?, content: String) {
+        if (uri == null) return
+        val ok = runCatching {
+            context.contentResolver.openOutputStream(uri)?.use {
+                it.write(content.toByteArray(Charsets.UTF_8))
+            } != null
+        }.getOrDefault(false)
+        exportMessage = if (ok) {
+            "Flashcards export ho gaye."
+        } else {
+            "Export nahi ho paya."
+        }
+    }
+    val jsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> writeExport(uri, FlashcardLogic.exportJson(cards)) }
+    val csvLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri -> writeExport(uri, FlashcardLogic.exportCsv(cards)) }
+
+    val now = System.currentTimeMillis()
+    val due = FlashcardLogic.dueCards(cards, now, limit = 50)
+    val current = due.firstOrNull()
+
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Text(
+                "Flashcards — revision",
+                color = palette.textPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (cards.isEmpty()) {
+                    "Abhi koi flashcard nahi hai. Padhai ke baad " +
+                        "bolo: iska flashcard banao — Nova save " +
+                        "kar dega. Phir yahan ya bol kar revision " +
+                        "quiz lo."
+                } else {
+                    "${cards.size} card(s), ${due.size} abhi due " +
+                        "hain. Bol kar bhi quiz le sakte ho: " +
+                        "\"5-minute revision quiz lo\"."
+                },
+                color = palette.textSecondary,
+                fontSize = 14.sp,
+                lineHeight = 20.sp
+            )
+            if (current != null) {
+                Spacer(Modifier.height(14.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.accent.copy(alpha = 0.12f))
+                        .clickable {
+                            flippedId = if (flippedId == current.id) {
+                                null
+                            } else {
+                                current.id
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Column {
+                        Text(
+                            current.topic,
+                            color = palette.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            if (flippedId == current.id) {
+                                current.back
+                            } else {
+                                current.front
+                            },
+                            color = palette.textPrimary,
+                            fontSize = 15.sp,
+                            lineHeight = 21.sp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            if (flippedId == current.id) {
+                                "Neeche grade do (0 = bilkul " +
+                                    "nahi aaya, 5 = perfect)."
+                            } else {
+                                "Jawab yaad karo, phir card tap " +
+                                    "karke flip karo."
+                            },
+                            color = palette.textSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                if (flippedId == current.id) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement =
+                            Arrangement.spacedBy(8.dp)
+                    ) {
+                        (0..5).forEach { grade ->
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.accent)
+                                    .clickable {
+                                        store.grade(current.id, grade)
+                                        flippedId = null
+                                        cards = store.loadAll()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    grade.toString(),
+                                    color = palette.onAccent,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (cards.isNotEmpty()) {
+                Spacer(Modifier.height(14.dp))
+                cards.take(20).forEach { card ->
+                    Text(
+                        "• ${card.front} (${card.topic})" +
+                            if (card.isDue(now)) {
+                                " — due"
+                            } else {
+                                " — ${card.intervalDays} din baad"
+                            },
+                        color = palette.textSecondary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TextButton(onClick = {
+                        jsonLauncher.launch("nova-flashcards.json")
+                    }) {
+                        Text("Export JSON", color = palette.accent)
+                    }
+                    TextButton(onClick = {
+                        csvLauncher.launch("nova-flashcards.csv")
+                    }) {
+                        Text("Export CSV", color = palette.accent)
+                    }
+                }
+                exportMessage?.let {
+                    Text(
+                        it,
+                        color = palette.textSecondary,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
     }
 }
 

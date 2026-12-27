@@ -1,7 +1,6 @@
 package com.shadow.agent
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
@@ -39,7 +38,7 @@ private enum class RootScreen { SPLASH, ONBOARDING, HOME, SETTINGS, STUDY }
  * here; otherwise the light default would render their white text on
  * the light gradient. Recoloring them is a separate follow-up.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,6 +49,17 @@ class MainActivity : ComponentActivity() {
         setContent {
             ShadowRoot(container = container)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Foreground host for BiometricPrompt (v1.5.6 Tier-2 gate).
+        com.shadow.agent.security.BiometricGate.register(this)
+    }
+
+    override fun onPause() {
+        com.shadow.agent.security.BiometricGate.unregister(this)
+        super.onPause()
     }
 }
 

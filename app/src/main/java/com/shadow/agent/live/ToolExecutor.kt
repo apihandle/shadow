@@ -25,6 +25,7 @@ import com.shadow.agent.safety.AgentActionType
 import com.shadow.agent.safety.PlannedAction
 import com.shadow.agent.safety.RiskLevel
 import com.shadow.agent.safety.SafetyGate
+import com.shadow.agent.study.FlashcardStore
 import com.shadow.agent.study.StudyProfile
 import com.shadow.agent.study.StudyProfileStore
 import com.shadow.agent.superassistant.ClipboardReader
@@ -58,7 +59,15 @@ class ToolExecutor(
     private val onAccessibilityNeeded: () -> Unit,
     private val onConfirmationNeeded: (String) -> Unit,
     /** Streams a see_screen JPEG into the Live session. */
-    private val onScreenImage: (ByteArray) -> Unit = {}
+    private val onScreenImage: (ByteArray) -> Unit = {},
+    /** Opt-in biometric lock state (v1.5.6, Settings toggle). */
+    private val biometricLockEnabled: () -> Boolean = { false },
+    /**
+     * BiometricPrompt on the foreground activity; true only on
+     * success. Gates Tier-2 confirmed actions when the lock is on.
+     */
+    private val biometricGate: suspend (String) -> Boolean =
+        { false }
 ) {
 
     /** Last snapshot sent to the model (delta snapshots). */
@@ -100,6 +109,11 @@ class ToolExecutor(
     /** Nova Study Mode profile store (save_study_profile tool). */
     private val studyProfileStore: StudyProfileStore by lazy {
         StudyProfileStore(appContext)
+    }
+
+    /** SM-2 flashcard store (v1.5.6 tools). */
+    private val flashcardStore: FlashcardStore by lazy {
+        FlashcardStore(appContext)
     }
 
     /** Recent real SafetyGate decisions, newest first (Settings log). */
@@ -194,6 +208,37 @@ class ToolExecutor(
         // Study Mode works voice-only with the service off.
         if (call.name == "save_study_profile") {
             return saveStudyProfile(call)
+        }
+        // Local-only flashcard tools (v1.5.6): no accessibility.
+        if (call.name == "save_study_flashcard") {
+            return saveStudyFlashcard(call)
+        }
+        if (call.name == "start_revision_quiz") {
+            return startRevisionQuiz(call)
+        }
+        // Tier-2 biometric gate (v1.5.6): when the opt-in lock is
+        // on, a confirmed Tier-2 action (notification reply,
+        // public send/post submit, type_text send) needs biometric
+        // success BEFORE it executes. Unconfirmed calls still get
+        // the normal NEEDS_CONFIRMATION round-trip first, so the
+        // prompt only fires on the confirmed retry.
+        if (biometricLockEnabled() && isConfirmedTier2(call)) {
+            val approved = biometricGate(
+                "Tier-2 action confirm karo"
+            )
+            if (!approved) {
+                onConfirmationNeeded(
+                    "Biometric confirm nahi hua, isliye action " +
+                        "nahi chalaya."
+                )
+                return ToolOutcome(
+                    ToolDecision.NEEDS_CONFIRMATION,
+                    "Biometric confirmation was not completed, " +
+                        "so this Tier-2 action was NOT executed. " +
+                        "Tell the user and only retry after they " +
+                        "confirm again."
+                )
+            }
         }
         // Native shortcuts: no accessibility needed for flashlight,
         // volume, alarm, timer, URL (global actions check inside).
@@ -608,6 +653,87 @@ class ToolExecutor(
                     ". Ask the user for that, then call " +
                     "save_study_profile again with all values."
             }
+        )
+    }
+
+    /** Confirmed Tier-2 calls gated by the biometric lock. */
+    private fun isConfirmedTier2(call: ToolCall): Boolean = when {
+        call.name == "reply_notification" ->
+            ScrollLogic.boolArg(call.args["confirmed"])
+        call.name == "submit_active_input" ->
+            ScrollLogic.boolArg(call.args["send"]) &&
+                ScrollLogic.boolArg(call.args["confirmed"])
+        call.name == "type_text" ->
+            ScrollLogic.boolArg(call.args["send"])
+        else -> false
+    }
+
+    /** save_study_flashcard: bounded on-device SM-2 card. */
+    private fun saveStudyFlashcard(call: ToolCall): ToolOutcome {
+        val topic = call.args["topic"].orEmpty().trim()
+        val front = call.args["front"].orEmpty().trim()
+        val back = call.args["back"].orEmpty().trim()
+        if (front.isEmpty() || back.isEmpty()) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "save_study_flashcard needs front (question) and " +
+                    "back (answer). Ask the user / derive them " +
+                    "from the concept just taught, then retry."
+            )
+        }
+        val card = flashcardStore.save(
+            topic.ifEmpty { "General" }, front, back
+        )
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "Saved flashcard ${card.id} (${card.topic}): " +
+                "\"${card.front}\" — due for revision now, " +
+                "SM-2 will space it out. Confirm briefly."
+        )
+    }
+
+    /**
+     * start_revision_quiz: optionally records the SM-2 grade for
+     * the card just answered, then returns due cards weakest
+     * first for the voice quiz (one question at a time).
+     */
+    private fun startRevisionQuiz(call: ToolCall): ToolOutcome {
+        val gradedId = call.args["graded_card_id"]?.trim()
+        val grade = call.args["grade"]?.toDoubleOrNull()?.toInt()
+        var gradeNote = ""
+        if (!gradedId.isNullOrEmpty() && grade != null) {
+            val updated = flashcardStore.grade(gradedId, grade)
+            gradeNote = if (updated != null) {
+                "Grade $grade recorded for ${updated.id}; next " +
+                    "review in ${updated.intervalDays} day(s). "
+            } else {
+                "Card $gradedId not found; grade ignored. "
+            }
+        }
+        val due = flashcardStore.dueCards(
+            topic = call.args["topic"], limit = 10
+        )
+        if (due.isEmpty()) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                gradeNote + "No flashcards are due right now " +
+                    "(total due: ${flashcardStore.dueCount()}). " +
+                    "Tell the user revision is clear, or offer " +
+                    "to save new flashcards from today's topic."
+            )
+        }
+        val body = due.joinToString("\n") { card ->
+            "[${card.id}] (${card.topic}) Q: ${card.front} " +
+                "| A (do not reveal yet): ${card.back}"
+        }
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            gradeNote + "Revision quiz: ${due.size} due card(s), " +
+                "weakest first. Ask ONLY the first card's " +
+                "question now and wait for the answer; do not " +
+                "reveal answers. After grading, call " +
+                "start_revision_quiz again with graded_card_id " +
+                "and grade 0..5.\n" + body
         )
     }
 
@@ -1471,6 +1597,8 @@ class ToolExecutor(
         "web_search" -> "web searched ${call.args["query"].orEmpty()}"
         "get_screen_elements" -> "inspected the screen"
         "save_study_profile" -> "saved the study profile"
+        "save_study_flashcard" -> "saved a flashcard"
+        "start_revision_quiz" -> "started revision quiz"
         "see_screen" -> "looked at the screen"
         "tap_coordinates" -> "tapped coordinates"
         "long_press" -> "long-pressed the element"
@@ -1515,6 +1643,7 @@ private val NATIVE_TOOLS = setOf(
 
 private val UNGUARDED_TOOLS = setOf(
     "get_screen_elements", "save_study_profile",
+    "save_study_flashcard", "start_revision_quiz",
     "get_unread_notifications", "get_device_context",
     "read_clipboard_for_user", "create_routine"
 )

@@ -1,0 +1,373 @@
+package com.shadow.agent.camera
+
+import android.Manifest
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * RAM-only CameraX lens sheet (v1.5.6, "see_camera_frame" UI
+ * action — deliberately NOT a Gemini tool; the model cannot open
+ * the camera, only the user's tap / typed request can).
+ *
+ * Preview + ImageAnalysis (YUV_420_888, KEEP_ONLY_LATEST). A frame
+ * is converted only on explicit shutter tap: imageProxy.toBitmap()
+ * on Dispatchers.Default, rotated, downscaled to <=720 px, JPEG
+ * ~60% in RAM, handed to [onCaptureJpeg] (GeminiLiveClient
+ * sendScreenImage path). bitmap.recycle() + imageProxy.close()
+ * always run in finally. Zero disk writes, zero Gallery photos.
+ *
+ * Thermal/battery guard: 60 s idle auto-unbind (CameraIdleTimer)
+ * and immediate unbindAll() on lifecycle ON_STOP / dispose.
+ */
+@Composable
+fun CameraLensSheet(
+    onDismiss: () -> Unit,
+    /** Returns true when the JPEG reached the Live session. */
+    onCaptureJpeg: (ByteArray) -> Boolean
+) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findComponentActivity() }
+    val scope = rememberCoroutineScope()
+    var permissionGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var status by remember {
+        mutableStateOf("Kitab/notebook par camera rakho, phir shutter dabao.")
+    }
+    val captureRequested = remember { AtomicBoolean(false) }
+    // Latest callback: bind-time capture would freeze stale
+    // connection state from when the sheet first composed.
+    val captureCallback = rememberUpdatedState(onCaptureJpeg)
+    val idleTimer = remember { CameraIdleTimer() }
+    val providerHolder = remember {
+        object {
+            @Volatile var provider: ProcessCameraProvider? = null
+        }
+    }
+
+    fun unbindAll() {
+        runCatching { providerHolder.provider?.unbindAll() }
+        providerHolder.provider = null
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        permissionGranted = granted
+        if (!granted) {
+            status = "Camera permission nahi mili. Bina iske photo " +
+                "nahi le sakta — chaaho to sawal type kar do."
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        idleTimer.start(System.currentTimeMillis())
+        if (!permissionGranted) {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // 60 s idle auto-unbind + close.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000L)
+            if (idleTimer.shouldUnbind(System.currentTimeMillis())) {
+                unbindAll()
+                onDismiss()
+                break
+            }
+        }
+    }
+
+    // Immediate unbind on ON_STOP; also on dispose.
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) unbindAll()
+        }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose {
+            activity?.lifecycle?.removeObserver(observer)
+            unbindAll()
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .clickable { onDismiss() },
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+                .clip(RoundedCornerShape(28.dp))
+                .background(Color(0xFF141416))
+                .clickable(enabled = false) {}
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                "Camera lens",
+                color = Color(0xFFFAFAFA),
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                status,
+                color = Color(0xFF8E8E93),
+                fontSize = 13.sp
+            )
+            Spacer(Modifier.height(14.dp))
+            if (permissionGranted && activity != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        PreviewView(ctx).also { previewView ->
+                            bindCamera(
+                                context = ctx,
+                                activity = activity,
+                                previewView = previewView,
+                                captureRequested = captureRequested,
+                                onProvider = { provider ->
+                                    providerHolder.provider = provider
+                                },
+                                onCaptured = { jpeg ->
+                                    scope.launch(Dispatchers.Main) {
+                                        idleTimer.touch(
+                                            System.currentTimeMillis()
+                                        )
+                                        if (jpeg != null &&
+                                            captureCallback.value(jpeg)
+                                        ) {
+                                            onDismiss()
+                                        } else {
+                                            status = "Photo Nova tak " +
+                                                "nahi gaya — pehle " +
+                                                "Nova connect karo, " +
+                                                "phir dobara shutter " +
+                                                "dabao."
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(380.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable {
+                            idleTimer.touch(System.currentTimeMillis())
+                        }
+                )
+                Spacer(Modifier.height(16.dp))
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFFAFAFA))
+                        .semantics {
+                            contentDescription = "see_camera_frame"
+                        }
+                        .clickable {
+                            idleTimer.touch(System.currentTimeMillis())
+                            status = "Photo le raha hun..."
+                            captureRequested.set(true)
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(58.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF141416))
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Shutter — sirf ek photo, RAM me hi rahega",
+                    color = Color(0xFF8E8E93),
+                    fontSize = 12.sp
+                )
+            } else if (!permissionGranted) {
+                Text(
+                    "Camera permission chahiye",
+                    color = Color(0xFFF5B841),
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable {
+                        permissionLauncher.launch(
+                            Manifest.permission.CAMERA
+                        )
+                    }
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Band karo",
+                color = Color(0xFF8E8E93),
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable { onDismiss() }
+            )
+        }
+    }
+}
+
+private fun Context.findComponentActivity(): ComponentActivity? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is ComponentActivity) return current
+        current = current.baseContext
+    }
+    return current as? ComponentActivity
+}
+
+private fun bindCamera(
+    context: Context,
+    activity: ComponentActivity,
+    previewView: PreviewView,
+    captureRequested: AtomicBoolean,
+    onProvider: (ProcessCameraProvider) -> Unit,
+    onCaptured: (ByteArray?) -> Unit
+) {
+    val future = ProcessCameraProvider.getInstance(context)
+    future.addListener(
+        {
+            runCatching {
+                val provider = future.get()
+                onProvider(provider)
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+                val analysis = ImageAnalysis.Builder()
+                    .setOutputImageFormat(
+                        ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888
+                    )
+                    .setBackpressureStrategy(
+                        ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
+                    )
+                    .build()
+                analysis.setAnalyzer(
+                    Dispatchers.Default.asExecutor()
+                ) { imageProxy ->
+                    if (captureRequested.compareAndSet(true, false)) {
+                        onCaptured(captureJpeg(imageProxy))
+                    } else {
+                        imageProxy.close()
+                    }
+                }
+                provider.unbindAll()
+                provider.bindToLifecycle(
+                    activity,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    analysis
+                )
+            }.onFailure { onCaptured(null) }
+        },
+        ContextCompat.getMainExecutor(context)
+    )
+}
+
+/**
+ * One RAM-only frame: toBitmap -> rotate -> downscale <=720 px ->
+ * JPEG 60. Every bitmap recycled and the proxy closed in finally.
+ */
+private fun captureJpeg(imageProxy: ImageProxy): ByteArray? {
+    var bitmap: Bitmap? = null
+    var rotated: Bitmap? = null
+    var scaled: Bitmap? = null
+    return try {
+        bitmap = imageProxy.toBitmap()
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        rotated = if (rotation != 0) {
+            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+            Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
+            )
+        } else {
+            bitmap
+        }
+        val (targetW, targetH) = CameraLogic.downscaledSize(
+            rotated.width, rotated.height
+        )
+        scaled = if (targetW != rotated.width ||
+            targetH != rotated.height
+        ) {
+            Bitmap.createScaledBitmap(rotated, targetW, targetH, true)
+        } else {
+            rotated
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(
+            Bitmap.CompressFormat.JPEG, CameraLogic.JPEG_QUALITY, out
+        )
+        out.toByteArray()
+    } catch (t: Throwable) {
+        null
+    } finally {
+        if (scaled != null && scaled !== rotated) scaled.recycle()
+        if (rotated != null && rotated !== bitmap) rotated.recycle()
+        bitmap?.recycle()
+        imageProxy.close()
+    }
+}

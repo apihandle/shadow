@@ -1194,7 +1194,9 @@ private fun ToolsContent(
         "create_routine" to "Apni routine banao",
         "get_device_context" to "Battery/network haal",
         "read_clipboard_for_user" to "Copy kiya text padho (bolne par)",
-        "submit_active_input" to "Send/Post button dabao"
+        "submit_active_input" to "Send/Post button dabao",
+        "save_study_flashcard" to "Revision flashcard save karo",
+        "start_revision_quiz" to "SM-2 revision quiz lo"
     )
     Column(
         modifier = Modifier

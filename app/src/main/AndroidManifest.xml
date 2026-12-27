@@ -5,6 +5,10 @@
     <!-- Live voice input to Gemini Live. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- On-demand CameraX lens (v1.5.6): runtime-requested only when
+         the user taps the lens button; RAM-only frame, 0 disk writes. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
     <!-- Active voice session and agent alerts (Android 13+ runtime). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -36,6 +40,9 @@
 
     <uses-feature
         android:name="android.hardware.microphone"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera"
         android:required="false" />
     <uses-feature
         android:name="android.hardware.touchscreen"

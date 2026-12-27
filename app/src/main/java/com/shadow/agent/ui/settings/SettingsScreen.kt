@@ -112,6 +112,8 @@ fun SettingsScreen(
     var studyProfile by remember { mutableStateOf(studyStore.load()) }
     var studyEditOpen by remember { mutableStateOf(false) }
     var studyResetConfirmOpen by remember { mutableStateOf(false) }
+    var shownKey by remember { mutableStateOf<String?>(null) }
+    var biometricMessage by remember { mutableStateOf<String?>(null) }
 
     val micGranted = ContextCompat.checkSelfPermission(
         context, Manifest.permission.RECORD_AUDIO
@@ -312,6 +314,144 @@ fun SettingsScreen(
                     }
                 }
                 message?.let {
+                    Spacer(Modifier.height(10.dp))
+                    Text(it, color = ShadowAmber, fontSize = 13.sp)
+                }
+                if (keySaved) {
+                    Spacer(Modifier.height(10.dp))
+                    TextButton(onClick = {
+                        if (shownKey != null) {
+                            shownKey = null
+                        } else if (prefs?.biometricLockEnabled ==
+                            true
+                        ) {
+                            // Biometric gate for API-key view.
+                            scope.launch {
+                                val ok = com.shadow.agent.security
+                                    .BiometricGate.authenticate(
+                                        context,
+                                        "API key dekhne ke liye " +
+                                            "confirm karo",
+                                        activity = context as?
+                                            androidx.fragment.app
+                                                .FragmentActivity
+                                    )
+                                if (ok) {
+                                    shownKey = container
+                                        .apiKeyStore.apiKey()
+                                } else {
+                                    biometricMessage =
+                                        "Biometric confirm nahi " +
+                                            "hua, key nahi dikhayi."
+                                }
+                            }
+                        } else {
+                            shownKey = container.apiKeyStore
+                                .apiKey()
+                        }
+                    }) {
+                        Text(
+                            if (shownKey != null) {
+                                "Hide saved key"
+                            } else {
+                                "Show saved key"
+                            },
+                            color = ShadowAmber
+                        )
+                    }
+                    shownKey?.let {
+                        Text(
+                            it,
+                            color = ShadowTextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            SectionCard("Privacy & Security") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Biometric Lock for API Keys & " +
+                                "Tier-2 Actions",
+                            color = ShadowTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            "On karne par API key dekhna aur " +
+                                "Tier-2 actions (reply/send/post) " +
+                                "fingerprint/face ya PIN se confirm " +
+                                "honge. API key hardware Keystore " +
+                                "vault me encrypted hai.",
+                            color = ShadowTextSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                    Switch(
+                        checked = prefs?.biometricLockEnabled
+                            ?: false,
+                        onCheckedChange = { enabled ->
+                            val gate = com.shadow.agent.security
+                                .BiometricGate
+                            if (enabled && !gate.canEnable(context)) {
+                                // Never lock out: stays off.
+                                biometricMessage =
+                                    gate.unavailableMessage(context)
+                            } else {
+                                scope.launch {
+                                    val needsPrompt = enabled ||
+                                        gate.canEnable(context)
+                                    val ok = if (needsPrompt) {
+                                        gate.authenticate(
+                                            context,
+                                            if (enabled) {
+                                                "Biometric lock on " +
+                                                    "karne ke liye " +
+                                                    "confirm karo"
+                                            } else {
+                                                "Biometric lock off " +
+                                                    "karne ke liye " +
+                                                    "confirm karo"
+                                            },
+                                            activity = context as?
+                                                androidx.fragment
+                                                    .app
+                                                    .FragmentActivity
+                                        )
+                                    } else {
+                                        // Biometric became
+                                        // unavailable: allow
+                                        // turning the lock off.
+                                        true
+                                    }
+                                    if (ok) {
+                                        container.preferencesStore
+                                            .setBiometricLockEnabled(
+                                                enabled
+                                            )
+                                        biometricMessage = null
+                                    } else {
+                                        biometricMessage =
+                                            "Biometric confirm " +
+                                                "nahi hua, setting " +
+                                                "nahi badli."
+                                    }
+                                }
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ShadowBackground,
+                            checkedTrackColor = ShadowAmber
+                        )
+                    )
+                }
+                biometricMessage?.let {
                     Spacer(Modifier.height(10.dp))
                     Text(it, color = ShadowAmber, fontSize = 13.sp)
                 }

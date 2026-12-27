@@ -24,7 +24,13 @@ data class ShadowPreferences(
     /** Light (default) or Dark appearance, persisted as appearance_mode. */
     val appearanceMode: AppearanceMode = ThemeLogic.DEFAULT,
     /** Wake-word opt-in (v1.5.3). OFF by default; no model bundled yet. */
-    val wakeWordOptIn: Boolean = false
+    val wakeWordOptIn: Boolean = false,
+    /**
+     * Biometric lock opt-in (v1.5.6): gates API-key view and Tier-2
+     * confirmed actions. OFF by default; can only turn on when
+     * BiometricManager reports success for the prompt flags.
+     */
+    val biometricLockEnabled: Boolean = false
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -46,7 +52,9 @@ class PreferencesStore(
             appearanceMode = ThemeLogic.decode(
                 stored[KEY_APPEARANCE_MODE]
             ),
-            wakeWordOptIn = stored[KEY_WAKE_WORD_OPT_IN] ?: false
+            wakeWordOptIn = stored[KEY_WAKE_WORD_OPT_IN] ?: false,
+            biometricLockEnabled =
+                stored[KEY_BIOMETRIC_LOCK] ?: false
         )
     }
 
@@ -88,6 +96,10 @@ class PreferencesStore(
         dataStore.edit { it[KEY_WAKE_WORD_OPT_IN] = enabled }
     }
 
+    suspend fun setBiometricLockEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_BIOMETRIC_LOCK] = enabled }
+    }
+
     suspend fun setAppearanceMode(mode: AppearanceMode) {
         dataStore.edit {
             it[KEY_APPEARANCE_MODE] = ThemeLogic.encode(mode)
@@ -112,5 +124,7 @@ class PreferencesStore(
             stringPreferencesKey("appearance_mode")
         private val KEY_WAKE_WORD_OPT_IN =
             booleanPreferencesKey("wake_word_opt_in")
+        private val KEY_BIOMETRIC_LOCK =
+            booleanPreferencesKey("biometric_lock_enabled")
     }
 }

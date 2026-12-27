@@ -85,10 +85,16 @@ class AppContainer(application: ShadowApplication) {
     @Volatile
     private var safetyStrictMode: Boolean = true
 
+    /** Opt-in biometric lock (v1.5.6), mirrored from DataStore. */
+    @Volatile
+    var biometricLockEnabled: Boolean = false
+        private set
+
     init {
         applicationScope.launch {
             preferencesStore.preferences.collect { prefs ->
                 safetyStrictMode = prefs.safetyStrictMode
+                biometricLockEnabled = prefs.biometricLockEnabled
                 ShadowAccessibilityService.instance
                     ?.cursorOverlayManager?.setTheme(
                         com.shadow.agent.overlay.CursorTheme
@@ -118,6 +124,11 @@ class AppContainer(application: ShadowApplication) {
             },
             onScreenImage = { jpeg ->
                 geminiLiveClient.sendScreenImage(jpeg)
+            },
+            biometricLockEnabled = { biometricLockEnabled },
+            biometricGate = { title ->
+                com.shadow.agent.security.BiometricGate
+                    .authenticate(appContext, title)
             }
         )
     }

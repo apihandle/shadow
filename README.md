@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.5 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.6 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -76,6 +76,21 @@ AccessibilityService.
   earbuds (LE Audio / SCO on API 31+, SCO fallback on API 26-30)
   with idempotent teardown back to phone audio; optional
   Bluetooth permission in Settings, graceful phone fallback.
+
+## v1.5.6 — Camera vision tutor, biometric vault & SM-2 flashcards
+
+- Camera lens (Study Mode + Mini Orb, `see_camera_frame` UI action,
+  not a model tool): CameraX Preview + ImageAnalysis, explicit
+  shutter only, RAM-only <=720px JPEG into Gemini Live, 60s idle
+  auto-unbind + ON_STOP unbind, zero disk/Gallery writes.
+- Gemini API key in a hardware-backed AndroidKeyStore AES/GCM
+  vault (DataStore ciphertext, legacy EncryptedSharedPreferences
+  fallback/migration) plus an opt-in BiometricPrompt lock for
+  API-key view and Tier-2 confirmed actions (API 26-35 branching).
+- On-device SM-2 flashcards (<=500 cards, <200KB, mastered-oldest
+  pruning): `save_study_flashcard` + `start_revision_quiz` voice
+  tools (38 tools total), Study-tab flip/grade quiz, SAF JSON/CSV
+  export, zero background alarms.
 
 ## Build
 

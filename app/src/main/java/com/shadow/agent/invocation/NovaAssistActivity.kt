@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -25,6 +24,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,7 +59,7 @@ import com.shadow.agent.ui.theme.ShadowTheme
  * Live voice session; without an API key it routes to Nova main
  * for onboarding instead of pretending to listen.
  */
-class NovaAssistActivity : ComponentActivity() {
+class NovaAssistActivity : androidx.fragment.app.FragmentActivity() {
 
     private var pendingMicStart = false
 
@@ -106,6 +108,7 @@ class NovaAssistActivity : ComponentActivity() {
                 }
             }
             ShadowTheme(appearance = AppearanceMode.DARK) {
+                var cameraOpen by remember { mutableStateOf(false) }
                 MiniOrbSheet(
                     connection = container.geminiLiveClient
                         .connectionState.collectAsState().value,
@@ -114,6 +117,7 @@ class NovaAssistActivity : ComponentActivity() {
                     error = container.geminiLiveClient
                         .errorMessage.collectAsState().value,
                     onOrbTap = { toggleVoice() },
+                    onCameraLens = { cameraOpen = true },
                     onDismiss = { finish() },
                     onOpenNova = {
                         startActivity(
@@ -125,8 +129,35 @@ class NovaAssistActivity : ComponentActivity() {
                         finish()
                     }
                 )
+                if (cameraOpen) {
+                    com.shadow.agent.camera.CameraLensSheet(
+                        onDismiss = { cameraOpen = false },
+                        onCaptureJpeg = { jpeg ->
+                            val client = container.geminiLiveClient
+                            val sent = client.sendScreenImage(jpeg)
+                            if (sent) {
+                                client.sendText(
+                                    "Camera photo dekho aur is " +
+                                        "sawal ko step by step " +
+                                        "solve karo."
+                                )
+                            }
+                            sent
+                        }
+                    )
+                }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        com.shadow.agent.security.BiometricGate.register(this)
+    }
+
+    override fun onPause() {
+        com.shadow.agent.security.BiometricGate.unregister(this)
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -223,6 +254,7 @@ private fun MiniOrbSheet(
     micActive: Boolean,
     error: String?,
     onOrbTap: () -> Unit,
+    onCameraLens: () -> Unit = {},
     onDismiss: () -> Unit,
     onOpenNova: () -> Unit
 ) {
@@ -282,6 +314,12 @@ private fun MiniOrbSheet(
                 )
             }
             Spacer(Modifier.height(14.dp))
+            Text(
+                "Camera lens", color = ShadowAmber,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable { onCameraLens() }
+            )
+            Spacer(Modifier.height(10.dp))
             Text(
                 "Nova kholo", color = ShadowAmber,
                 fontWeight = FontWeight.SemiBold,

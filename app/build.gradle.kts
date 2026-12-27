@@ -15,8 +15,8 @@ android {
         applicationId = "com.shadow.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.5.5"
+        versionCode = 15
+        versionName = "1.5.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -154,8 +154,21 @@ dependencies {
     // Gemini Live WebSocket transport
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
-    // EncryptedSharedPreferences (Keystore) for the user's Gemini API key
+    // EncryptedSharedPreferences (Keystore) for the user's Gemini API key.
+    // v1.5.6: legacy fallback only; primary store is the AndroidKeyStore
+    // AES/GCM vault in DataStore (security/KeystoreVault.kt).
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
+    // CameraX RAM-only lens (v1.5.6). 1.4.1 matches compileSdk 35 /
+    // Kotlin 2.0.21 / AGP 8.7.3.
+    implementation("androidx.camera:camera-core:1.4.1")
+    implementation("androidx.camera:camera-camera2:1.4.1")
+    implementation("androidx.camera:camera-lifecycle:1.4.1")
+    implementation("androidx.camera:camera-view:1.4.1")
+
+    // BiometricPrompt opt-in lock (v1.5.6). FragmentActivity host.
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
 
     // Spring physics for the accessibility micro-pointer overlay
     implementation("androidx.dynamicanimation:dynamicanimation:1.1.0")

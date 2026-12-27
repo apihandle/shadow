@@ -238,7 +238,24 @@ object StudyPrompt {
             "get_device_context, read_clipboard_for_user " +
             "(ONLY when user explicitly asks about copied " +
             "text), submit_active_input for the Send/Post " +
-            "button beside a focused input."
+            "button beside a focused input. " +
+            "FLASHCARDS & REVISION (v1.5.6): after explaining a " +
+            "concept or solving a problem, offer once to save a " +
+            "flashcard; on agreement call save_study_flashcard " +
+            "(topic, front=question, back=short answer). When " +
+            "the user asks for a revision quiz (e.g. 5-minute " +
+            "revision quiz lo), call start_revision_quiz, ask " +
+            "ONE returned card's front at a time, wait for the " +
+            "answer, evaluate it, then call start_revision_quiz " +
+            "again with graded_card_id and grade 0..5 (0=blank, " +
+            "3=correct with effort, 5=perfect) before the next " +
+            "card. Never invent cards that were not returned. " +
+            "CAMERA: you cannot open the camera yourself; if " +
+            "the user wants a textbook/notebook photo solved, " +
+            "tell them to tap the Camera lens button " +
+            "(see_camera_frame) in Study Mode or the Mini Orb " +
+            "and press the shutter — the photo then arrives in " +
+            "this session; solve it step by step."
 
     private const val TEACHER_LOOP =
         "TEACHER LOOP: Teach like a patient personal teacher, not a " +
