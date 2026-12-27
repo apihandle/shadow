@@ -75,7 +75,8 @@ class LiveProtocolTest {
                 "get_device_context", "read_clipboard_for_user",
                 "submit_active_input",
                 "save_study_profile",
-                "save_study_flashcard", "start_revision_quiz"
+                "save_study_flashcard", "start_revision_quiz",
+                "extract_text_from_image", "get_focus_stats"
             ),
             names
         )
