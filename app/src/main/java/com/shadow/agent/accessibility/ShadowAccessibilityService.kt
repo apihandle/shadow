@@ -11,6 +11,7 @@ import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.shadow.agent.ShadowApplication
 import com.shadow.agent.overlay.CursorOverlayManager
 import com.shadow.agent.safety.ConfirmationOverlay
@@ -107,14 +108,67 @@ class ShadowAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /** Current screen as a privacy-redacted snapshot for tool targeting. */
+    /**
+     * Live roots across windows: active window + TYPE_APPLICATION /
+     * TYPE_SYSTEM windows (popup/comment dialogs). Caller must
+     * recycle every returned root. IME roots are excluded here;
+     * keyboard bounds come from [keyboardTopPx].
+     */
+    fun liveRoots(): List<Pair<String, AccessibilityNodeInfo>> {
+        val roots = mutableListOf<Pair<String, AccessibilityNodeInfo>>()
+        rootInActiveWindow?.let { roots += "APPLICATION" to it }
+        runCatching {
+            for (window in windows.orEmpty()) {
+                val type = when (window.type) {
+                    AccessibilityWindowInfo.TYPE_APPLICATION ->
+                        "APPLICATION"
+                    AccessibilityWindowInfo.TYPE_SYSTEM -> "SYSTEM"
+                    else -> null
+                } ?: continue
+                window.root?.let { roots += type to it }
+            }
+        }
+        return roots
+    }
+
+    /** Top of the IME window in px, or null when keyboard closed. */
+    fun keyboardTopPx(): Int? {
+        val height = resources.displayMetrics.heightPixels
+        return runCatching {
+            windows.orEmpty()
+                .firstOrNull {
+                    it.type ==
+                        AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                }?.let { window ->
+                    val bounds = Rect()
+                    window.getBoundsInScreen(bounds)
+                    bounds.top.takeIf {
+                        bounds.height() > 0 && it < height
+                    }
+                }
+        }.getOrNull()
+    }
+
+    /**
+     * Current screen as a privacy-redacted multi-window snapshot.
+     * Never hides the keyboard (no SHOW_MODE_HIDDEN).
+     */
     fun captureSnapshot(): ScreenSnapshot {
         val metrics = resources.displayMetrics
-        return uiTreeSerializer.serialize(
-            rootInActiveWindow,
-            metrics.widthPixels,
-            metrics.heightPixels
-        )
+        val roots = liveRoots()
+        try {
+            return uiTreeSerializer.serializeWindows(
+                roots = roots,
+                keyboardTopPx = keyboardTopPx(),
+                screenWidth = metrics.widthPixels,
+                screenHeight = metrics.heightPixels
+            )
+        } finally {
+            roots.forEach { (_, root) ->
+                @Suppress("DEPRECATION")
+                runCatching { root.recycle() }
+            }
+        }
     }
 
     /** Caches a snapshot that was shown to the model by index. */
@@ -199,8 +253,19 @@ class ShadowAccessibilityService : AccessibilityService() {
      * The caller owns the returned node and must recycle it.
      */
     fun findEditableNodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
-        return findEditableNode(root, x, y, isRoot = true)
+        val roots = liveRoots()
+        try {
+            for ((_, root) in roots) {
+                findEditableNode(root, x, y, isRoot = true)
+                    ?.let { return it }
+            }
+            return null
+        } finally {
+            roots.forEach { (_, root) ->
+                @Suppress("DEPRECATION")
+                runCatching { root.recycle() }
+            }
+        }
     }
 
     private fun findEditableNode(

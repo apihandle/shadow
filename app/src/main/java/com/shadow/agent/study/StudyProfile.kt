@@ -205,7 +205,28 @@ object StudyPrompt {
             "SafetyGate blocks an action (payments, OTP, " +
             "delete) or no matching element exists after " +
             "checking and scrolling. Never ask for passwords, " +
-            "OTPs, or PINs, and never attempt payments."
+            "OTPs, or PINs, and never attempt payments. " +
+            "ZERO-GUESSING RULE: if a tool result says " +
+            "NO_EFFECT_SCREEN_UNCHANGED, the tap may not have " +
+            "worked — NEVER claim success; call see_screen() " +
+            "(RAM-only screenshot) or scroll_and_find() and " +
+            "retry with tap_coordinates. Elements flagged " +
+            "occludedByKeyboard are behind the keyboard: never " +
+            "tap them; keyboardOpen/keyboardTopNorm tell you " +
+            "where the keyboard starts. For comments/messages, " +
+            "type_text with send=true when the user says send " +
+            "karo/post karo so Nova taps the Send/Post button. " +
+            "Delta snapshots (delta=true) list only " +
+            "added/changed elements plus an indexLabels map; " +
+            "indexes are from that snapshot. Use fast-paths: " +
+            "youtube_search, maps_navigate, open_system_panel, " +
+            "toggle_mobile_data and toggle_hotspot for data/" +
+            "hotspot (verified tile state), and prepare_call/" +
+            "prepare_sms/prepare_whatsapp which are DRAFT-ONLY " +
+            "— they never call or send; tell the user to tap " +
+            "send/call themselves. isDismissiblePopup=true " +
+            "popups may be closed; permission/payment dialogs " +
+            "never."
 
     private const val TEACHER_LOOP =
         "TEACHER LOOP: Teach like a patient personal teacher, not a " +

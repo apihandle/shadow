@@ -1,6 +1,7 @@
 package com.shadow.agent.accessibility
 
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import java.security.MessageDigest
 
@@ -21,7 +22,12 @@ data class UiElement(
     val hintText: String = "",
     val viewId: String = "",
     val isFocused: Boolean = false,
-    val parentId: Int? = null
+    val parentId: Int? = null,
+    val isChecked: Boolean? = null,
+    val isEnabled: Boolean = true,
+    val stateDescription: String = "",
+    val occludedByKeyboard: Boolean = false,
+    val windowType: String = ""
 ) {
     fun toRawNode(): RawNode = RawNode(
         id = id, text = text, contentDescription = contentDesc,
@@ -40,7 +46,10 @@ data class ScreenSnapshot(
     val packageName: String,
     val elements: List<UiElement>,
     val compactPromptText: String,
-    val screenHash: String
+    val screenHash: String,
+    val keyboardOpen: Boolean = false,
+    val keyboardTopNorm: Int? = null,
+    val isDismissiblePopup: Boolean = false
 ) {
     fun elementById(id: Int): UiElement? = elements.firstOrNull { it.id == id }
 }
@@ -62,33 +71,109 @@ class UiTreeSerializer {
         root: AccessibilityNodeInfo?,
         screenWidth: Int,
         screenHeight: Int
+    ): ScreenSnapshot = serializeWindows(
+        roots = listOfNotNull(root?.let { "APPLICATION" to it }),
+        keyboardTopPx = null,
+        screenWidth = screenWidth,
+        screenHeight = screenHeight
+    )
+
+    /**
+     * Multi-window snapshot (v1.5.1): traverses the active window
+     * plus all TYPE_APPLICATION / TYPE_SYSTEM windows so popup
+     * comment dialogs above the keyboard are indexed. Nodes under
+     * the IME are flagged occludedByKeyboard. The keyboard is
+     * never hidden (no SHOW_MODE_HIDDEN anywhere).
+     */
+    fun serializeWindows(
+        roots: List<Pair<String, AccessibilityNodeInfo>>,
+        keyboardTopPx: Int?,
+        screenWidth: Int,
+        screenHeight: Int
     ): ScreenSnapshot {
-        if (root == null) {
+        if (roots.isEmpty()) {
             return ScreenSnapshot(
                 packageName = "",
                 elements = emptyList(),
                 compactPromptText = "",
-                screenHash = sha256Hex("")
+                screenHash = sha256Hex(""),
+                keyboardOpen = keyboardTopPx != null,
+                keyboardTopNorm = keyboardTopNorm(
+                    keyboardTopPx, screenHeight
+                )
             )
         }
-        val packageName = root.packageName?.toString().orEmpty()
+        val packageName = roots
+            .firstOrNull { it.first == "APPLICATION" }?.second
+            ?.packageName?.toString()
+            ?: roots.first().second.packageName?.toString().orEmpty()
         tempCounter = 1
         val collected = ArrayList<UiElement>()
-        traverse(root, screenWidth, screenHeight, collected, isRoot = true, parentTempId = null)
-
-        val sorted = deduplicate(collected)
-            .sortedWith(compareBy({ it.bounds.top }, { it.bounds.left }))
-            .take(MAX_ELEMENTS)
-        val idRemap = sorted.mapIndexed { index, element ->
-            element.id to index + 1
-        }.toMap()
-        val deduplicated = sorted.mapIndexed { index, element ->
-            element.copy(
-                id = index + 1,
-                parentId = element.parentId?.let { idRemap[it] }
+        for ((windowType, root) in roots) {
+            val before = collected.size
+            traverse(
+                root, screenWidth, screenHeight, collected,
+                isRoot = true, parentTempId = null
+            )
+            for (i in before until collected.size) {
+                val element = collected[i]
+                collected[i] = element.copy(
+                    windowType = windowType,
+                    occludedByKeyboard = keyboardTopPx != null &&
+                        element.centerY >= keyboardTopPx
+                )
+            }
+        }
+        val rawDeduped = ReliabilityLogic.dedupeNodes(
+            collected.map { it.toRawNode() }
+        )
+        val keepKeys = rawDeduped.map {
+            listOf(
+                it.className, it.text, it.contentDescription,
+                it.hintText, it.viewId, it.boundsLeft, it.boundsTop,
+                it.boundsRight, it.boundsBottom
+            ).joinToString("|")
+        }.toSet()
+        val dedupedElements = collected.filter { element ->
+            listOf(
+                element.className, element.text, element.contentDesc,
+                element.hintText, element.viewId, element.bounds.left,
+                element.bounds.top, element.bounds.right,
+                element.bounds.bottom
+            ).joinToString("|") in keepKeys
+        }.distinctBy {
+            listOf(
+                it.className, it.text, it.contentDesc, it.hintText,
+                it.viewId, it.bounds.left, it.bounds.top,
+                it.bounds.right, it.bounds.bottom
+            ).joinToString("|")
+        }
+        val filteredRaw = ScreenLogic.filterElements(
+            dedupedElements.map { it.toRawNode() }
+        )
+        val byKey = dedupedElements.associateBy {
+            listOf(
+                it.className, it.text, it.contentDesc, it.hintText,
+                it.viewId, it.bounds.left, it.bounds.top,
+                it.bounds.right, it.bounds.bottom
+            ).joinToString("|")
+        }
+        fun keyOf(raw: RawNode): String = listOf(
+            raw.className, raw.text, raw.contentDescription,
+            raw.hintText, raw.viewId, raw.boundsLeft,
+            raw.boundsTop, raw.boundsRight, raw.boundsBottom
+        ).joinToString("|")
+        val tempToNewId = HashMap<Int, Int>()
+        for (raw in filteredRaw) {
+            byKey[keyOf(raw)]?.let { tempToNewId[it.id] = raw.id }
+        }
+        val deduplicated = filteredRaw.mapNotNull { raw ->
+            byKey[keyOf(raw)]?.copy(
+                id = raw.id,
+                parentId = byKey[keyOf(raw)]?.parentId
+                    ?.let { tempToNewId[it] }
             )
         }
-
         val compactText = deduplicated.joinToString(separator = "\n") { element ->
             buildString {
                 append("[${element.id}] ${element.className}")
@@ -98,20 +183,49 @@ class UiTreeSerializer {
                 ) {
                     append(" desc=\"${element.contentDesc}\"")
                 }
+                if (element.hintText.isNotBlank()) {
+                    append(" hint=\"${element.hintText}\"")
+                }
                 append(" center=(${element.centerX},${element.centerY})")
                 if (element.isClickable) append(" clickable")
                 if (element.isEditable) append(" editable")
                 if (element.isScrollable) append(" scrollable")
-                if (element.isCheckable) append(" checkable")
+                if (element.isCheckable) {
+                    append(" checkable checked=${element.isChecked}")
+                }
+                if (!element.isEnabled) append(" disabled")
+                if (element.stateDescription.isNotBlank()) {
+                    append(" state=\"${element.stateDescription}\"")
+                }
+                if (element.occludedByKeyboard) {
+                    append(" occludedByKeyboard")
+                }
                 if (element.isPassword) append(" password")
             }
         }
+        val rawNodes = deduplicated.map { it.toRawNode() }
         return ScreenSnapshot(
             packageName = packageName,
             elements = deduplicated,
             compactPromptText = compactText,
-            screenHash = sha256Hex(packageName + compactText)
+            screenHash = sha256Hex(packageName + compactText),
+            keyboardOpen = keyboardTopPx != null,
+            keyboardTopNorm = keyboardTopNorm(
+                keyboardTopPx, screenHeight
+            ),
+            isDismissiblePopup = ReliabilityLogic.isDismissiblePopup(
+                packageName, rawNodes
+            )
         )
+    }
+
+    private fun keyboardTopNorm(
+        keyboardTopPx: Int?,
+        screenHeight: Int
+    ): Int? = if (keyboardTopPx != null && screenHeight > 0) {
+        (keyboardTopPx * 1000 / screenHeight).coerceIn(0, 1000)
+    } else {
+        null
     }
 
     private fun traverse(
@@ -205,7 +319,16 @@ class UiTreeSerializer {
                     .take(MAX_LABEL_LENGTH),
             viewId = node.viewIdResourceName.orEmpty(),
             isFocused = node.isFocused,
-            parentId = parentTempId
+            parentId = parentTempId,
+            isChecked = if (node.isCheckable) node.isChecked else null,
+            isEnabled = node.isEnabled,
+            // stateDescription is API 30+; empty on older phones.
+            stateDescription = if (Build.VERSION.SDK_INT >= 30) {
+                node.stateDescription?.toString()?.trim().orEmpty()
+                    .take(MAX_LABEL_LENGTH)
+            } else {
+                ""
+            }
         )
     }
 

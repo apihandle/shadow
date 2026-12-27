@@ -1,5 +1,6 @@
 package com.shadow.agent.live
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraManager
@@ -12,6 +13,7 @@ import com.shadow.agent.accessibility.ScreenSnapshot
 import com.shadow.agent.accessibility.ShadowAccessibilityService
 import com.shadow.agent.accessibility.AgentLogic
 import com.shadow.agent.accessibility.AppLauncherResolver
+import com.shadow.agent.accessibility.ReliabilityLogic
 import com.shadow.agent.accessibility.ScreenLogic
 import com.shadow.agent.accessibility.ScrollLogic
 import com.shadow.agent.accessibility.StepBudget
@@ -25,6 +27,7 @@ import com.shadow.agent.safety.RiskLevel
 import com.shadow.agent.safety.SafetyGate
 import com.shadow.agent.study.StudyProfile
 import com.shadow.agent.study.StudyProfileStore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,6 +52,17 @@ class ToolExecutor(
     /** Streams a see_screen JPEG into the Live session. */
     private val onScreenImage: (ByteArray) -> Unit = {}
 ) {
+
+    /** Last snapshot sent to the model (delta snapshots). */
+    @Volatile
+    private var lastSentPackage: String = ""
+    @Volatile
+    private var lastSentElements: List<com.shadow.agent.accessibility.RawNode> =
+        emptyList()
+
+    /** Package Nova expects to be in (ad-jump recovery). */
+    @Volatile
+    private var expectedPackage: String? = null
 
     /** v1.5.0 guards: 12-step budget + stuck-loop detector. */
     private val stepBudget = StepBudget()
@@ -197,6 +211,18 @@ class ToolExecutor(
             "set_alarm" -> return setAlarm(call)
             "set_timer" -> return setTimer(call)
             "open_url" -> return openUrl(call)
+            "youtube_search" -> return youtubeSearch(call)
+            "maps_navigate" -> return mapsNavigate(call)
+            "prepare_call" -> return prepareDraft(call)
+            "prepare_sms" -> return prepareDraft(call)
+            "prepare_whatsapp" -> return prepareDraft(call)
+            "open_system_panel" -> return openSystemPanel(call)
+            "toggle_mobile_data" -> return toggleConnectivity(
+                call, kind = "mobile_data"
+            )
+            "toggle_hotspot" -> return toggleConnectivity(
+                call, kind = "hotspot"
+            )
         }
 
         val service = ShadowAccessibilityService.instance
@@ -208,13 +234,29 @@ class ToolExecutor(
         if (call.name == "get_screen_elements") {
             val snap = service.captureSnapshot()
             service.rememberSnapshot(snap)
+            expectedPackage = snap.packageName
+            val rawNodes = snap.elements.map { it.toRawNode() }
+            val body = if (snap.packageName == lastSentPackage &&
+                lastSentElements.isNotEmpty()
+            ) {
+                ReliabilityLogic.deltaJson(
+                    snap.packageName, lastSentElements, rawNodes,
+                    snap.keyboardOpen, snap.keyboardTopNorm
+                )
+            } else {
+                ScreenLogic.snapshotJson(
+                    snap.packageName, rawNodes,
+                    snap.keyboardOpen, snap.keyboardTopNorm,
+                    snap.isDismissiblePopup
+                )
+            }
+            lastSentPackage = snap.packageName
+            lastSentElements = rawNodes
             return ToolOutcome(
                 ToolDecision.EXECUTE,
-                "Screen elements (tap by index): " +
-                    ScreenLogic.snapshotJson(
-                        snap.packageName,
-                        snap.elements.map { it.toRawNode() }
-                    )
+                "Screen elements (tap by index; " +
+                    "occludedByKeyboard elements are behind the " +
+                    "keyboard, never tap them): " + body
             )
         }
         if (call.name == "see_screen") {
@@ -338,37 +380,74 @@ class ToolExecutor(
         }
 
         // Autonomous paths with reliable tap/type/submit pipelines.
-        val special: Boolean? = when (call.name) {
-            "tap_element" -> service.actionExecutor.tapIndexed(
-                index = AgentLogic.parseIndex(call.args["index"]),
-                query = call.args["text_or_id"]
-                    ?: call.args["query"]
-            )
-            "long_press" -> service.actionExecutor.tapIndexed(
-                index = AgentLogic.parseIndex(call.args["index"]),
-                query = call.args["query"]
-                    ?: call.args["text_or_id"],
-                longPress = true
-            )
-            "type_text" -> service.actionExecutor.typeTextAdvanced(
-                text = call.args["text"].orEmpty(),
-                targetHint = call.args["target"],
-                submit = LiveProtocol.submitArg(call),
-                index = AgentLogic.parseIndex(call.args["index"])
-            )
-            "press_enter" -> service.actionExecutor.pressEnter()
-            else -> null
-        }
-        if (special != null) {
-            return if (special) {
-                ToolOutcome(
-                    ToolDecision.EXECUTE,
-                    "Done: ${describe(call)}" + screenSuffix(service)
+        when (call.name) {
+            "tap_element", "long_press" -> {
+                val result = service.actionExecutor.tapIndexed(
+                    index = AgentLogic.parseIndex(call.args["index"]),
+                    query = call.args["text_or_id"]
+                        ?: call.args["query"],
+                    longPress = call.name == "long_press"
                 )
-            } else {
-                ToolOutcome(
+                return ToolOutcome(
                     ToolDecision.EXECUTE,
-                    "Failed: ${describe(call)}" + screenSuffix(service)
+                    when {
+                        result.succeeded ->
+                            "Done: ${describe(call)} " +
+                                "(verified: ${result.status})"
+                        result.status ==
+                            ReliabilityLogic.NO_EFFECT ->
+                            result.detail
+                        else ->
+                            "Failed: ${describe(call)} " +
+                                "status=${result.status} " +
+                                result.detail
+                    } + screenSuffix(service)
+                )
+            }
+            "type_text" -> {
+                val sendIntent = ScrollLogic.boolArg(
+                    call.args["send"]
+                )
+                val result = service.actionExecutor
+                    .typeTextAdvanced(
+                        text = call.args["text"].orEmpty(),
+                        targetHint = call.args["target"],
+                        submit = LiveProtocol.submitArg(call),
+                        index = AgentLogic.parseIndex(
+                            call.args["index"]
+                        ),
+                        sendIntent = sendIntent
+                    )
+                return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    when {
+                        result.typed && result.submitted ->
+                            "Done: ${describe(call)} " +
+                                "(${result.detail})"
+                        result.typed ->
+                            "Typed, but not submitted/sent: " +
+                                result.detail
+                        else -> "Failed: ${describe(call)} " +
+                            result.detail
+                    } + screenSuffix(service)
+                )
+            }
+            "press_enter" -> {
+                val done = service.actionExecutor.pressEnterOrSend(
+                    sendIntent = ScrollLogic.boolArg(
+                        call.args["send"]
+                    )
+                )
+                return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    (if (done) {
+                        "Done: ${describe(call)}"
+                    } else {
+                        "Failed: ${describe(call)}. If a Send/Post " +
+                            "icon is visible, see_screen() then " +
+                            "tap_coordinates on it. Do not claim " +
+                            "it was sent."
+                    }) + screenSuffix(service)
                 )
             }
         }
@@ -536,22 +615,66 @@ class ToolExecutor(
         }
     }
 
-    /** Compact post-action screen snapshot for the model. */
+    /**
+     * Compact post-action snapshot: delta-only when the package is
+     * unchanged (token saving), full otherwise. Unexpected ad
+     * jumps get one go_back() recovery.
+     */
     private suspend fun screenSuffix(
         service: ShadowAccessibilityService
     ): String {
-        // Adaptive settle (v1.3.2): snapshot only after the screen
-        // stabilizes; one structured retry on transient failure.
         val snap = runCatching { service.actionExecutor.waitForSettle() }
             .getOrElse {
                 runCatching { service.actionExecutor.waitForSettle() }
                     .getOrNull()
             } ?: return ""
-        service.rememberSnapshot(snap)
-        return " | Screen now (tap by index): " +
+        var current = snap
+        var recoveryNote = ""
+        val rawNow = current.elements.map { it.toRawNode() }
+        if (ReliabilityLogic.isAdJump(
+                expectedPackage, current.packageName, rawNow
+            )
+        ) {
+            val backed = service.performGlobalAction(
+                android.accessibilityservice.AccessibilityService
+                    .GLOBAL_ACTION_BACK
+            )
+            if (backed) {
+                delay(600L)
+                current = runCatching {
+                    service.actionExecutor.waitForSettle()
+                }.getOrDefault(current)
+                recoveryNote = " | Recovered from an unexpected " +
+                    "ad jump with go_back()."
+            }
+        }
+        if (current.packageName.isNotBlank() &&
+            !ReliabilityLogic.isAdJump(
+                expectedPackage, current.packageName,
+                current.elements.map { it.toRawNode() }
+            )
+        ) {
+            expectedPackage = current.packageName
+        }
+        service.rememberSnapshot(current)
+        val rawNodes = current.elements.map { it.toRawNode() }
+        val body = if (current.packageName == lastSentPackage &&
+            lastSentElements.isNotEmpty()
+        ) {
+            ReliabilityLogic.deltaJson(
+                current.packageName, lastSentElements, rawNodes,
+                current.keyboardOpen, current.keyboardTopNorm
+            )
+        } else {
             ScreenLogic.snapshotJson(
-            snap.packageName, snap.elements.map { it.toRawNode() }
-        )
+                current.packageName, rawNodes,
+                current.keyboardOpen, current.keyboardTopNorm,
+                current.isDismissiblePopup
+            )
+        }
+        lastSentPackage = current.packageName
+        lastSentElements = rawNodes
+        return recoveryNote + " | Screen now (tap by index): " + body
     }
 
     /** Global web search: ACTION_WEB_SEARCH, browser URL fallback. */
@@ -825,6 +948,289 @@ class ToolExecutor(
         }
     }
 
+    /** Launches a pure IntentSpec; false when no handler. */
+    private fun launchSpec(
+        spec: ReliabilityLogic.IntentSpec
+    ): Boolean = runCatching {
+        val intent = Intent(spec.action)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        spec.uri?.let { intent.data = Uri.parse(it) }
+        spec.packageName?.let { intent.setPackage(it) }
+        if (spec.componentPackage != null &&
+            spec.componentClass != null
+        ) {
+            intent.component = ComponentName(
+                spec.componentPackage, spec.componentClass
+            )
+        }
+        spec.extras.forEach { (key, value) ->
+            intent.putExtra(key, value)
+        }
+        appContext.startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    private suspend fun youtubeSearch(call: ToolCall): ToolOutcome {
+        val query = call.args["query"].orEmpty()
+        val spec = ReliabilityLogic.youtubeSearch(query)
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE, "youtube_search needs a query."
+            )
+        expectedPackage = "com.google.android.youtube"
+        val opened = launchSpec(spec) || launchSpec(
+            spec.copy(packageName = null)
+        )
+        val service = ShadowAccessibilityService.instance
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (opened) {
+                "Done: YouTube search for \"$query\"" +
+                    (service?.let { screenSuffix(it) } ?: "")
+            } else {
+                "Failed: could not open YouTube search."
+            }
+        )
+    }
+
+    private suspend fun mapsNavigate(call: ToolCall): ToolOutcome {
+        val destination = call.args["destination"].orEmpty()
+        val spec = ReliabilityLogic.mapsNavigate(destination)
+            ?: return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "maps_navigate needs a destination."
+            )
+        expectedPackage = "com.google.android.apps.maps"
+        val opened = launchSpec(spec) || launchSpec(
+            ReliabilityLogic.mapsNavigateFallback(destination)
+        )
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (opened) {
+                "Done: navigation to \"$destination\" started " +
+                    "in Maps (user may need to tap Start)."
+            } else {
+                "Failed: could not open Maps navigation."
+            }
+        )
+    }
+
+    /** Draft-only call/SMS/WhatsApp: never calls or sends. */
+    private fun prepareDraft(call: ToolCall): ToolOutcome {
+        val number = call.args["number"]
+        val message = call.args["message"].orEmpty()
+        val spec = when (call.name) {
+            "prepare_call" -> ReliabilityLogic.prepareCall(number)
+            "prepare_sms" ->
+                ReliabilityLogic.prepareSms(number, message)
+            else -> ReliabilityLogic.prepareWhatsapp(number, message)
+        } ?: return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "${call.name} needs a valid phone number."
+        )
+        val opened = launchSpec(spec) ||
+            (spec.packageName != null &&
+                launchSpec(spec.copy(packageName = null)))
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (opened) {
+                "Done: draft prepared in the app. It has NOT " +
+                    "been sent/called — the user taps " +
+                    "send/call themselves."
+            } else {
+                "Failed: could not open the draft app."
+            }
+        )
+    }
+
+    private fun openSystemPanel(call: ToolCall): ToolOutcome {
+        val panel = call.args["panel"].orEmpty()
+        val spec = ReliabilityLogic.systemPanel(
+            panel, Build.VERSION.SDK_INT
+        ) ?: return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "open_system_panel: use wifi, internet, volume, " +
+                "bluetooth, or battery."
+        )
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            if (launchSpec(spec)) {
+                "Done: opened $panel panel."
+            } else {
+                "Failed: could not open $panel panel."
+            }
+        )
+    }
+
+    /**
+     * Mobile data / hotspot (Android 10+ no silent toggle):
+     * Quick Settings tile -> inspect isChecked/stateDescription ->
+     * tap only when state != enable -> verify. Fallbacks:
+     * Internet connectivity panel (API 29+), TetherSettings /
+     * wireless settings with indexed switch tap + verify.
+     * Never claims success without a verified state.
+     */
+    private suspend fun toggleConnectivity(
+        call: ToolCall,
+        kind: String
+    ): ToolOutcome {
+        val enable = ScrollLogic.boolArg(call.args["enable"])
+        val label = if (kind == "hotspot") "Hotspot" else "Mobile data"
+        val service = ShadowAccessibilityService.instance
+        if (service == null) {
+            onAccessibilityNeeded()
+            val fallback = if (kind == "hotspot") {
+                ReliabilityLogic.hotspotFallbacks()
+                    .any { launchSpec(it) }
+            } else {
+                launchSpec(
+                    ReliabilityLogic.mobileDataFallback(
+                        Build.VERSION.SDK_INT
+                    )
+                )
+            }
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                if (fallback) {
+                    "Opened $label settings. Accessibility is " +
+                        "off, so the user must tap the $label " +
+                        "switch themselves."
+                } else {
+                    "Accessibility is off and $label settings " +
+                        "could not be opened."
+                }
+            )
+        }
+        // 1) Quick Settings.
+        service.actionExecutor.globalSystemAction("quick_settings")
+        delay(700L)
+        var snap = service.actionExecutor.waitForSettle()
+        var raw = snap.elements.map { it.toRawNode() }
+        var tile = ReliabilityLogic.findTile(raw, kind)
+        when (ReliabilityLogic.toggleStep(tile, enable)) {
+            "ALREADY" -> {
+                closeQuickSettings(service)
+                return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "Done: $label is already " +
+                        (if (enable) "ON" else "OFF") +
+                        " (verified tile state)."
+                )
+            }
+            "TAP", "TAP_UNKNOWN_STATE" -> {
+                if (tile != null) {
+                    tapTile(service, snap, tile)
+                    delay(600L)
+                    snap = service.actionExecutor.waitForSettle()
+                    raw = snap.elements.map { it.toRawNode() }
+                    // Internet tile may open a panel with the
+                    // real Mobile data switch inside.
+                    tile = ReliabilityLogic.findTile(raw, kind)
+                    if (tile != null &&
+                        ReliabilityLogic.tileState(tile) != enable &&
+                        ReliabilityLogic.toggleStep(tile, enable) !=
+                        "ALREADY"
+                    ) {
+                        tapTile(service, snap, tile)
+                        delay(600L)
+                        snap = service.actionExecutor.waitForSettle()
+                        raw = snap.elements.map { it.toRawNode() }
+                        tile = ReliabilityLogic.findTile(raw, kind)
+                    }
+                    if (tile != null &&
+                        ReliabilityLogic.tileState(tile) == enable
+                    ) {
+                        closeQuickSettings(service)
+                        return ToolOutcome(
+                            ToolDecision.EXECUTE,
+                            "Done: $label turned " +
+                                (if (enable) "ON" else "OFF") +
+                                " (verified tile state)."
+                        )
+                    }
+                }
+            }
+        }
+        // 2) Fallback settings/panel + indexed switch.
+        val opened = if (kind == "hotspot") {
+            ReliabilityLogic.hotspotFallbacks()
+                .any { launchSpec(it) }
+        } else {
+            launchSpec(
+                ReliabilityLogic.mobileDataFallback(
+                    Build.VERSION.SDK_INT
+                )
+            )
+        }
+        if (!opened) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Failed: $label tile not found and settings " +
+                    "fallback could not open. Do not claim " +
+                    "$label changed."
+            )
+        }
+        delay(900L)
+        snap = service.actionExecutor.waitForSettle()
+        raw = snap.elements.map { it.toRawNode() }
+        tile = ReliabilityLogic.findTile(raw, kind)
+        if (tile != null &&
+            ReliabilityLogic.toggleStep(tile, enable) == "ALREADY"
+        ) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "Done: $label is already " +
+                    (if (enable) "ON" else "OFF") +
+                    " (verified switch state)."
+            )
+        }
+        if (tile != null) {
+            tapTile(service, snap, tile)
+            delay(600L)
+            snap = service.actionExecutor.waitForSettle()
+            raw = snap.elements.map { it.toRawNode() }
+            val after = ReliabilityLogic.findTile(raw, kind)
+            if (after != null &&
+                ReliabilityLogic.tileState(after) == enable
+            ) {
+                return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "Done: $label turned " +
+                        (if (enable) "ON" else "OFF") +
+                        " (verified switch state)."
+                ) + screenSuffix(service)
+            }
+        }
+        return ToolOutcome(
+            ToolDecision.EXECUTE,
+            "Opened $label settings but could not verify the " +
+                "switch state. Do NOT claim $label is " +
+                (if (enable) "ON" else "OFF") +
+                "; ask the user to check/tap the $label switch." +
+                screenSuffix(service)
+        )
+    }
+
+    private suspend fun tapTile(
+        service: ShadowAccessibilityService,
+        snap: ScreenSnapshot,
+        tile: com.shadow.agent.accessibility.RawNode
+    ) {
+        val raw = snap.elements.map { it.toRawNode() }
+        val element = snap.elementById(tile.id)
+        if (element != null) {
+            service.actionExecutor.tapElement(element, raw)
+        }
+    }
+
+    private fun closeQuickSettings(
+        service: ShadowAccessibilityService
+    ) {
+        service.performGlobalAction(
+            android.accessibilityservice.AccessibilityService
+                .GLOBAL_ACTION_BACK
+        )
+    }
+
     private fun describe(call: ToolCall): String = when (call.name) {
         "open_app" -> "opened ${call.args["app_name"].orEmpty()}"
         "go_home" -> "went to the home screen"
@@ -853,6 +1259,14 @@ class ToolExecutor(
         "set_alarm" -> "set the alarm"
         "set_timer" -> "set the timer"
         "open_url" -> "opened the URL"
+        "toggle_mobile_data" -> "toggled mobile data"
+        "toggle_hotspot" -> "toggled hotspot"
+        "youtube_search" -> "searched YouTube"
+        "maps_navigate" -> "started Maps navigation"
+        "prepare_call" -> "prepared call draft"
+        "prepare_sms" -> "prepared SMS draft"
+        "prepare_whatsapp" -> "prepared WhatsApp draft"
+        "open_system_panel" -> "opened system panel"
         else -> call.name
     }
 }
@@ -862,7 +1276,10 @@ private val SNAPSHOT_TOOLS = setOf("open_app", "scroll", "go_home", "go_back")
 
 /** Not counted against the step budget (read-only / local). */
 private val NATIVE_TOOLS = setOf(
-    "system_action", "set_alarm", "set_timer", "open_url"
+    "system_action", "set_alarm", "set_timer", "open_url",
+    "youtube_search", "maps_navigate", "prepare_call",
+    "prepare_sms", "prepare_whatsapp", "open_system_panel",
+    "toggle_mobile_data", "toggle_hotspot"
 )
 
 private val UNGUARDED_TOOLS = setOf(
@@ -873,5 +1290,7 @@ private val UNGUARDED_TOOLS = setOf(
 private val SCREEN_TOOLS = setOf(
     "open_app", "go_home", "go_back", "scroll", "tap_element",
     "type_text", "press_enter", "scroll_and_find", "web_search",
-    "tap_coordinates", "long_press", "swipe_gesture", "open_url"
+    "tap_coordinates", "long_press", "swipe_gesture", "open_url",
+    "toggle_mobile_data", "toggle_hotspot", "youtube_search",
+    "maps_navigate", "open_system_panel"
 )

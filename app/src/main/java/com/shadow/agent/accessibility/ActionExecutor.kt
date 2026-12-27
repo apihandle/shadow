@@ -28,6 +28,24 @@ sealed interface ExecutionResult {
     data class Failed(val message: String) : ExecutionResult
 }
 
+/** Verified tap outcome (zero-guessing, v1.5.1). */
+data class TapResult(
+    val status: String,
+    val detail: String = ""
+) {
+    val succeeded: Boolean
+        get() = status == "CLICK_OK_CHANGED" ||
+            status == "GESTURE_OK_CHANGED" ||
+            status == "LONG_PRESS_OK"
+}
+
+/** Type + submit outcome. */
+data class TypeResult(
+    val typed: Boolean,
+    val submitted: Boolean,
+    val detail: String = ""
+)
+
 /**
  * Executes planned actions on the real screen through the accessibility
  * service. Every action passes [SafetyGate] first: blocked actions never
@@ -42,6 +60,9 @@ class ActionExecutor(
     private val confirmationOverlay: ConfirmationOverlay,
     private val appLauncherResolver: AppLauncherResolver
 ) {
+
+    /** Every dispatchGesture is serialized behind this mutex. */
+    val gestureSerializer = GestureSerializer()
 
     suspend fun execute(
         action: PlannedAction,
@@ -196,7 +217,17 @@ class ActionExecutor(
         return appLauncherResolver.launch(app)
     }
 
-    private suspend fun dispatchGesture(path: Path, durationMs: Long): Boolean {
+    private suspend fun dispatchGesture(
+        path: Path,
+        durationMs: Long
+    ): Boolean = gestureSerializer.run {
+        dispatchGestureLocked(path, durationMs)
+    }
+
+    private suspend fun dispatchGestureLocked(
+        path: Path,
+        durationMs: Long
+    ): Boolean {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
             .build()
@@ -223,13 +254,120 @@ class ActionExecutor(
 
     // ---- v1.3.1 autonomous screen control ---------------------------
 
-    /** Tap by label/id: clickable ancestor ACTION_CLICK, else gesture. */
-    suspend fun tapByQuery(query: String): Boolean {
+    /** Tap by label/id with zero-guessing verification. */
+    suspend fun tapByQuery(query: String): TapResult {
         val snapshot = service.captureSnapshot()
         val raw = snapshot.elements.map { it.toRawNode() }
-        val match = ScreenLogic.matchTapTarget(raw, query) ?: return false
-        val element = snapshot.elementById(match.id) ?: return false
-        return tapElement(element, raw)
+        val match = ScreenLogic.matchTapTarget(raw, query)
+            ?: return TapResult("NOT_FOUND", query)
+        if (match.occludedByKeyboard) {
+            return TapResult(
+                "OCCLUDED_BY_KEYBOARD",
+                "Target is behind the keyboard; scroll or close " +
+                    "the keyboard first."
+            )
+        }
+        return tapVerified(match, raw, snapshot)
+    }
+
+    private fun hashOf(snapshot: ScreenSnapshot): String =
+        ScrollLogic.contentHash(
+            snapshot.packageName,
+            snapshot.elements.map { it.toRawNode() }
+        )
+
+    /**
+     * Waits adaptively (up to 1.2 s) for the screen hash to change
+     * after a tap. True as soon as it changes.
+     */
+    private suspend fun waitHashChange(
+        beforeHash: String,
+        maxWaitMs: Long = TAP_VERIFY_WAIT_MS
+    ): Boolean {
+        var waited = 0L
+        while (waited < maxWaitMs) {
+            delay(TAP_VERIFY_POLL_MS)
+            waited += TAP_VERIFY_POLL_MS
+            if (hashOf(service.captureSnapshot()) != beforeHash) {
+                return true
+            }
+        }
+        return hashOf(service.captureSnapshot()) != beforeHash
+    }
+
+    /**
+     * Verified tap (v1.5.1 zero-guessing): ACTION_CLICK on the
+     * element/nearest clickable parent, adaptive hash check, then
+     * ONE dispatchGesture retry at exact bounds center (Chrome /
+     * WebView ACTION_CLICK often no-ops). Still unchanged ->
+     * NO_EFFECT_SCREEN_UNCHANGED, never claimed as success.
+     */
+    suspend fun tapVerified(
+        target: RawNode,
+        raw: List<RawNode>,
+        before: ScreenSnapshot
+    ): TapResult {
+        if (target.isPassword) {
+            return TapResult("BLOCKED", "password field")
+        }
+        if (target.occludedByKeyboard) {
+            return TapResult(
+                "OCCLUDED_BY_KEYBOARD",
+                "Target is behind the keyboard (keyboardTopNorm " +
+                    "in snapshot); do not tap through Gboard."
+            )
+        }
+        val beforeHash = hashOf(before)
+        cursorOverlayManager.moveTo(target.centerX, target.centerY)
+        cursorOverlayManager.showPulse(target.centerX, target.centerY)
+        delay(CURSOR_SETTLE_MS)
+        cursorOverlayManager.triggerRipple()
+        val ancestor = ScreenLogic.clickableAncestor(raw, target)
+        var clickReturned = false
+        if (ancestor != null) {
+            val node = findLiveNodeAt(
+                ancestor.centerX, ancestor.centerY
+            ) { it.isClickable }
+            if (node != null) {
+                clickReturned = runCatching {
+                    node.performAction(
+                        AccessibilityNodeInfo.ACTION_CLICK
+                    )
+                }.getOrDefault(false)
+                @Suppress("DEPRECATION")
+                runCatching { node.recycle() }
+            }
+        }
+        val changedAfterClick = clickReturned &&
+            waitHashChange(beforeHash)
+        when (ReliabilityLogic.tapVerifyStep(
+            clickReturned, changedAfterClick,
+            gestureRetried = false, hashChangedAfterGesture = false
+        )) {
+            "CLICK_OK_CHANGED" -> return TapResult(
+                "CLICK_OK_CHANGED", "ACTION_CLICK verified"
+            )
+        }
+        // Retry once with a real gesture at exact bounds center.
+        val path = Path().apply {
+            moveTo(target.centerX.toFloat(), target.centerY.toFloat())
+        }
+        val gestureDone = dispatchGesture(path, TAP_MS)
+        val changedAfterGesture = gestureDone &&
+            waitHashChange(beforeHash)
+        val status = ReliabilityLogic.tapVerifyStep(
+            clickReturned, changedAfterClick,
+            gestureRetried = true,
+            hashChangedAfterGesture = changedAfterGesture
+        )
+        return TapResult(
+            status,
+            if (status == ReliabilityLogic.NO_EFFECT) {
+                ReliabilityLogic.NO_EFFECT_GUIDANCE
+            } else {
+                "gesture retry verified"
+            }
+        )
     }
 
     /** Tap a snapshot element reliably (parent click -> gesture). */
@@ -269,8 +407,9 @@ class ActionExecutor(
         text: String,
         targetHint: String?,
         submit: Boolean,
-        index: Int? = null
-    ): Boolean {
+        index: Int? = null,
+        sendIntent: Boolean = false
+    ): TypeResult {
         val snapshot = service.captureSnapshot()
         val raw = snapshot.elements.map { it.toRawNode() }
         val indexed = AgentLogic.resolveIndexedOrQuery(
@@ -288,8 +427,16 @@ class ActionExecutor(
                 )
         } else {
             ScreenLogic.matchEditable(raw, targetHint)
-        } ?: return false
-        if (editable.isPassword) return false
+        } ?: return TypeResult(false, false, "no editable field")
+        if (editable.isPassword) {
+            return TypeResult(false, false, "password field")
+        }
+        if (editable.occludedByKeyboard && !editable.isFocused) {
+            return TypeResult(
+                false, false,
+                "input box is behind the keyboard"
+            )
+        }
         val element = snapshot.elementById(editable.id) ?: UiElement(
             id = editable.id, className = "EditText", text = "",
             contentDesc = "",
@@ -308,10 +455,12 @@ class ActionExecutor(
         }
         val node = findLiveNodeAt(element.centerX, element.centerY) {
             it.isEditable
-        } ?: return false
+        } ?: return TypeResult(false, false, "editable node vanished")
         var typed = false
         try {
-            if (node.isPassword) return false
+            if (node.isPassword) {
+                return TypeResult(false, false, "password field")
+            }
             node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(
@@ -338,12 +487,59 @@ class ActionExecutor(
             @Suppress("DEPRECATION")
             runCatching { node.recycle() }
         }
-        if (!typed) return false
-        if (submit) {
+        if (!typed) return TypeResult(false, false, "typing failed")
+        if (submit || sendIntent) {
             delay(SUBMIT_WAIT_MS)
-            return pressEnter(text)
+            val submitted = pressEnterOrSend(text, sendIntent)
+            return TypeResult(
+                typed = true,
+                submitted = submitted,
+                detail = if (submitted) {
+                    if (sendIntent) "sent/posted" else "submitted"
+                } else if (sendIntent) {
+                    "typed but Send/Post button not found or had " +
+                        "no effect; call see_screen() and " +
+                        "tap_coordinates on the send (paper-plane) " +
+                        "icon. Do NOT claim it was sent."
+                } else {
+                    "typed but submit had no effect"
+                }
+            )
         }
-        return true
+        return TypeResult(typed = true, submitted = false)
+    }
+
+    /**
+     * Submit after typing. With explicit send/post intent, first
+     * search ALL windows for a Send/Post/Comment button (YouTube
+     * paper-plane icon, often in a popup window above keyboard),
+     * single attempt + hash verification (never double-send),
+     * then IME_ENTER (API 30+), then generic submit button.
+     */
+    suspend fun pressEnterOrSend(
+        typedText: String = "",
+        sendIntent: Boolean = false
+    ): Boolean {
+        if (sendIntent) {
+            val before = service.captureSnapshot()
+            val raw = before.elements.map { it.toRawNode() }
+            val send = ReliabilityLogic.matchSendTarget(raw)
+            if (send != null) {
+                val beforeHash = hashOf(before)
+                val element = before.elementById(send.id)
+                val tapped = if (element != null) {
+                    tapElement(element, raw)
+                } else {
+                    false
+                }
+                if (tapped && waitHashChange(beforeHash)) {
+                    return true
+                }
+                // One attempt only: a second tap could double-post.
+                if (tapped) return false
+            }
+        }
+        return pressEnter(typedText)
     }
 
     /** Press Enter/Search: IME_ENTER (API 30+) -> button -> IME tap. */
@@ -504,10 +700,9 @@ class ActionExecutor(
                 "FOUND" -> {
                     var tapped = false
                     if (tap && match != null) {
-                        val element = snapshot.elementById(match.id)
-                        if (element != null) {
-                            tapped = tapElement(element, raw)
-                        }
+                        tapped = tapVerified(
+                            match, raw, snapshot
+                        ).succeeded
                     }
                     return Triple(true, tapped, scrolls)
                 }
@@ -525,63 +720,82 @@ class ActionExecutor(
     // ---- v1.5.0 indexed / coordinate / native control -------------
 
     /**
-     * Tap the exact indexed element from the last shown snapshot:
-     * ACTION_CLICK on it or nearest clickable parent, else gesture
-     * at the exact bounds center. Long-press variant included.
+     * Tap the exact indexed element from the last shown snapshot
+     * with pre-tap freshness + zero-guessing verification.
+     * Long-press keeps its own path (no hash retry: a long-press
+     * menu may legitimately look unchanged in the tree).
      */
     suspend fun tapIndexed(
         index: Int?,
         query: String?,
         longPress: Boolean = false
-    ): Boolean {
+    ): TapResult {
         val snapshot = service.captureSnapshot()
         val raw = snapshot.elements.map { it.toRawNode() }
-        val target = AgentLogic.resolveIndexedOrQuery(
+        val cached = AgentLogic.resolveIndexedOrQuery(
             service.indexedCache, raw, index, query
-        ) ?: return false
-        if (target.isPassword) return false
-        cursorOverlayManager.moveTo(target.centerX, target.centerY)
-        cursorOverlayManager.showPulse(target.centerX, target.centerY)
+        ) ?: return TapResult("NOT_FOUND", query ?: "[$index]")
+        if (cached.isPassword) {
+            return TapResult("BLOCKED", "password field")
+        }
+        // Pre-tap freshness: index targets must still exist on the
+        // fresh screen with the same label near the same bounds.
+        val fresh: RawNode = if (index != null && query.isNullOrBlank()) {
+            ReliabilityLogic.freshMatch(cached, raw)
+                ?: return TapResult(
+                    "STALE_SNAPSHOT",
+                    "Screen changed since that snapshot; use the " +
+                        "fresh elements in this result and tap the " +
+                        "new index."
+                )
+        } else {
+            raw.firstOrNull { it.id == cached.index }
+                ?: RawNode(
+                    id = cached.index,
+                    text = cached.label,
+                    isClickable = cached.isClickable,
+                    isEditable = cached.isEditable,
+                    isPassword = cached.isPassword,
+                    boundsLeft = cached.boundsLeft,
+                    boundsTop = cached.boundsTop,
+                    boundsRight = cached.boundsRight,
+                    boundsBottom = cached.boundsBottom
+                )
+        }
+        if (fresh.occludedByKeyboard) {
+            return TapResult(
+                "OCCLUDED_BY_KEYBOARD",
+                "Target is behind the keyboard; scroll or close " +
+                    "the keyboard first."
+            )
+        }
+        if (!longPress) {
+            return tapVerified(fresh, raw, snapshot)
+        }
+        cursorOverlayManager.moveTo(fresh.centerX, fresh.centerY)
+        cursorOverlayManager.showPulse(fresh.centerX, fresh.centerY)
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
-        if (!longPress) {
-            val rawMatch = raw.firstOrNull { it.id == target.index }
-            val ancestor = rawMatch?.let {
-                ScreenLogic.clickableAncestor(raw, it)
-            }
-            val clickX = ancestor?.centerX ?: target.centerX
-            val clickY = ancestor?.centerY ?: target.centerY
-            val node = findLiveNodeAt(clickX, clickY) { it.isClickable }
-            if (node != null) {
-                val clicked = runCatching {
-                    node.performAction(
-                        AccessibilityNodeInfo.ACTION_CLICK
-                    )
-                }.getOrDefault(false)
-                @Suppress("DEPRECATION")
-                runCatching { node.recycle() }
-                if (clicked) return true
-            }
-        } else {
-            val node = findLiveNodeAt(
-                target.centerX, target.centerY
-            ) { it.isLongClickable }
-            if (node != null) {
-                val pressed = runCatching {
-                    node.performAction(
-                        AccessibilityNodeInfo.ACTION_LONG_CLICK
-                    )
-                }.getOrDefault(false)
-                @Suppress("DEPRECATION")
-                runCatching { node.recycle() }
-                if (pressed) return true
-            }
+        val node = findLiveNodeAt(fresh.centerX, fresh.centerY) {
+            it.isLongClickable
+        }
+        if (node != null) {
+            val pressed = runCatching {
+                node.performAction(
+                    AccessibilityNodeInfo.ACTION_LONG_CLICK
+                )
+            }.getOrDefault(false)
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+            if (pressed) return TapResult("LONG_PRESS_OK")
         }
         val path = Path().apply {
-            moveTo(target.centerX.toFloat(), target.centerY.toFloat())
+            moveTo(fresh.centerX.toFloat(), fresh.centerY.toFloat())
         }
-        return dispatchGesture(
-            path, if (longPress) LONG_PRESS_MS else TAP_MS
+        val done = dispatchGesture(path, LONG_PRESS_MS)
+        return TapResult(
+            if (done) "LONG_PRESS_OK" else "FAILED",
+            "long-press gesture"
         )
     }
 
@@ -658,8 +872,20 @@ class ActionExecutor(
     private fun findLiveNode(
         predicate: (AccessibilityNodeInfo) -> Boolean
     ): AccessibilityNodeInfo? {
-        val root = service.rootInActiveWindow ?: return null
-        return searchNode(root, predicate, isRoot = true)
+        // Search every window (popup/comment dialogs included).
+        val roots = service.liveRoots()
+        try {
+            for ((_, root) in roots) {
+                searchNode(root, predicate, isRoot = true)
+                    ?.let { return it }
+            }
+            return null
+        } finally {
+            roots.forEach { (_, root) ->
+                @Suppress("DEPRECATION")
+                runCatching { root.recycle() }
+            }
+        }
     }
 
     private fun searchNode(
@@ -705,5 +931,7 @@ class ActionExecutor(
         private const val GESTURE_TIMEOUT_MS = 3000L
         private const val SWIPE_FRACTION = 0.6f
         private const val SETTLE_POLL_MS = 175L
+        private const val TAP_VERIFY_WAIT_MS = 1_200L
+        private const val TAP_VERIFY_POLL_MS = 150L
     }
 }

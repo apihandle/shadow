@@ -165,7 +165,10 @@ object LiveProtocol {
                     "Optional index of the input box from the " +
                         "latest snapshot (preferred)."),
                 Triple("submit", "BOOLEAN",
-                    "Press Enter/Search after typing. Default true.")
+                    "Press Enter/Search after typing. Default true."),
+                Triple("send", "BOOLEAN",
+                    "User explicitly said send/post karo: tap the " +
+                        "Send/Post/Comment button after typing.")
             ),
             required = listOf("text")
         ))
@@ -283,6 +286,74 @@ object LiveProtocol {
             "open_url",
             "Open a verified http/https URL in the browser.",
             mapOf("url" to "Full https:// URL.")
+        ))
+        add(typedDeclaration(
+            "toggle_mobile_data",
+            "Turn mobile data on/off via Quick Settings tile / " +
+                "Internet panel (Android 10+ blocks silent toggle). " +
+                "Verified by tile state before confirming.",
+            listOf(
+                Triple("enable", "BOOLEAN",
+                    "true = data on, false = data off.")
+            ),
+            required = listOf("enable")
+        ))
+        add(typedDeclaration(
+            "toggle_hotspot",
+            "Turn Wi-Fi hotspot on/off via Quick Settings tile / " +
+                "Tether settings. Verified by switch state.",
+            listOf(
+                Triple("enable", "BOOLEAN",
+                    "true = hotspot on, false = hotspot off.")
+            ),
+            required = listOf("enable")
+        ))
+        add(declaration(
+            "youtube_search",
+            "Fast-path: search YouTube directly via intent.",
+            mapOf("query" to "What to search on YouTube.")
+        ))
+        add(declaration(
+            "maps_navigate",
+            "Fast-path: start Google Maps navigation to a place.",
+            mapOf("destination" to "Place name or address.")
+        ))
+        add(typedDeclaration(
+            "prepare_call",
+            "Draft-only: open the dialer with the number filled. " +
+                "NEVER places the call; user taps call themselves.",
+            listOf(
+                Triple("number", "STRING", "Phone number.")
+            ),
+            required = listOf("number")
+        ))
+        add(typedDeclaration(
+            "prepare_sms",
+            "Draft-only: open SMS composer with number + message. " +
+                "NEVER sends; user taps send themselves.",
+            listOf(
+                Triple("number", "STRING", "Phone number."),
+                Triple("message", "STRING", "Message draft text.")
+            ),
+            required = listOf("number")
+        ))
+        add(typedDeclaration(
+            "prepare_whatsapp",
+            "Draft-only: open WhatsApp chat with prefilled message. " +
+                "NEVER sends; user taps send themselves.",
+            listOf(
+                Triple("number", "STRING",
+                    "Phone number with country code."),
+                Triple("message", "STRING", "Message draft text.")
+            ),
+            required = listOf("number")
+        ))
+        add(declaration(
+            "open_system_panel",
+            "Open a system panel directly: wifi, internet, " +
+                "volume, bluetooth, or battery.",
+            mapOf("panel" to "wifi | internet | volume | " +
+                "bluetooth | battery")
         ))
         add(typedDeclaration(
             "save_study_profile",
@@ -568,6 +639,35 @@ object LiveProtocol {
         "open_url" -> PlannedAction(
             AgentActionType.OPEN_APP, text = call.args["url"].orEmpty()
         )
+        "toggle_mobile_data" -> PlannedAction(
+            AgentActionType.WAIT, text = "toggle mobile data"
+        )
+        "toggle_hotspot" -> PlannedAction(
+            AgentActionType.WAIT, text = "toggle hotspot"
+        )
+        "youtube_search" -> PlannedAction(
+            AgentActionType.OPEN_APP,
+            text = "youtube " + call.args["query"].orEmpty()
+        )
+        "maps_navigate" -> PlannedAction(
+            AgentActionType.OPEN_APP,
+            text = "maps " + call.args["destination"].orEmpty()
+        )
+        // Draft-only: planned text avoids sending phrases; the
+        // intents themselves can never call/send.
+        "prepare_call" -> PlannedAction(
+            AgentActionType.WAIT, text = "prepare dial draft"
+        )
+        "prepare_sms" -> PlannedAction(
+            AgentActionType.WAIT, text = "prepare message draft"
+        )
+        "prepare_whatsapp" -> PlannedAction(
+            AgentActionType.WAIT, text = "prepare chat draft"
+        )
+        "open_system_panel" -> PlannedAction(
+            AgentActionType.OPEN_APP,
+            text = "settings panel " + call.args["panel"].orEmpty()
+        )
         // Local-only save: no screen action, WAIT keeps SafetyGate
         // in the loop without matching any blocked/confirm phrase.
         "save_study_profile" -> PlannedAction(
@@ -616,7 +716,10 @@ object LiveProtocol {
     /** Tools that work without the accessibility service. */
     val ACCESSIBILITY_OPTIONAL_TOOLS = setOf(
         "open_settings", "web_search", "save_study_profile",
-        "system_action", "set_alarm", "set_timer", "open_url"
+        "system_action", "set_alarm", "set_timer", "open_url",
+        "youtube_search", "maps_navigate", "prepare_call",
+        "prepare_sms", "prepare_whatsapp", "open_system_panel",
+        "toggle_mobile_data", "toggle_hotspot"
     )
 
     /** Parses one server text frame into zero or more events. */

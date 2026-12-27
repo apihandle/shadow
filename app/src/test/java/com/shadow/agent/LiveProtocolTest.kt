@@ -66,6 +66,10 @@ class LiveProtocolTest {
                 "see_screen", "tap_coordinates", "long_press",
                 "swipe_gesture", "system_action", "set_alarm",
                 "set_timer", "open_url",
+                "toggle_mobile_data", "toggle_hotspot",
+                "youtube_search", "maps_navigate",
+                "prepare_call", "prepare_sms",
+                "prepare_whatsapp", "open_system_panel",
                 "save_study_profile"
             ),
             names

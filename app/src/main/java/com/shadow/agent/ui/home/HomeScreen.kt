@@ -1176,6 +1176,14 @@ private fun ToolsContent(
         "set_timer" to "Timer lagao",
         "open_url" to "Link browser me kholo",
         "open_settings" to "Settings kholo",
+        "toggle_mobile_data" to "Mobile data on/off (verified)",
+        "toggle_hotspot" to "Hotspot on/off (verified)",
+        "youtube_search" to "YouTube par seedha search",
+        "maps_navigate" to "Maps navigation shuru karo",
+        "prepare_call" to "Call draft (khud call nahi karta)",
+        "prepare_sms" to "SMS draft (khud send nahi karta)",
+        "prepare_whatsapp" to "WhatsApp draft (khud send nahi)",
+        "open_system_panel" to "Wi-Fi/volume panel kholo",
         "save_study_profile" to "Study profile yaad rakho"
     )
     Column(

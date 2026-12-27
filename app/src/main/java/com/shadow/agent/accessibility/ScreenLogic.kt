@@ -31,7 +31,12 @@ data class RawNode(
     val boundsTop: Int = 0,
     val boundsRight: Int = 0,
     val boundsBottom: Int = 0,
-    val parentId: Int? = null
+    val parentId: Int? = null,
+    val isChecked: Boolean? = null,
+    val isEnabled: Boolean = true,
+    val stateDescription: String = "",
+    val occludedByKeyboard: Boolean = false,
+    val windowType: String = ""
 ) {
     val centerX: Int get() = (boundsLeft + boundsRight) / 2
     val centerY: Int get() = (boundsTop + boundsBottom) / 2
@@ -49,7 +54,8 @@ object ScreenLogic {
         "otp", "pin", "password", "passcode", "cvv", "verification code"
     )
     val SUBMIT_LABELS = listOf(
-        "search", "submit", "go", "send", "done", "next", "enter"
+        "search", "submit", "go", "send", "post", "comment",
+        "done", "next", "enter"
     )
 
     /** Redacts password/OTP values before anything reaches the model. */
@@ -80,48 +86,76 @@ object ScreenLogic {
     fun filterElements(
         nodes: List<RawNode>,
         cap: Int = MAX_ELEMENTS
-    ): List<RawNode> = nodes
-        .filter { node ->
+    ): List<RawNode> {
+        val eligible = nodes.filter { node ->
             node.isClickable || node.isEditable || node.isScrollable ||
                 node.isCheckable || node.hasLabel
+        }.map { redact(it) }
+        // Cap by priority so focused/editable/icon buttons (YouTube
+        // Send, comment box) survive on dense screens, then present
+        // in reading order with sequential indexes.
+        fun priority(node: RawNode): Int = when {
+            node.isFocused -> 0
+            node.isEditable -> 1
+            node.isClickable && node.hasLabel -> 2
+            node.isCheckable -> 3
+            node.isClickable -> 4
+            node.isScrollable -> 5
+            else -> 6
         }
-        .map { redact(it) }
-        .sortedWith(compareBy({ it.boundsTop }, { it.boundsLeft }))
-        .take(cap)
-        .mapIndexed { index, node -> node.copy(id = index + 1) }
+        return eligible
+            .sortedWith(
+                compareBy({ priority(it) }, { it.boundsTop },
+                    { it.boundsLeft })
+            )
+            .take(cap)
+            .sortedWith(compareBy({ it.boundsTop }, { it.boundsLeft }))
+            .mapIndexed { index, node -> node.copy(id = index + 1) }
+    }
+
+    /** One element as JSON; state fields always serialized. */
+    fun elementJson(node: RawNode) = buildJsonObject {
+        put("index", node.id)
+        put("id", node.id)
+        if (node.text.isNotBlank()) put("text", node.text)
+        put("contentDescription", node.contentDescription)
+        put("hintText", node.hintText)
+        if (node.viewId.isNotBlank()) put("viewId", node.viewId)
+        put("className", node.className)
+        put("isClickable", node.isClickable)
+        put("isEditable", node.isEditable)
+        put("isFocused", node.isFocused)
+        put("isChecked", node.isChecked?.let { JsonPrimitive(it) }
+            ?: JsonPrimitive(null as Boolean?))
+        put("isEnabled", node.isEnabled)
+        put("stateDescription", node.stateDescription)
+        if (node.occludedByKeyboard) {
+            put("occludedByKeyboard", true)
+        }
+        putJsonObject("bounds") {
+            put("left", node.boundsLeft)
+            put("top", node.boundsTop)
+            put("right", node.boundsRight)
+            put("bottom", node.boundsBottom)
+        }
+    }
 
     /** Compact JSON snapshot attached to tool responses. */
-    fun snapshotJson(packageName: String, nodes: List<RawNode>): String {
+    fun snapshotJson(
+        packageName: String,
+        nodes: List<RawNode>,
+        keyboardOpen: Boolean = false,
+        keyboardTopNorm: Int? = null,
+        isDismissiblePopup: Boolean = false
+    ): String {
         val elements = filterElements(nodes)
         return buildJsonObject {
             put("package", packageName)
+            put("keyboardOpen", keyboardOpen)
+            keyboardTopNorm?.let { put("keyboardTopNorm", it) }
+            if (isDismissiblePopup) put("isDismissiblePopup", true)
             putJsonArray("elements") {
-                elements.forEach { node ->
-                    add(buildJsonObject {
-                        put("index", node.id)
-                        put("id", node.id)
-                        if (node.text.isNotBlank()) put("text", node.text)
-                        if (node.contentDescription.isNotBlank()) {
-                            put("contentDescription", node.contentDescription)
-                        }
-                        if (node.hintText.isNotBlank()) {
-                            put("hint", node.hintText)
-                        }
-                        if (node.viewId.isNotBlank()) {
-                            put("viewId", node.viewId)
-                        }
-                        put("className", node.className)
-                        put("isClickable", node.isClickable)
-                        put("isEditable", node.isEditable)
-                        put("isFocused", node.isFocused)
-                        putJsonObject("bounds") {
-                            put("left", node.boundsLeft)
-                            put("top", node.boundsTop)
-                            put("right", node.boundsRight)
-                            put("bottom", node.boundsBottom)
-                        }
-                    })
-                }
+                elements.forEach { add(elementJson(it)) }
             }
         }.toString()
     }
@@ -305,7 +339,10 @@ object ScrollLogic {
     fun contentHash(packageName: String, nodes: List<RawNode>): String {
         val body = ScreenLogic.filterElements(nodes)
             .joinToString("|") {
-                "${it.text}#${it.contentDescription}#${it.boundsTop}"
+                "${it.text}#${it.contentDescription}#" +
+                    "${it.boundsTop}#${it.isChecked}#" +
+                    "${it.stateDescription}#${it.isFocused}#" +
+                    "${it.isEnabled}"
             }
         return packageName + ":" + body.hashCode().toString(16)
     }
