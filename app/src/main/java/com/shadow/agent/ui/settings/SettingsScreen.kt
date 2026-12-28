@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -288,7 +289,7 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(22.dp))
 
-            SectionCard("Appearance") {
+            SectionCard("Appearance & Accessibility") {
                 ChoiceRow(
                     label = "Light (Default)",
                     selected = (prefs?.appearanceMode
@@ -309,6 +310,122 @@ fun SettingsScreen(
                     scope.launch {
                         container.preferencesStore.setAppearanceMode(
                             AppearanceMode.DARK
+                        )
+                    }
+                }
+                // Material You dynamic color (v1.5.12): opt-in,
+                // API 31+ only; SafetyGate red/amber stay fixed.
+                Spacer(Modifier.height(14.dp))
+                if (com.shadow.agent.ui.theme.AdaptiveLogic
+                        .dynamicColorToggleVisible(
+                            Build.VERSION.SDK_INT
+                        )
+                ) {
+                    val hapticView = LocalView.current
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement =
+                            Arrangement.SpaceBetween,
+                        verticalAlignment =
+                            Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Material You Dynamic Color",
+                                color = ShadowTextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Wallpaper ke rang app me. " +
+                                    "Safety warnings ke laal/" +
+                                    "amber rang hamesha fixed " +
+                                    "rahenge.",
+                                color = ShadowTextSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
+                        Switch(
+                            checked = prefs
+                                ?.dynamicColorEnabled ?: false,
+                            onCheckedChange = { enabled ->
+                                com.shadow.agent.core
+                                    .NovaHapticsController
+                                    .toggle(hapticView, enabled)
+                                scope.launch {
+                                    container.preferencesStore
+                                        .setDynamicColorEnabled(
+                                            enabled
+                                        )
+                                }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor =
+                                    ShadowBackground,
+                                checkedTrackColor = ShadowAmber
+                            )
+                        )
+                    }
+                } else {
+                    Text(
+                        "Material You Dynamic Color Android 12+ " +
+                            "par milta hai; is phone par Nova " +
+                            "ka apna palette chalega.",
+                        color = ShadowTextSecondary,
+                        fontSize = 13.sp
+                    )
+                }
+                // Semantic haptics (v1.5.12): default ON, no
+                // VIBRATE permission, system Touch Feedback
+                // setting always honoured.
+                Spacer(Modifier.height(14.dp))
+                run {
+                    val hapticView = LocalView.current
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement =
+                            Arrangement.SpaceBetween,
+                        verticalAlignment =
+                            Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Tactile Haptic Feedback",
+                                color = ShadowTextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Mic start, confirmation, " +
+                                    "flashcard grade aur " +
+                                    "Emergency Stop par halka " +
+                                    "sa tactile signal.",
+                                color = ShadowTextSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
+                        Switch(
+                            checked = prefs?.hapticsEnabled
+                                ?: true,
+                            onCheckedChange = { enabled ->
+                                // Fire before persisting so
+                                // turning ON is felt at once;
+                                // turning OFF stays silent
+                                // after this one cue.
+                                com.shadow.agent.core
+                                    .NovaHapticsController
+                                    .enabled = true
+                                com.shadow.agent.core
+                                    .NovaHapticsController
+                                    .toggle(hapticView, enabled)
+                                scope.launch {
+                                    container.preferencesStore
+                                        .setHapticsEnabled(enabled)
+                                }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor =
+                                    ShadowBackground,
+                                checkedTrackColor = ShadowAmber
+                            )
                         )
                     }
                 }
@@ -1079,6 +1196,7 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(16.dp))
             SectionCard("Study Focus DND") {
+                val dndHapticView = LocalView.current
                 Text(
                     "Opt-in: Study Mode me sirf priority calls " +
                         "aur alarms bajenge (kabhi total " +
@@ -1119,6 +1237,9 @@ fun SettingsScreen(
                     Switch(
                         checked = prefs?.studyDndOptIn ?: false,
                         onCheckedChange = { enabled ->
+                            com.shadow.agent.core
+                                .NovaHapticsController
+                                .toggle(dndHapticView, enabled)
                             scope.launch {
                                 container.preferencesStore
                                     .setStudyDndOptIn(enabled)

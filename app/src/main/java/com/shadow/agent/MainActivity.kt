@@ -6,13 +6,22 @@ import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
@@ -91,9 +100,15 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         super.onResume()
         // Foreground host for BiometricPrompt (v1.5.6 Tier-2 gate).
         com.shadow.agent.security.BiometricGate.register(this)
+        // Semantic haptics (v1.5.12): decor view for view-less
+        // cues (Emergency Stop) while Nova is on screen.
+        com.shadow.agent.core.NovaHapticsController
+            .registerForegroundView(window.decorView)
     }
 
     override fun onPause() {
+        com.shadow.agent.core.NovaHapticsController
+            .clearForegroundView(window.decorView)
         com.shadow.agent.security.BiometricGate.unregister(this)
         super.onPause()
     }
@@ -119,7 +134,26 @@ private fun ShadowRoot(container: AppContainer) {
         else -> preferences?.appearanceMode ?: ThemeLogic.DEFAULT
     }
 
-    ShadowTheme(appearance = appearance) {
+    // Rail navigation helpers (v1.5.12): leaving Study restores
+    // normal mode + prior DND filter, exactly like predictive
+    // back; entering Study/Settings just switches the route.
+    fun goHome() {
+        val client = container.geminiLiveClient
+        if (client.isStudyMode) {
+            client.reconnectWithMode(
+                false, client.currentStudyProfile
+            )
+            container.applicationScope.launch {
+                container.studyDndManager.disable()
+            }
+        }
+        screen = RootScreen.HOME
+    }
+
+    ShadowTheme(
+        appearance = appearance,
+        dynamicColor = preferences?.dynamicColorEnabled ?: false
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -129,6 +163,66 @@ private fun ShadowRoot(container: AppContainer) {
                 // already covers status/nav bars.
                 .novaEdgeToEdgePadding()
         ) {
+          BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            // Adaptive layout (v1.5.12): NavigationRail on
+            // medium/expanded width (tablet/foldable), compact
+            // split-screen height collapses non-essential
+            // banners so Mic Orb + chat / Study PDF stay
+            // prioritised beside YouTube or a PDF viewer.
+            val showRail = com.shadow.agent.ui.theme
+                .AdaptiveLogic.useNavigationRail(
+                    maxWidth.value.toInt()
+                ) && screen != RootScreen.SPLASH &&
+                screen != RootScreen.ONBOARDING
+            val compactHeight = com.shadow.agent.ui.theme
+                .AdaptiveLogic.isCompactSplitScreen(
+                    maxHeight.value.toInt()
+                )
+            Row(modifier = Modifier.fillMaxSize()) {
+              if (showRail) {
+                val palette = LocalShadowPalette.current
+                NavigationRail(
+                    containerColor = palette.card,
+                    contentColor = palette.textPrimary
+                ) {
+                    NavigationRailItem(
+                        selected = screen == RootScreen.HOME,
+                        onClick = { goHome() },
+                        icon = {
+                            Icon(
+                                Icons.Filled.Home,
+                                contentDescription = "Home"
+                            )
+                        },
+                        label = { Text("Home") }
+                    )
+                    NavigationRailItem(
+                        selected = screen == RootScreen.STUDY,
+                        onClick = { screen = RootScreen.STUDY },
+                        icon = {
+                            Icon(
+                                Icons.Filled.School,
+                                contentDescription = "Study"
+                            )
+                        },
+                        label = { Text("Study") }
+                    )
+                    NavigationRailItem(
+                        selected = screen == RootScreen.SETTINGS,
+                        onClick = {
+                            screen = RootScreen.SETTINGS
+                        },
+                        icon = {
+                            Icon(
+                                Icons.Filled.Settings,
+                                contentDescription = "Settings"
+                            )
+                        },
+                        label = { Text("Settings") }
+                    )
+                }
+              }
+              Box(modifier = Modifier.weight(1f).fillMaxSize()) {
             // Predictive back (v1.5.9): sub-screens return Home
             // with the Android 14+ gesture preview; API 26-33
             // falls back to a normal back press. Study exit also
@@ -206,8 +300,13 @@ private fun ShadowRoot(container: AppContainer) {
             // screen recording is visible, and thermal
             // lightweight mode (v1.5.11) while the phone is
             // warm. Neither blocks the screen underneath.
+            // Compact split-screen height (v1.5.12): thermal
+            // banner collapses away; the privacy recording
+            // banner always stays.
+            val visibleThermal =
+                if (compactHeight) null else thermalBanner
             if (screen != RootScreen.SPLASH &&
-                (recordingVisible || thermalBanner != null)
+                (recordingVisible || visibleThermal != null)
             ) {
                 val palette = LocalShadowPalette.current
                 Column(
@@ -236,7 +335,7 @@ private fun ShadowRoot(container: AppContainer) {
                             )
                         }
                     }
-                    if (thermalBanner != null) {
+                    if (visibleThermal != null) {
                         if (recordingVisible) {
                             Spacer(Modifier.height(8.dp))
                         }
@@ -251,7 +350,7 @@ private fun ShadowRoot(container: AppContainer) {
                                 )
                         ) {
                             Text(
-                                thermalBanner,
+                                visibleThermal,
                                 color = palette.onAccent,
                                 fontSize = 13.sp
                             )
@@ -259,6 +358,9 @@ private fun ShadowRoot(container: AppContainer) {
                     }
                 }
             }
+              }
+            }
+          }
         }
     }
 }

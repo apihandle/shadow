@@ -203,6 +203,15 @@
         </activity>
 
         <!--
+            Pomodoro notification Stop action (v1.5.12).
+            Not exported: only Nova's own PendingIntent fires it.
+            No WAKE_LOCK / VIBRATE permission anywhere in Nova.
+        -->
+        <receiver
+            android:name=".study.PomodoroStopReceiver"
+            android:exported="false" />
+
+        <!--
             Default digital assistant registration (v1.5.3).
             OS-triggered only; BIND_VOICE_INTERACTION restricts
             binding to the system.

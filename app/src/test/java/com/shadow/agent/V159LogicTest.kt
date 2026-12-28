@@ -398,11 +398,11 @@ class V159LogicTest {
     // ---- Tool set -------------------------------------------------
 
     @Test
-    fun `43 tools including study dnd mapped`() {
+    fun `44 tools including study dnd mapped`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(43, names.size)
+        assertEquals(44, names.size)
         assertTrue("set_study_dnd" in names)
         assertTrue(
             LiveProtocol.plannedActionFor(

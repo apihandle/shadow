@@ -143,6 +143,10 @@ class ConfirmationOverlay(context: Context) {
             width = (appContext.resources.displayMetrics.widthPixels * 0.86f).toInt()
         }
         windowManager.addView(card, layoutParams)
+        // Tier-2 prompt cue (v1.5.12): permission-free semantic
+        // haptic so the user notices the confirmation card.
+        com.shadow.agent.core.NovaHapticsController
+            .tier2Prompt(card)
         cardView = card
     }
 

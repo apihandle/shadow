@@ -51,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -616,6 +617,14 @@ fun StudyScreen(
                     }
                 }
 
+                // Study Pomodoro (v1.5.12): zero-WakeLock
+                // focus timer above flashcards/PDF.
+                Spacer(Modifier.height(16.dp))
+                PomodoroSection(
+                    container = container,
+                    palette = palette
+                )
+
                 Spacer(Modifier.height(16.dp))
                 FlashcardsSection(
                     palette = palette,
@@ -993,6 +1002,7 @@ private fun FlashcardsSection(
     ttsProvider: () -> com.shadow.agent.tts.NovaOfflineTtsEngine
 ) {
     val context = LocalContext.current
+    val hapticView = LocalView.current
     val store = remember(context) {
         FlashcardStore(context.applicationContext)
     }
@@ -1127,6 +1137,11 @@ private fun FlashcardsSection(
                                     .clip(CircleShape)
                                     .background(palette.accent)
                                     .clickable {
+                                        com.shadow.agent.core
+                                            .NovaHapticsController
+                                            .flashcardGrade(
+                                                hapticView, grade
+                                            )
                                         store.grade(current.id, grade)
                                         flippedId = null
                                         cards = store.loadAll()

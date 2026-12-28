@@ -67,6 +67,12 @@ class ShadowApplication : Application() {
             container.stopOfflineTtsIfCreated()
             // Offline STT push-to-talk aborts too (v1.5.11).
             container.stopOfflineSttIfCreated()
+            // Pomodoro stops + DND restores too (v1.5.12), with
+            // an eyes-free reject haptic cue when Nova is on
+            // screen (no VIBRATE permission involved).
+            container.stopPomodoroIfCreated()
+            com.shadow.agent.core.NovaHapticsController
+                .emergencyStop()
             container.geminiLiveClient.disconnect()
         }
     }
@@ -248,6 +254,9 @@ class AppContainer(application: ShadowApplication) {
                 biometricLockEnabled = prefs.biometricLockEnabled
                 audioPreProcessingEnabled =
                     prefs.audioPreProcessingEnabled
+                // Semantic haptics toggle mirror (v1.5.12).
+                com.shadow.agent.core.NovaHapticsController
+                    .enabled = prefs.hapticsEnabled
                 // Per-app language (v1.5.8): keep Live reply
                 // language in sync with the persisted choice.
                 currentLanguage = prefs.novaLanguage
@@ -301,6 +310,128 @@ class AppContainer(application: ShadowApplication) {
             .resultText(outcome)
     }
 
+    /**
+     * Study Pomodoro (v1.5.12): monotonic elapsedRealtime timer,
+     * one OS chronometer notification per phase, no WAKE_LOCK.
+     * Focus start optionally enables Study DND (only when the
+     * user opted in AND policy access is already granted —
+     * never pops Settings); focus/break completion speaks an
+     * offline TTS cue; stop/complete restores the exact prior
+     * DND filter only if Pomodoro itself enabled it.
+     */
+    @Volatile
+    private var pomodoroEnabledDnd: Boolean = false
+
+    private val pomodoroDelegate = lazy {
+        com.shadow.agent.study.NovaPomodoroController(
+            scope = applicationScope,
+            notifier = com.shadow.agent.study
+                .AndroidPomodoroNotifier(appContext),
+            onEvent = { event -> onPomodoroEvent(event) }
+        )
+    }
+    val pomodoroController:
+        com.shadow.agent.study.NovaPomodoroController
+        by pomodoroDelegate
+
+    /** Kill-switch stop without creating the controller. */
+    fun stopPomodoroIfCreated() {
+        if (pomodoroDelegate.isInitialized()) {
+            pomodoroController.stop()
+        }
+    }
+
+    private fun onPomodoroEvent(
+        event: com.shadow.agent.study
+            .NovaPomodoroController.Event
+    ) {
+        when (event) {
+            com.shadow.agent.study.NovaPomodoroController
+                .Event.FOCUS_STARTED -> applicationScope.launch {
+                val prefs = preferencesStore.preferences.first()
+                if (prefs.studyDndOptIn &&
+                    studyDndManager.enable() ==
+                    com.shadow.agent.focus.StudyDndManager
+                        .Outcome.ENABLED
+                ) {
+                    pomodoroEnabledDnd = true
+                }
+            }
+            com.shadow.agent.study.NovaPomodoroController
+                .Event.FOCUS_COMPLETED ->
+                offlineTts.speak(
+                    "Focus complete. Ab break lo, " +
+                        "aankhein rest karo.",
+                    flush = true
+                )
+            com.shadow.agent.study.NovaPomodoroController
+                .Event.BREAK_COMPLETED -> {
+                offlineTts.speak(
+                    "Break khatam. Padhai phir shuru karo.",
+                    flush = true
+                )
+                restorePomodoroDnd()
+            }
+            com.shadow.agent.study.NovaPomodoroController
+                .Event.STOPPED -> restorePomodoroDnd()
+            com.shadow.agent.study.NovaPomodoroController
+                .Event.BREAK_STARTED -> Unit
+        }
+    }
+
+    private fun restorePomodoroDnd() {
+        if (!pomodoroEnabledDnd) return
+        pomodoroEnabledDnd = false
+        applicationScope.launch { studyDndManager.disable() }
+    }
+
+    /**
+     * pomodoro_timer tool / local command entry (v1.5.12):
+     * start|stop|status with clamped custom minutes.
+     */
+    fun pomodoroCommand(
+        action: String,
+        focusMinutes: Int?,
+        breakMinutes: Int?
+    ): String {
+        val controller = pomodoroController
+        return when (action.lowercase()) {
+            "stop", "band", "roko" -> {
+                controller.stop()
+                "Pomodoro band kar diya."
+            }
+            "status", "check" -> {
+                val s = controller.state.value
+                if (s.phase == com.shadow.agent.study
+                        .PomodoroLogic.Phase.IDLE
+                ) {
+                    "Abhi koi Pomodoro nahi chal raha."
+                } else {
+                    com.shadow.agent.study.PomodoroLogic
+                        .phaseLabel(s.phase) + " — " +
+                        com.shadow.agent.study.PomodoroLogic
+                            .formatRemaining(
+                                controller.remainingMs()
+                            ) + " bacha hai."
+                }
+            }
+            else -> {
+                val focus = focusMinutes
+                    ?: com.shadow.agent.study.PomodoroLogic
+                        .DEFAULT_FOCUS_MINUTES
+                val brk = breakMinutes
+                    ?: if (focus >= 50) 10 else 5
+                controller.start(focus, brk)
+                "Pomodoro shuru — " +
+                    com.shadow.agent.study.PomodoroLogic
+                        .clampFocus(focus) +
+                    " minute focus, phir " +
+                    com.shadow.agent.study.PomodoroLogic
+                        .clampBreak(brk) + " minute break."
+            }
+        }
+    }
+
     /** Bluetooth earbuds routing for Live sessions (v1.5.5). */
     val audioRouter: NovaAudioRouter by lazy {
         NovaAudioRouter(appContext) { audioEngine.releaseDucking() }
@@ -329,6 +460,9 @@ class AppContainer(application: ShadowApplication) {
                 applyLanguage(language)
             },
             onStudyDnd = { enable -> setStudyDnd(enable) },
+            onPomodoro = { action, focus, brk ->
+                pomodoroCommand(action, focus, brk)
+            },
             thermalPolicy = { thermalGuard.policy }
         )
     }

@@ -78,7 +78,8 @@ class LiveProtocolTest {
                 "save_study_flashcard", "start_revision_quiz",
                 "extract_text_from_image",
                 "scan_qr_code", "set_nova_language",
-                "set_study_dnd", "get_focus_stats"
+                "set_study_dnd", "pomodoro_timer",
+                "get_focus_stats"
             ),
             names
         )

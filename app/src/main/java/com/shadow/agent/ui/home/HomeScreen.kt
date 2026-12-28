@@ -119,6 +119,8 @@ fun HomeScreen(
     onOpenStudy: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val hapticView =
+        androidx.compose.ui.platform.LocalView.current
     val palette = LocalShadowPalette.current
     val client = container.geminiLiveClient
     val connection by client.connectionState.collectAsState()
@@ -200,6 +202,15 @@ fun HomeScreen(
     ) == PackageManager.PERMISSION_GRANTED
 
     fun toggleVoice() {
+        // Mic Orb cue (v1.5.12): confirm on start, toggle-off
+        // feel on stop; permission-free semantic haptics.
+        if (micActive || sttListening) {
+            com.shadow.agent.core.NovaHapticsController
+                .toggle(hapticView, on = false)
+        } else {
+            com.shadow.agent.core.NovaHapticsController
+                .micStart(hapticView)
+        }
         // Offline push-to-talk (v1.5.11): tap again cancels.
         // No API key needed for local commands, so this path
         // runs before the key prompt when offline.
@@ -1248,7 +1259,8 @@ private fun ToolsContent(
         "get_focus_stats" to "Aaj ka screen time / focus",
         "scan_qr_code" to "QR scan karo (bina camera permission)",
         "set_nova_language" to "Language badlo (Hinglish/Hindi/English)",
-        "set_study_dnd" to "Study Focus DND on/off (priority only)"
+        "set_study_dnd" to "Study Focus DND on/off (priority only)",
+        "pomodoro_timer" to "Study Pomodoro focus timer (25/5, 50/10)"
     )
     Column(
         modifier = Modifier

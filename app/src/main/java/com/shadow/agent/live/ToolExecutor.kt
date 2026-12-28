@@ -90,6 +90,14 @@ class ToolExecutor(
     private val onStudyDnd: suspend (Boolean) -> String =
         { "Study Focus DND abhi available nahi hai." },
     /**
+     * Study Pomodoro (v1.5.12): action start|stop|status with
+     * optional custom focus/break minutes. Wired by the
+     * container to NovaPomodoroController (+ DND/TTS hooks).
+     */
+    private val onPomodoro:
+        (String, Int?, Int?) -> String =
+        { _, _, _ -> "Pomodoro abhi available nahi hai." },
+    /**
      * Thermal policy (v1.5.11): screenshot cooldown doubles
      * under moderate+ heat; vision cap is applied in the
      * accessibility service / camera sheet.
@@ -269,6 +277,17 @@ class ToolExecutor(
         // v1.5.9: Study Focus DND, local, no accessibility.
         if (call.name == "set_study_dnd") {
             return setStudyDnd(call)
+        }
+        // v1.5.12: Study Pomodoro, local, no accessibility.
+        if (call.name == "pomodoro_timer") {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                onPomodoro(
+                    call.args["action"] ?: "start",
+                    call.args["focusMinutes"]?.toIntOrNull(),
+                    call.args["breakMinutes"]?.toIntOrNull()
+                )
+            )
         }
         // Tier-2 biometric gate (v1.5.6): when the opt-in lock is
         // on, a confirmed Tier-2 action (notification reply,
@@ -2017,6 +2036,7 @@ class ToolExecutor(
         "scan_qr_code" -> "scanned QR code"
         "set_nova_language" -> "changed language"
         "set_study_dnd" -> "toggled study focus DND"
+        "pomodoro_timer" -> "ran the study pomodoro"
         "see_screen" -> "looked at the screen"
         "tap_coordinates" -> "tapped coordinates"
         "long_press" -> "long-pressed the element"
@@ -2067,7 +2087,9 @@ private val UNGUARDED_TOOLS = setOf(
     // v1.5.7 read-only tools: no step-budget cost.
     "extract_text_from_image", "get_focus_stats",
     // v1.5.8: QR explain/confirm + local language switch.
-    "scan_qr_code", "set_nova_language", "set_study_dnd"
+    "scan_qr_code", "set_nova_language", "set_study_dnd",
+    // v1.5.12 local study timer: no step-budget cost.
+    "pomodoro_timer"
 )
 
 /** Screen-changing tools watched by the stuck-loop detector. */

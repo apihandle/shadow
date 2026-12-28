@@ -278,6 +278,11 @@ object StudyPrompt {
             "priority-only (alarms/priority calls still " +
             "ring) and restores the prior filter on off; " +
             "report the tool result honestly. " +
+            "POMODORO (v1.5.12): '25 minute pomodoro shuru " +
+            "karo', 'pomodoro band karo', 'pomodoro kitna " +
+            "bacha' -> pomodoro_timer start/stop/status " +
+            "(25/5, 50/10 or custom minutes). Offline " +
+            "timer; report its result honestly. " +
             "CAMERA: you cannot open the camera yourself; if " +
             "the user wants a textbook/notebook photo solved, " +
             "tell them to tap the Camera lens button " +

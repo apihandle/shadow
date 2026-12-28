@@ -46,7 +46,17 @@ data class ShadowPreferences(
      * Mode sets INTERRUPTION_FILTER_PRIORITY and exiting restores
      * the exact prior filter. OFF by default.
      */
-    val studyDndOptIn: Boolean = false
+    val studyDndOptIn: Boolean = false,
+    /**
+     * Material You dynamic color opt-in (v1.5.12). OFF by default
+     * (Dark Shadow brand palette); only honoured on API 31+.
+     */
+    val dynamicColorEnabled: Boolean = false,
+    /**
+     * Semantic haptic feedback (v1.5.12). Default ON; permission-
+     * free performHapticFeedback cues, system setting honoured.
+     */
+    val hapticsEnabled: Boolean = true
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -76,7 +86,10 @@ class PreferencesStore(
             ),
             audioPreProcessingEnabled =
                 stored[KEY_AUDIO_PREPROCESSING] ?: true,
-            studyDndOptIn = stored[KEY_STUDY_DND_OPT_IN] ?: false
+            studyDndOptIn = stored[KEY_STUDY_DND_OPT_IN] ?: false,
+            dynamicColorEnabled =
+                stored[KEY_DYNAMIC_COLOR] ?: false,
+            hapticsEnabled = stored[KEY_HAPTICS] ?: true
         )
     }
 
@@ -132,6 +145,14 @@ class PreferencesStore(
 
     suspend fun setStudyDndOptIn(enabled: Boolean) {
         dataStore.edit { it[KEY_STUDY_DND_OPT_IN] = enabled }
+    }
+
+    suspend fun setDynamicColorEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_DYNAMIC_COLOR] = enabled }
+    }
+
+    suspend fun setHapticsEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_HAPTICS] = enabled }
     }
 
     // ---- Study DND snapshot (v1.5.9) ------------------------------
@@ -192,5 +213,9 @@ class PreferencesStore(
             booleanPreferencesKey("study_dnd_opt_in")
         private val KEY_PRIOR_DND_FILTER =
             intPreferencesKey("nova_prior_dnd_filter")
+        private val KEY_DYNAMIC_COLOR =
+            booleanPreferencesKey("nova_dynamic_color")
+        private val KEY_HAPTICS =
+            booleanPreferencesKey("nova_haptics_enabled")
     }
 }

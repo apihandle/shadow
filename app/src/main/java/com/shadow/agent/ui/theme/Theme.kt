@@ -11,10 +11,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.os.Build
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -24,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
@@ -47,7 +52,14 @@ data class ShadowPalette(
     val onAccent: Color,
     val aura: Color,
     val ring: Color,
-    val border: Color
+    val border: Color,
+    /**
+     * SafetyGate semantic colors (v1.5.12): fixed high-contrast
+     * red/amber in EVERY palette, including Material You dynamic
+     * color — wallpaper palettes must never wash out a warning.
+     */
+    val safetyError: Color = ShadowDangerRed,
+    val safetyWarn: Color = ShadowWarnAmber
 )
 
 /** Light: #EDF4FF -> #DCE8FC gradient, white cards, navy text. */
@@ -128,20 +140,72 @@ private val NovaLightColorScheme = lightColorScheme(
     onError = Color.White
 )
 
+/**
+ * Dynamic scheme with SafetyGate semantic colors pinned back to
+ * the fixed brand red (v1.5.12): surfaces/containers follow the
+ * wallpaper, error/warning never does.
+ */
+fun withFixedSafetyColors(scheme: ColorScheme): ColorScheme =
+    scheme.copy(
+        error = ShadowDangerRed,
+        onError = Color.White,
+        errorContainer = Color(0xFF7F1D1D),
+        onErrorContainer = Color.White
+    )
+
+/** ShadowPalette derived from a Material You dynamic scheme. */
+fun dynamicPalette(
+    scheme: ColorScheme,
+    isDark: Boolean
+): ShadowPalette = ShadowPalette(
+    isDark = isDark,
+    backgroundStart = scheme.background,
+    backgroundEnd = scheme.surfaceContainerLow,
+    card = scheme.surfaceContainerLow,
+    surfaceRaised = scheme.surfaceContainerHigh,
+    dock = scheme.surfaceContainer,
+    input = scheme.surfaceContainerLow,
+    textPrimary = scheme.onBackground,
+    textSecondary = scheme.onSurfaceVariant,
+    accent = scheme.primary,
+    accentDeep = scheme.primary,
+    onAccent = scheme.onPrimary,
+    aura = scheme.tertiaryContainer,
+    ring = scheme.tertiary,
+    border = scheme.outlineVariant
+    // safetyError/safetyWarn keep their fixed defaults.
+)
+
 @Composable
 fun ShadowTheme(
     appearance: AppearanceMode = ThemeLogic.DEFAULT,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
+    val context = LocalContext.current
+    val dark = ThemeLogic.isDark(appearance)
+    // Material You (v1.5.12): opt-in + API 31+ only; API 26-30 and
+    // opt-out fall back to the fixed Dark Shadow palette.
+    val useDynamic = AdaptiveLogic.dynamicColorAllowed(
+        Build.VERSION.SDK_INT, dynamicColor
+    )
+    val scheme = when {
+        useDynamic && dark ->
+            withFixedSafetyColors(dynamicDarkColorScheme(context))
+        useDynamic ->
+            withFixedSafetyColors(dynamicLightColorScheme(context))
+        dark -> ShadowDarkColorScheme
+        else -> NovaLightColorScheme
+    }
     CompositionLocalProvider(
-        LocalShadowPalette provides paletteFor(appearance)
+        LocalShadowPalette provides if (useDynamic) {
+            dynamicPalette(scheme, dark)
+        } else {
+            paletteFor(appearance)
+        }
     ) {
         MaterialTheme(
-            colorScheme = if (ThemeLogic.isDark(appearance)) {
-                ShadowDarkColorScheme
-            } else {
-                NovaLightColorScheme
-            },
+            colorScheme = scheme,
             typography = ShadowTypography,
             content = content
         )

@@ -557,6 +557,27 @@ object LiveProtocol {
             ),
             required = listOf("enable")
         ))
+        add(typedDeclaration(
+            "pomodoro_timer",
+            "Study Pomodoro focus timer (25/5, 50/10 or " +
+                "custom minutes), fully offline with an OS " +
+                "countdown notification and offline break " +
+                "announcement. Use when the user says " +
+                "'25 minute pomodoro shuru karo', 'pomodoro " +
+                "band karo' or 'pomodoro kitna bacha'. " +
+                "action=start|stop|status; focusMinutes/" +
+                "breakMinutes optional (defaults 25/5, or " +
+                "10 break when focus >= 50).",
+            listOf(
+                Triple("action", "STRING",
+                    "start (default) | stop | status."),
+                Triple("focusMinutes", "INTEGER",
+                    "Focus minutes 1-180, default 25."),
+                Triple("breakMinutes", "INTEGER",
+                    "Break minutes 1-60, default 5 or 10.")
+            ),
+            required = emptyList()
+        ))
         add(declaration(
             "get_focus_stats",
             "Today's top foreground apps and screen time " +
@@ -923,6 +944,9 @@ object LiveProtocol {
         "set_study_dnd" -> PlannedAction(
             AgentActionType.WAIT, text = "set study focus dnd"
         )
+        "pomodoro_timer" -> PlannedAction(
+            AgentActionType.WAIT, text = "study pomodoro timer"
+        )
         else -> null
     }
 
@@ -977,7 +1001,8 @@ object LiveProtocol {
         // OCR camera/shared and focus stats need no
         // accessibility; screen OCR checks inside the executor.
         "extract_text_from_image", "get_focus_stats",
-        "scan_qr_code", "set_nova_language", "set_study_dnd"
+        "scan_qr_code", "set_nova_language", "set_study_dnd",
+        "pomodoro_timer"
     )
 
     /** Parses one server text frame into zero or more events. */

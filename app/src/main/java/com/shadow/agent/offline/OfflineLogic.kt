@@ -43,6 +43,7 @@ object LocalCommandRouter {
         if (text.isEmpty() || text.length > 80) return null
         val words = text.split(' ')
 
+        pomodoro(text, words)?.let { return it }
         studyDnd(text, words)?.let { return it }
         flashlight(text, words)?.let { return it }
         volume(text, words)?.let { return it }
@@ -56,7 +57,7 @@ object LocalCommandRouter {
 
     /** Lowercase, punctuation stripped, whitespace collapsed. */
     fun normalize(raw: String): String = raw.lowercase()
-        .replace(Regex("[^a-z0-9: ]"), " ")
+        .replace(Regex("[^a-z0-9:/ ]"), " ")
         .replace(Regex("\\s+"), " ")
         .trim()
 
@@ -89,6 +90,55 @@ object LocalCommandRouter {
         return LocalCommand(
             "set_study_dnd",
             mapOf("enable" to enable.toString())
+        )
+    }
+
+    // "25 minute pomodoro shuru karo", "pomodoro band karo",
+    // "50/10 pomodoro", "pomodoro kitna bacha". Zero-quota local
+    // study timer (v1.5.12); checked before the generic timer.
+    private val pomodoroMinutes = Regex(
+        """\b(\d{1,3})\s*(?:minute|minutes|min)\b"""
+    )
+    private val pomodoroPair = Regex(
+        """\b(\d{1,3})\s*/\s*(\d{1,3})\b"""
+    )
+
+    private fun pomodoro(
+        text: String,
+        words: List<String>
+    ): LocalCommand? {
+        if (!text.contains("pomodoro")) return null
+        if (words.any {
+                it in setOf("band", "stop", "roko", "rok")
+            }
+        ) {
+            return LocalCommand(
+                "pomodoro_timer", mapOf("action" to "stop")
+            )
+        }
+        if (text.contains("kitna") || text.contains("bacha") ||
+            text.contains("status")
+        ) {
+            return LocalCommand(
+                "pomodoro_timer", mapOf("action" to "status")
+            )
+        }
+        val pair = pomodoroPair.find(text)
+        val minutes = pomodoroMinutes.findAll(text)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .toList()
+        val focus = pair?.groupValues?.get(1)?.toIntOrNull()
+            ?: minutes.getOrNull(0) ?: 25
+        val brk = pair?.groupValues?.get(2)?.toIntOrNull()
+            ?: minutes.getOrNull(1)
+            ?: if (focus >= 50) 10 else 5
+        return LocalCommand(
+            "pomodoro_timer",
+            mapOf(
+                "action" to "start",
+                "focusMinutes" to focus.toString(),
+                "breakMinutes" to brk.toString()
+            )
         )
     }
 

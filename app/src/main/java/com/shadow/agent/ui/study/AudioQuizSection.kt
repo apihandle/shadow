@@ -63,6 +63,8 @@ fun AudioFlashcardQuiz(
     onCardsChanged: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val hapticView =
+        androidx.compose.ui.platform.LocalView.current
     var engine by remember { mutableStateOf<NovaOfflineTtsEngine?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     var pauseMs by remember {
@@ -77,6 +79,10 @@ fun AudioFlashcardQuiz(
     }
 
     val running = job?.isActive == true
+
+    // Screen-awake while the hands-free quiz runs (v1.5.12,
+    // route-scoped FLAG_KEEP_SCREEN_ON, no WAKE_LOCK).
+    KeepScreenOnEffect(enabled = running)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -279,6 +285,17 @@ fun AudioFlashcardQuiz(
                                 .clip(RoundedCornerShape(50))
                                 .background(palette.accent)
                                 .clickable {
+                                    if (rating ==
+                                        AudioQuizLogic.Rating.HARD
+                                    ) {
+                                        com.shadow.agent.core
+                                            .NovaHapticsController
+                                            .reject(hapticView)
+                                    } else {
+                                        com.shadow.agent.core
+                                            .NovaHapticsController
+                                            .confirm(hapticView)
+                                    }
                                     ratingWaiter?.complete(
                                         AudioQuizLogic
                                             .qualityFor(rating)

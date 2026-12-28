@@ -69,6 +69,10 @@ fun PdfStudySection(
     var sending by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
 
+    // Screen-awake while a Study PDF page is open (v1.5.12,
+    // route-scoped FLAG_KEEP_SCREEN_ON, no WAKE_LOCK).
+    KeepScreenOnEffect(enabled = reader != null)
+
     fun closeReader() {
         displayBitmap?.recycle()
         displayBitmap = null

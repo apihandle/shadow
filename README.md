@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.11 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.12 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -186,3 +186,21 @@ RAM-only SAF Study PDF page reader (one page mutex, API35 text/OCR/vision fallba
 ## v1.5.11 — Offline STT, thermal/memory throttler & study notes exporter
 
 On-device offline speech-to-text (API 31+ createOnDeviceSpeechRecognizer, API 26-30 EXTRA_PREFER_OFFLINE; single-utterance push-to-talk only when offline/disconnected, transcript -> LocalCommandRouter -> offline TTS, graceful text fallback when no offline language pack), event-driven thermal/memory adaptive throttler (PowerManager thermal listener API 29+ + onTrimMemory, zero polling: moderate caps vision at 480px, doubles screenshot cooldown, pauses wake word; severe unbinds CameraX, torch off, text-first Study, non-blocking banner; trim flushes RAM caches and trims study notes), and zero-bloat Study Session Notes exporter (RAM ring buffer max 50 turns / <120 KB, Markdown via SAF CreateDocument + Share, SafetyGate secret redaction before export, Clear Session purge).
+
+## v1.5.12 — Material You, Pomodoro & semantic haptics
+
+- Opt-in Material You dynamic color (API 31+, Settings ->
+  Appearance & Accessibility; fixed Dark Shadow palette on
+  API 26-30) with SafetyGate red/amber always fixed.
+  NavigationRail on medium/expanded widths; compact split-screen
+  height collapses non-essential banners.
+- Zero-WakeLock Study Pomodoro (`pomodoro_timer`, 44 tools):
+  25/5, 50/10 or custom, monotonic elapsedRealtime, one OS
+  chronometer countdown notification per phase (zero per-second
+  notify), route-scoped FLAG_KEEP_SCREEN_ON only, optional
+  Study DND + offline TTS break cue. No WAKE_LOCK permission.
+- Permission-free semantic haptics (default ON):
+  performHapticFeedback CONFIRM/REJECT (API 30+),
+  TOGGLE_ON/OFF (API 34+), CLOCK_TICK/LONG_PRESS fallbacks;
+  mic/Tier-2/emergency/flashcard cues. No VIBRATE permission,
+  system Touch Feedback setting always honoured.
