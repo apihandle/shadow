@@ -77,7 +77,7 @@ class V159LogicTest {
             echoCancelerAvailable = { true },
             noiseSuppressorAvailable = { true }
         )
-        controller.attach(sessionId = 7, userEnabled = true)
+        controller.attach(audioSessionId = 7, userEnabled = true)
         assertTrue(controller.isAttached)
         assertTrue(aec.enabled)
         assertTrue(ns.enabled)
