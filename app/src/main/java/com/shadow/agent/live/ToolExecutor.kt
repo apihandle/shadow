@@ -88,8 +88,23 @@ class ToolExecutor(
      * result line. Wired by the container to StudyDndManager.
      */
     private val onStudyDnd: suspend (Boolean) -> String =
-        { "Study Focus DND abhi available nahi hai." }
+        { "Study Focus DND abhi available nahi hai." },
+    /**
+     * Thermal policy (v1.5.11): screenshot cooldown doubles
+     * under moderate+ heat; vision cap is applied in the
+     * accessibility service / camera sheet.
+     */
+    private val thermalPolicy:
+        () -> com.shadow.agent.core.ThermalPolicy = {
+            com.shadow.agent.core.ThermalLogic.policyFor(
+                com.shadow.agent.core.ThermalTier.NORMAL
+            )
+        }
 ) {
+
+    /** Last successful see_screen capture (cooldown guard). */
+    @Volatile
+    private var lastScreenshotAtMs = 0L
 
     /** Last snapshot sent to the model (delta snapshots). */
     @Volatile
@@ -1285,12 +1300,32 @@ class ToolExecutor(
                     "app is on screen. Do not retry see_screen here."
             )
         }
+        // Screenshot cooldown (v1.5.11): 1.5 s normally, 3.0 s
+        // when the phone is warm — protects battery/thermal
+        // and vision quota from rapid-fire captures.
+        val cooldownRemaining = com.shadow.agent.core
+            .ThermalLogic.screenshotCooldownRemainingMs(
+                nowMs = System.currentTimeMillis(),
+                lastScreenshotMs = lastScreenshotAtMs,
+                cooldownMs = thermalPolicy()
+                    .screenshotCooldownMs
+            )
+        if (cooldownRemaining > 0) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "see_screen cooldown: wait " +
+                    (cooldownRemaining / 1000.0) +
+                    "s, or use get_screen_elements meanwhile. " +
+                    "Do not retry see_screen immediately."
+            )
+        }
         val jpeg = service.takeScreenshotJpeg()
             ?: return ToolOutcome(
                 ToolDecision.EXECUTE,
                 "Screenshot failed. Use get_screen_elements, or " +
                     "scroll and try see_screen again."
             )
+        lastScreenshotAtMs = System.currentTimeMillis()
         onScreenImage(jpeg)
         return ToolOutcome(
             ToolDecision.EXECUTE,

@@ -243,13 +243,20 @@ class ShadowAccessibilityService : AccessibilityService() {
             val software = bitmap.copy(Bitmap.Config.ARGB_8888, false)
             bitmap.recycle()
             if (software == null) return null
-            val scaled = if (software.height > MAX_SCREENSHOT_HEIGHT) {
-                val ratio = MAX_SCREENSHOT_HEIGHT.toFloat() /
+            // Thermal cap (v1.5.11): 720px normally, 480px
+            // when the phone is warm (moderate+ thermal tier).
+            val maxHeight = runCatching {
+                (application as?
+                    com.shadow.agent.ShadowApplication)
+                    ?.thermalGuard?.policy?.maxVisionPx
+            }.getOrNull() ?: MAX_SCREENSHOT_HEIGHT
+            val scaled = if (software.height > maxHeight) {
+                val ratio = maxHeight.toFloat() /
                     software.height
                 Bitmap.createScaledBitmap(
                     software,
                     (software.width * ratio).toInt().coerceAtLeast(1),
-                    MAX_SCREENSHOT_HEIGHT,
+                    maxHeight,
                     true
                 )
             } else {

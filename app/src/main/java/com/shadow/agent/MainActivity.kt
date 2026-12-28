@@ -6,7 +6,10 @@ import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -103,6 +106,11 @@ private fun ShadowRoot(container: AppContainer) {
     // Privacy shield banner state (v1.5.10).
     val recordingVisible by com.shadow.agent.security
         .ScreenRecordingState.isRecordingVisible.collectAsState()
+    // Thermal throttler banner state (v1.5.11).
+    val thermalTier by container.thermalGuard.tier
+        .collectAsState()
+    val thermalBanner = com.shadow.agent.core.ThermalLogic
+        .policyFor(thermalTier).banner
     var screen by remember { mutableStateOf(RootScreen.SPLASH) }
 
     val appearance = when (screen) {
@@ -194,28 +202,61 @@ private fun ShadowRoot(container: AppContainer) {
                     }
                 )
             }
-            // Non-blocking privacy banner (v1.5.10) while a
-            // screen recording is visible; key preview is
-            // masked in Settings and see_screen is paused.
-            if (recordingVisible &&
-                screen != RootScreen.SPLASH
+            // Non-blocking banners: privacy (v1.5.10) while a
+            // screen recording is visible, and thermal
+            // lightweight mode (v1.5.11) while the phone is
+            // warm. Neither blocks the screen underneath.
+            if (screen != RootScreen.SPLASH &&
+                (recordingVisible || thermalBanner != null)
             ) {
                 val palette = LocalShadowPalette.current
-                Box(
+                Column(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 8.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(palette.accent)
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
-                    Text(
-                        com.shadow.agent.security
-                            .PrivacyShieldLogic.RECORDING_BANNER,
-                        color = palette.onAccent,
-                        fontSize = 13.sp
-                    )
+                    if (recordingVisible) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(palette.accent)
+                                .padding(
+                                    horizontal = 14.dp,
+                                    vertical = 10.dp
+                                )
+                        ) {
+                            Text(
+                                com.shadow.agent.security
+                                    .PrivacyShieldLogic
+                                    .RECORDING_BANNER,
+                                color = palette.onAccent,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                    if (thermalBanner != null) {
+                        if (recordingVisible) {
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(palette.accent)
+                                .padding(
+                                    horizontal = 14.dp,
+                                    vertical = 10.dp
+                                )
+                        ) {
+                            Text(
+                                thermalBanner,
+                                color = palette.onAccent,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
                 }
             }
         }

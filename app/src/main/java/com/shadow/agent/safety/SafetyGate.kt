@@ -1,6 +1,7 @@
 package com.shadow.agent.safety
 
 import com.shadow.agent.accessibility.UiElement
+import com.shadow.agent.superassistant.SuperAssistantLogic
 
 /**
  * Deterministic safety check that runs before every agent action.
@@ -112,6 +113,31 @@ class SafetyGate {
 
     companion object {
         private const val SHADOW_PACKAGE = "com.shadow.agent"
+
+        /**
+         * Redacts sensitive values from [text] before it leaves the
+         * app. Mandatory before any notes export or share: OTP/PIN/CVV
+         * codes, card and account numbers, UPI ids, IFSC codes,
+         * banking amounts and passwords are handled by
+         * [SuperAssistantLogic.redactNotificationText]; API keys
+         * (Gemini/Google, OpenAI-style and labelled `api_key:` values)
+         * are redacted here on top. Every match becomes `[REDACTED]`.
+         */
+        fun redactSensitiveText(text: String): String {
+            var out = text
+            // Gemini / Google API keys: AIza...
+            out = Regex("""AIza[0-9A-Za-z_\-]{10,}""")
+                .replace(out, SuperAssistantLogic.REDACTED)
+            // OpenAI-style keys: sk-...
+            out = Regex("""sk-[A-Za-z0-9_\-]{16,}""")
+                .replace(out, SuperAssistantLogic.REDACTED)
+            // Labelled keys: api_key: <value>, API-Key = <value>, ...
+            out = Regex("""(?i)(api[ _\-]?key\s*[:=]\s*)\S+""")
+                .replace(out) { m ->
+                    "${m.groupValues[1]}${SuperAssistantLogic.REDACTED}"
+                }
+            return SuperAssistantLogic.redactNotificationText(out)
+        }
 
         private val BLOCKED_PHRASES = listOf(
             "factory reset",

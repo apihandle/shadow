@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.10 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.11 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -182,3 +182,7 @@ reconnect. Website: https://shadowx-seven.vercel.app
 ## v1.5.10 — Study PDF tutor, privacy shield & offline TTS
 
 RAM-only SAF Study PDF page reader (one page mutex, API35 text/OCR/vision fallback, Explain/Make Flashcards), route-scoped FLAG_SECURE + overlay guard + Android 15 screen-recording detection pausing see_screen, and offline system TTS (locale-synced, ducking, secret-refusing) powering local-command voice and hands-free SM-2 audio quiz.
+
+## v1.5.11 — Offline STT, thermal/memory throttler & study notes exporter
+
+On-device offline speech-to-text (API 31+ createOnDeviceSpeechRecognizer, API 26-30 EXTRA_PREFER_OFFLINE; single-utterance push-to-talk only when offline/disconnected, transcript -> LocalCommandRouter -> offline TTS, graceful text fallback when no offline language pack), event-driven thermal/memory adaptive throttler (PowerManager thermal listener API 29+ + onTrimMemory, zero polling: moderate caps vision at 480px, doubles screenshot cooldown, pauses wake word; severe unbinds CameraX, torch off, text-first Study, non-blocking banner; trim flushes RAM caches and trims study notes), and zero-bloat Study Session Notes exporter (RAM ring buffer max 50 turns / <120 KB, Markdown via SAF CreateDocument + Share, SafetyGate secret redaction before export, Clear Session purge).

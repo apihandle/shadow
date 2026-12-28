@@ -138,6 +138,9 @@ fun HomeScreen(
 
     var section by remember { mutableStateOf(HomeSection.HOME) }
     var input by remember { mutableStateOf("") }
+    // Offline push-to-talk STT state (v1.5.11).
+    val sttListening by container.offlineStt.isListening
+        .collectAsState()
     var sheetOpen by remember { mutableStateOf(false) }
     var keyPrompt by remember { mutableStateOf(false) }
     var updateSheetOpen by remember { mutableStateOf(false) }
@@ -153,11 +156,40 @@ fun HomeScreen(
         }
     }
 
+    // Offline STT (v1.5.11): single utterance -> transcript
+    // into the same handleUserText path (LocalCommandRouter
+    // offline, honest offline reply otherwise, TTS confirm).
+    fun startOfflineStt() {
+        container.offlineStt.start(
+            onPartial = { partial -> input = partial },
+            onFinal = { transcript ->
+                input = ""
+                sheetOpen = true
+                container.handleUserText(transcript)
+            },
+            onError = { message ->
+                input = ""
+                sheetOpen = true
+                client.appendLocalExchange(
+                    "Offline voice", message
+                )
+                container.offlineTts.speak(
+                    message, flush = true
+                )
+            },
+            onReady = { input = "" }
+        )
+    }
+
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            if (connection == ConnectionState.CONNECTED) client.startMic()
+            if (connection == ConnectionState.CONNECTED) {
+                client.startMic()
+            } else if (container.shouldUseOfflineStt(hasKey)) {
+                startOfflineStt()
+            }
         } else {
             client.reportMicPermissionDenied()
         }
@@ -168,6 +200,21 @@ fun HomeScreen(
     ) == PackageManager.PERMISSION_GRANTED
 
     fun toggleVoice() {
+        // Offline push-to-talk (v1.5.11): tap again cancels.
+        // No API key needed for local commands, so this path
+        // runs before the key prompt when offline.
+        if (sttListening) {
+            container.offlineStt.cancel()
+            input = ""
+            return
+        }
+        if (container.shouldUseOfflineStt(hasKey)) {
+            if (micGranted()) startOfflineStt()
+            else micLauncher.launch(
+                Manifest.permission.RECORD_AUDIO
+            )
+            return
+        }
         if (OnboardingLogic.needsApiKeyPrompt(hasKey)) {
             keyPrompt = true
             return

@@ -15,8 +15,8 @@ android {
         applicationId = "com.shadow.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "1.5.10"
+        versionCode = 20
+        versionName = "1.5.11"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -82,6 +82,9 @@ android {
     // locales_config.xml (would conflict).
     androidResources {
         generateLocaleConfig = true
+        // Wake-word model (future drop-in): keep .tflite assets
+        // uncompressed so the engine can mmap them via openFd.
+        noCompress += listOf("tflite")
     }
 
     buildFeatures {
@@ -191,6 +194,14 @@ dependencies {
     // Baseline Profile installer (v1.5.8) + curated
     // src/main/baseline-prof.txt for cold start / Home / Mini Orb.
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+
+    // On-device "Hey Nova" wake word (model NOT bundled yet;
+    // engine reports ModelMissing and never starts the mic
+    // until hey_nova_int8.tflite ships in assets). 2.17.0 is
+    // the latest known stable with 16 KB page-aligned native
+    // libs and universal armeabi-v7a + arm64-v8a; jniLibs
+    // useLegacyPackaging=false is already set above.
+    implementation("org.tensorflow:tensorflow-lite:2.17.0")
 
     // BiometricPrompt opt-in lock (v1.5.6). FragmentActivity host.
     implementation("androidx.biometric:biometric:1.1.0")

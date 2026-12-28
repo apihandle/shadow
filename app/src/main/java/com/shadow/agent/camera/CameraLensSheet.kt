@@ -127,6 +127,24 @@ fun CameraLensSheet(
         }
     }
 
+    // Thermal guard (v1.5.11): SEVERE heat unbinds CameraX and
+    // closes the sheet immediately; MODERATE caps frames at
+    // 480px via the policy read at bind/capture time below.
+    val thermalGuard = remember(context) {
+        (context.applicationContext as?
+            com.shadow.agent.ShadowApplication)?.thermalGuard
+    }
+    LaunchedEffect(thermalGuard) {
+        thermalGuard?.tier?.collect { tier ->
+            if (tier == com.shadow.agent.core
+                    .ThermalTier.SEVERE
+            ) {
+                unbindAll()
+                onDismiss()
+            }
+        }
+    }
+
     // 60 s idle auto-unbind + close.
     LaunchedEffect(Unit) {
         while (true) {
@@ -190,6 +208,12 @@ fun CameraLensSheet(
                                 activity = activity,
                                 previewView = previewView,
                                 captureRequested = captureRequested,
+                                maxDimensionPx = {
+                                    thermalGuard?.policy
+                                        ?.maxVisionPx
+                                        ?: CameraLogic
+                                            .MAX_DIMENSION_PX
+                                },
                                 onProvider = { provider ->
                                     providerHolder.provider = provider
                                 },
@@ -298,6 +322,7 @@ private fun bindCamera(
     activity: ComponentActivity,
     previewView: PreviewView,
     captureRequested: AtomicBoolean,
+    maxDimensionPx: () -> Int = { CameraLogic.MAX_DIMENSION_PX },
     onProvider: (ProcessCameraProvider) -> Unit,
     onCaptured: (ByteArray?) -> Unit
 ) {
@@ -322,7 +347,11 @@ private fun bindCamera(
                     Dispatchers.Default.asExecutor()
                 ) { imageProxy ->
                     if (captureRequested.compareAndSet(true, false)) {
-                        onCaptured(captureJpeg(imageProxy))
+                        onCaptured(
+                            captureJpeg(
+                                imageProxy, maxDimensionPx()
+                            )
+                        )
                     } else {
                         imageProxy.close()
                     }
@@ -344,7 +373,10 @@ private fun bindCamera(
  * One RAM-only frame: toBitmap -> rotate -> downscale <=720 px ->
  * JPEG 60. Every bitmap recycled and the proxy closed in finally.
  */
-private fun captureJpeg(imageProxy: ImageProxy): ByteArray? {
+private fun captureJpeg(
+    imageProxy: ImageProxy,
+    maxDimensionPx: Int = CameraLogic.MAX_DIMENSION_PX
+): ByteArray? {
     var bitmap: Bitmap? = null
     var rotated: Bitmap? = null
     var scaled: Bitmap? = null
@@ -360,7 +392,7 @@ private fun captureJpeg(imageProxy: ImageProxy): ByteArray? {
             bitmap
         }
         val (targetW, targetH) = CameraLogic.downscaledSize(
-            rotated.width, rotated.height
+            rotated.width, rotated.height, maxDimensionPx
         )
         scaled = if (targetW != rotated.width ||
             targetH != rotated.height

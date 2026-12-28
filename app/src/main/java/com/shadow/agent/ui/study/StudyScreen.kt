@@ -71,9 +71,11 @@ import com.shadow.agent.ui.common.ShadowBackdrop
 import com.shadow.agent.ui.common.SoftCard
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowPalette
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Study Mode (v1.4.0): teacher persona over the existing Gemini Live
@@ -107,6 +109,15 @@ fun StudyScreen(
 
     var profile by remember { mutableStateOf(store.load()) }
     var input by remember { mutableStateOf("") }
+    // Offline push-to-talk STT state (v1.5.11).
+    val sttListening by container.offlineStt.isListening
+        .collectAsState()
+    // Study notes exporter state (v1.5.11): RAM ring count.
+    val notesCount by container.studyNotesBuffer.turnCount
+        .collectAsState()
+    var notesStatus by remember { mutableStateOf<String?>(null) }
+    val thermalTier by container.thermalGuard.tier
+        .collectAsState()
     var editOpen by remember { mutableStateOf(false) }
     var cameraOpen by remember { mutableStateOf(false) }
     var resetConfirmOpen by remember { mutableStateOf(false) }
@@ -153,12 +164,87 @@ fun StudyScreen(
             scrollState.animateScrollTo(scrollState.maxValue)
         }
     }
+    // Study notes (v1.5.11): record finished Q&A pairs from
+    // this Study session into the RAM-only ring buffer (max
+    // 50 turns). Partial/streaming bubbles are skipped until
+    // final; each message id is recorded at most once.
+    val recordedNoteIds = remember { mutableSetOf<String>() }
+    LaunchedEffect(messages) {
+        var pendingQuestion: String? = null
+        var pendingId: String? = null
+        for (message in messages) {
+            if (message.partial ||
+                message.id in recordedNoteIds
+            ) continue
+            when (message.role) {
+                ChatRole.USER -> {
+                    pendingQuestion = message.text
+                    pendingId = message.id
+                }
+                ChatRole.SHADOW -> {
+                    val question = pendingQuestion
+                    if (question != null) {
+                        val weak = profile?.weakAreas
+                            ?.any { area ->
+                                area.isNotBlank() && (
+                                    question.contains(
+                                        area, ignoreCase = true
+                                    ) || message.text.contains(
+                                        area, ignoreCase = true
+                                    )
+                                )
+                            } == true
+                        container.studyNotesBuffer.record(
+                            question = question,
+                            explanation = message.text,
+                            topic = profile?.currentTopic
+                                ?.takeIf { it.isNotBlank() },
+                            weakTopic = weak
+                        )
+                        pendingId?.let {
+                            recordedNoteIds.add(it)
+                        }
+                        recordedNoteIds.add(message.id)
+                        pendingQuestion = null
+                        pendingId = null
+                    }
+                }
+            }
+        }
+    }
+
+    // Offline STT (v1.5.11): transcript goes through the
+    // same handleUserText path as typing (local commands
+    // offline, honest reply otherwise).
+    fun startOfflineStt() {
+        container.offlineStt.start(
+            onPartial = { partial -> input = partial },
+            onFinal = { transcript ->
+                input = ""
+                container.handleUserText(transcript)
+            },
+            onError = { message ->
+                input = ""
+                client.appendLocalExchange(
+                    "Offline voice", message
+                )
+                container.offlineTts.speak(
+                    message, flush = true
+                )
+            },
+            onReady = { input = "" }
+        )
+    }
 
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            if (connection == ConnectionState.CONNECTED) client.startMic()
+            if (connection == ConnectionState.CONNECTED) {
+                client.startMic()
+            } else if (container.shouldUseOfflineStt(hasKey)) {
+                startOfflineStt()
+            }
         } else {
             client.reportMicPermissionDenied()
         }
@@ -169,6 +255,18 @@ fun StudyScreen(
     ) == PackageManager.PERMISSION_GRANTED
 
     fun toggleVoice() {
+        if (sttListening) {
+            container.offlineStt.cancel()
+            input = ""
+            return
+        }
+        if (container.shouldUseOfflineStt(hasKey)) {
+            if (micGranted()) startOfflineStt()
+            else micLauncher.launch(
+                Manifest.permission.RECORD_AUDIO
+            )
+            return
+        }
         if (OnboardingLogic.needsApiKeyPrompt(hasKey)) return
         when {
             micActive -> client.stopMic()
@@ -193,7 +291,16 @@ fun StudyScreen(
         // action; the model itself cannot open the camera).
         if (CameraLogic.isCameraRequest(text)) {
             input = ""
-            cameraOpen = true
+            // Severe heat (v1.5.11): text/OCR-first, no camera.
+            if (com.shadow.agent.core.ThermalLogic
+                    .policyFor(thermalTier).textFirstStudy
+            ) {
+                notesStatus = "Phone garam hai — abhi " +
+                    "camera band hai, sawal type karo ya " +
+                    "PDF se padho."
+            } else {
+                cameraOpen = true
+            }
             return
         }
         if (OnboardingLogic.needsApiKeyPrompt(hasKey)) return
@@ -202,6 +309,100 @@ fun StudyScreen(
             container.connectLive()
         }
         client.sendText(text)
+    }
+
+    // Study notes export (v1.5.11): Markdown formatted on
+    // Dispatchers.Default only on tap, SafetyGate-redacted
+    // inside StudyNotesLogic, written ONLY to the SAF
+    // destination the user picks. Zero storage permission.
+    val studyScope = androidx.compose.runtime
+        .rememberCoroutineScope()
+    fun notesMarkdown(): String {
+        val dateLabel = java.text.SimpleDateFormat(
+            "yyyy-MM-dd", java.util.Locale.US
+        ).format(java.util.Date())
+        val subjectTopic = listOfNotNull(
+            profile?.subjects?.joinToString(", ")
+                ?.takeIf { it.isNotBlank() },
+            profile?.currentTopic?.takeIf { it.isNotBlank() }
+        ).joinToString(" — ").takeIf { it.isNotBlank() }
+        return com.shadow.agent.study.StudyNotesLogic
+            .formatMarkdown(
+                turns = container.studyNotesBuffer.turns(),
+                dateLabel = dateLabel,
+                subjectTopic = subjectTopic,
+                weakTopics = profile?.weakAreas ?: emptyList()
+            )
+    }
+    val notesExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        studyScope.launch {
+            val markdown = withContext(Dispatchers.Default) {
+                notesMarkdown()
+            }
+            val written = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver
+                        .openOutputStream(uri)?.use { out ->
+                            out.write(
+                                markdown.toByteArray(
+                                    Charsets.UTF_8
+                                )
+                            )
+                        } != null
+                }.getOrDefault(false)
+            }
+            notesStatus = if (written) {
+                "Study notes export ho gaye (.md)."
+            } else {
+                "Notes export nahi ho paya — dobara try karo."
+            }
+        }
+    }
+    fun exportNotes() {
+        if (notesCount == 0) {
+            notesStatus = "Abhi notes khali hain — pehle " +
+                "padhai karo, phir export karo."
+            return
+        }
+        val dateLabel = java.text.SimpleDateFormat(
+            "yyyy-MM-dd", java.util.Locale.US
+        ).format(java.util.Date())
+        notesExportLauncher.launch(
+            com.shadow.agent.study.StudyNotesLogic
+                .fileName(dateLabel)
+        )
+    }
+    fun shareNotes() {
+        if (notesCount == 0) {
+            notesStatus = "Abhi notes khali hain — pehle " +
+                "padhai karo, phir share karo."
+            return
+        }
+        studyScope.launch {
+            val markdown = withContext(Dispatchers.Default) {
+                notesMarkdown()
+            }
+            val send = android.content.Intent(
+                android.content.Intent.ACTION_SEND
+            ).apply {
+                type = "text/plain"
+                putExtra(
+                    android.content.Intent.EXTRA_SUBJECT,
+                    "Nova Study Notes"
+                )
+                putExtra(
+                    android.content.Intent.EXTRA_TEXT, markdown
+                )
+            }
+            context.startActivity(
+                android.content.Intent.createChooser(
+                    send, "Study notes share karo"
+                )
+            )
+        }
     }
 
     fun exitStudy() {
@@ -259,7 +460,20 @@ fun StudyScreen(
                         .semantics {
                             contentDescription = "see_camera_frame"
                         }
-                        .clickable { cameraOpen = true }
+                        .clickable {
+                            if (com.shadow.agent.core
+                                    .ThermalLogic
+                                    .policyFor(thermalTier)
+                                    .textFirstStudy
+                            ) {
+                                notesStatus = "Phone garam " +
+                                    "hai — abhi camera band " +
+                                    "hai, sawal type karo ya " +
+                                    "PDF se padho."
+                            } else {
+                                cameraOpen = true
+                            }
+                        }
                         .padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -417,6 +631,91 @@ fun StudyScreen(
                     hasKey = hasKey,
                     profileLanguage = profile?.language
                 )
+
+                // Study notes exporter (v1.5.11): RAM-only
+                // session ring, export/share/clear on tap.
+                Spacer(Modifier.height(16.dp))
+                SoftCard(modifier = Modifier.fillMaxWidth()) {
+                    Column {
+                        Text(
+                            "Study session notes",
+                            color = palette.textPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Is session ke $notesCount sawal-" +
+                                "jawab RAM me hain (max 50). " +
+                                "Export karne par .md file " +
+                                "banegi; OTP/API key jaise " +
+                                "secrets pehle redact hote hain.",
+                            color = palette.textSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(10.dp),
+                            verticalAlignment =
+                                Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = { exportNotes() },
+                                colors = ButtonDefaults
+                                    .buttonColors(
+                                        containerColor =
+                                            palette.accent,
+                                        contentColor =
+                                            palette.onAccent
+                                    ),
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text(
+                                    "Export Notes (.md)",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            TextButton(
+                                onClick = { shareNotes() }
+                            ) {
+                                Text(
+                                    "Share Notes",
+                                    color = palette.accent,
+                                    fontWeight =
+                                        FontWeight.SemiBold
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    // recordedNoteIds stays:
+                                    // old bubbles must not
+                                    // re-record after a clear.
+                                    container.studyNotesBuffer
+                                        .clear()
+                                    notesStatus =
+                                        "Session notes clear " +
+                                            "ho gaye."
+                                }
+                            ) {
+                                Text(
+                                    "Clear Session",
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                        notesStatus?.let { status ->
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                status,
+                                color = palette.textSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
 
                 if (!hasKey) {
                     Spacer(Modifier.height(16.dp))

@@ -788,6 +788,19 @@ fun SettingsScreen(
                                                         prefs
                                                             ?.wakeWordOptIn
                                                             ?: false,
+                                                    // Real asset
+                                                    // check: false
+                                                    // until a trained
+                                                    // model ships, so
+                                                    // status stays
+                                                    // honest.
+                                                    modelBundled =
+                                                        com.shadow.agent
+                                                            .invocation
+                                                            .NovaWakeWordEngine
+                                                            .isModelAssetPresent(
+                                                                context
+                                                            ),
                                                     batteryPercent =
                                                         100,
                                                     charging = true,

@@ -92,6 +92,13 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <!-- Offline STT (v1.5.11): Android 11+ package visibility
+             for the system SpeechRecognizer service; without
+             this the on-device recognizer lookup can fail on
+             API 30+. Push-to-talk only when offline. -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
     </queries>
 
     <application

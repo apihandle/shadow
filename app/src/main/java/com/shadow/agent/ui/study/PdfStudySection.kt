@@ -82,6 +82,21 @@ fun PdfStudySection(
         }
     }
 
+    // Memory pressure (v1.5.11): onTrimMemory flush recycles
+    // the cached PDF display bitmap (page re-renders on next
+    // turn); the reader/PDF itself stays open.
+    LaunchedEffect(Unit) {
+        container.thermalGuard.trimEvents.collect { action ->
+            if (action != com.shadow.agent.core
+                    .TrimAction.NONE
+            ) {
+                val cached = displayBitmap
+                displayBitmap = null
+                cached?.recycle()
+            }
+        }
+    }
+
     // Deterministic cleanup when leaving Study Mode: recycle
     // the display bitmap, close renderer + descriptor.
     DisposableEffect(Unit) {

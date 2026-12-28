@@ -33,10 +33,28 @@ import kotlinx.coroutines.launch
  */
 class ShadowApplication : Application() {
 
-    val container: AppContainer by lazy { AppContainer(this) }
+    private val containerDelegate = lazy { AppContainer(this) }
+    val container: AppContainer by containerDelegate
+
+    /**
+     * Thermal/memory adaptive throttler (v1.5.11): event-driven
+     * PowerManager thermal listener (API 29+) + onTrimMemory,
+     * zero polling. Lives on the Application (not the container)
+     * so the accessibility service and camera sheet can read the
+     * policy without forcing container creation.
+     */
+    val thermalGuard:
+        com.shadow.agent.core.NovaThermalMemoryGuard by lazy {
+        com.shadow.agent.core.NovaThermalMemoryGuard(this) { action ->
+            applyTrimAction(action)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
+        // Thermal listener registration is cheap and event-only;
+        // below API 29 the guard stays NORMAL.
+        thermalGuard.start()
         // Zero-telemetry crash ring (v1.5.8): local only,
         // chains to the previous handler.
         com.shadow.agent.diagnostics.CrashRing.install(this)
@@ -47,7 +65,49 @@ class ShadowApplication : Application() {
             container.toolExecutor.emergencyStop()
             // Offline TTS stops instantly too (v1.5.10).
             container.stopOfflineTtsIfCreated()
+            // Offline STT push-to-talk aborts too (v1.5.11).
+            container.stopOfflineSttIfCreated()
             container.geminiLiveClient.disconnect()
+        }
+    }
+
+    /**
+     * Memory pressure (v1.5.11): OS-pushed, never polled.
+     * UI_HIDDEN+ flushes volatile RAM caches (OCR frame holder,
+     * accessibility snapshot index; PDF display bitmap via the
+     * guard's trimEvents flow in PdfStudySection). BACKGROUND+
+     * also trims the study-notes RAM ring to the latest turns.
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        thermalGuard.handleTrimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        thermalGuard.handleTrimMemory(
+            android.content.ComponentCallbacks2
+                .TRIM_MEMORY_COMPLETE
+        )
+    }
+
+    private fun applyTrimAction(
+        action: com.shadow.agent.core.TrimAction
+    ) {
+        if (action ==
+            com.shadow.agent.core.TrimAction.NONE
+        ) return
+        com.shadow.agent.ocr.OcrFrameHolder.clear()
+        ShadowAccessibilityService.instance
+            ?.indexedCache?.clear()
+        if (action == com.shadow.agent.core.TrimAction
+                .TRIM_NOTES_AND_FLUSH &&
+            containerDelegate.isInitialized()
+        ) {
+            container.studyNotesBuffer.trimTo(
+                com.shadow.agent.study
+                    .StudySessionTranscriptBuffer.TRIMMED_TURNS
+            )
         }
     }
 }
@@ -126,6 +186,59 @@ class AppContainer(application: ShadowApplication) {
     fun stopOfflineTtsIfCreated() {
         if (offlineTtsDelegate.isInitialized()) offlineTts.stop()
     }
+
+    /** Thermal/memory guard (v1.5.11), owned by Application. */
+    val thermalGuard:
+        com.shadow.agent.core.NovaThermalMemoryGuard =
+        application.thermalGuard
+
+    /**
+     * Offline STT fallback (v1.5.11): single-utterance
+     * push-to-talk ONLY when offline/disconnected (or no API
+     * key), transcript -> LocalCommandRouter -> offline TTS.
+     * SpeechRecognizer itself is created per utterance and
+     * destroyed deterministically; nothing runs in background.
+     */
+    private val offlineSttDelegate = lazy {
+        com.shadow.agent.offline.NovaOfflineSttEngine(
+            appContext
+        ) { currentLanguage }
+    }
+    val offlineStt:
+        com.shadow.agent.offline.NovaOfflineSttEngine
+        by offlineSttDelegate
+
+    /** Kill-switch abort without creating the engine. */
+    fun stopOfflineSttIfCreated() {
+        if (offlineSttDelegate.isInitialized()) {
+            offlineStt.cancel()
+        }
+    }
+
+    /**
+     * True when a mic tap should use offline push-to-talk STT
+     * instead of Gemini Live (v1.5.11): Live disconnected AND
+     * (offline OR no API key — local commands need neither).
+     */
+    fun shouldUseOfflineStt(hasApiKey: Boolean): Boolean =
+        com.shadow.agent.offline.OfflineSttLogic
+            .shouldUseOfflineStt(
+                isOnline = networkMonitor.isOnline(),
+                liveConnected = geminiLiveClient
+                    .connectionState.value ==
+                    com.shadow.agent.live
+                        .ConnectionState.CONNECTED,
+                hasApiKey = hasApiKey
+            )
+
+    /**
+     * Study session notes (v1.5.11): RAM-only ring buffer,
+     * max 50 turns / <120 KB, exported only via explicit SAF /
+     * Share tap after SafetyGate redaction. Never persisted.
+     */
+    val studyNotesBuffer:
+        com.shadow.agent.study.StudySessionTranscriptBuffer =
+        com.shadow.agent.study.StudySessionTranscriptBuffer()
 
     init {
         applicationScope.launch {
@@ -214,7 +327,8 @@ class AppContainer(application: ShadowApplication) {
             onLanguageChanged = { language ->
                 applyLanguage(language)
             },
-            onStudyDnd = { enable -> setStudyDnd(enable) }
+            onStudyDnd = { enable -> setStudyDnd(enable) },
+            thermalPolicy = { thermalGuard.policy }
         )
     }
 
