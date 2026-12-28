@@ -45,9 +45,9 @@ class ShadowApplication : Application() {
      */
     val thermalGuard:
         com.shadow.agent.core.NovaThermalMemoryGuard by lazy {
-        com.shadow.agent.core.NovaThermalMemoryGuard(this) { action ->
+        com.shadow.agent.core.NovaThermalMemoryGuard(this, onTrimAction = { action ->
             applyTrimAction(action)
-        }
+        })
     }
 
     override fun onCreate() {
@@ -201,8 +201,9 @@ class AppContainer(application: ShadowApplication) {
      */
     private val offlineSttDelegate = lazy {
         com.shadow.agent.offline.NovaOfflineSttEngine(
-            appContext
-        ) { currentLanguage }
+            appContext,
+            languageProvider = { currentLanguage }
+        )
     }
     val offlineStt:
         com.shadow.agent.offline.NovaOfflineSttEngine
