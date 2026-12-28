@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.9 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.10 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -178,3 +178,7 @@ reconnect. Website: https://shadowx-seven.vercel.app
   files are edited via the GitHub web UI, not from this repo
   checkout — add the step to android-ci/release workflows and
   verify bundled arm64-v8a .so alignment there).
+
+## v1.5.10 — Study PDF tutor, privacy shield & offline TTS
+
+RAM-only SAF Study PDF page reader (one page mutex, API35 text/OCR/vision fallback, Explain/Make Flashcards), route-scoped FLAG_SECURE + overlay guard + Android 15 screen-recording detection pausing see_screen, and offline system TTS (locale-synced, ducking, secret-refusing) powering local-command voice and hands-free SM-2 audio quiz.

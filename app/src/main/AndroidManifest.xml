@@ -53,6 +53,20 @@
     <uses-permission
         android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Sensitive-screen privacy shield (v1.5.10): hide
+         third-party overlay windows over the API Key Vault /
+         Biometric / Backup settings (API 31+, normal
+         permission, no runtime prompt). -->
+    <uses-permission
+        android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+
+    <!-- Sensitive-screen privacy shield (v1.5.10): Android 15
+         screen-recording detection so a visible recording
+         masks the API-key preview and pauses see_screen
+         (API 35+, normal permission, no runtime prompt). -->
+    <uses-permission
+        android:name="android.permission.DETECT_SCREEN_RECORDING" />
+
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="false" />
@@ -71,6 +85,12 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- Offline TTS (v1.5.10): Android 11+ package visibility
+             for the system TextToSpeech engine; without this the
+             engine lookup can fail on API 30+. -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
     </queries>
 

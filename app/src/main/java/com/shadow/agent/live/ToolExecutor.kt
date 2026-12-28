@@ -1239,6 +1239,22 @@ class ToolExecutor(
     private suspend fun seeScreen(
         service: ShadowAccessibilityService
     ): ToolOutcome {
+        // Privacy shield (v1.5.10): while Android 15 reports a
+        // visible screen recording, capture is paused so a
+        // recorder cannot harvest see_screen frames / secrets.
+        if (!com.shadow.agent.security.PrivacyShieldLogic
+                .seeScreenAllowed(
+                    com.shadow.agent.security
+                        .ScreenRecordingState
+                        .isRecordingVisible.value
+                )
+        ) {
+            return ToolOutcome(
+                ToolDecision.BLOCKED,
+                com.shadow.agent.security.PrivacyShieldLogic
+                    .SEE_SCREEN_PAUSED_MESSAGE
+            )
+        }
         if (Build.VERSION.SDK_INT < 30) {
             return ToolOutcome(
                 ToolDecision.EXECUTE,

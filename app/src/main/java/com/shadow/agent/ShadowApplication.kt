@@ -45,6 +45,8 @@ class ShadowApplication : Application() {
         ShadowAccessibilityService.killSwitchCallback = {
             // Double Volume-Down: emergency stop + disconnect.
             container.toolExecutor.emergencyStop()
+            // Offline TTS stops instantly too (v1.5.10).
+            container.stopOfflineTtsIfCreated()
             container.geminiLiveClient.disconnect()
         }
     }
@@ -98,6 +100,33 @@ class AppContainer(application: ShadowApplication) {
     var audioPreProcessingEnabled: Boolean = true
         private set
 
+    /** Per-app language (v1.5.8), mirrored for offline TTS. */
+    @Volatile
+    var currentLanguage:
+        com.shadow.agent.language.NovaLanguage =
+        com.shadow.agent.language.NovaLanguage.DEFAULT
+        private set
+
+    /**
+     * Offline TTS fallback (v1.5.10): speaks LocalCommandRouter
+     * confirmations and the Audio Flashcard Quiz with zero
+     * quota. Declared before init so the prefs collector below
+     * can safely check isInitialized; TextToSpeech itself only
+     * initialises on the first utterance.
+     */
+    private val offlineTtsDelegate = lazy {
+        com.shadow.agent.tts.NovaOfflineTtsEngine(appContext) {
+            currentLanguage
+        }
+    }
+    val offlineTts: com.shadow.agent.tts.NovaOfflineTtsEngine
+        by offlineTtsDelegate
+
+    /** Emergency/barge-in stop without creating the engine. */
+    fun stopOfflineTtsIfCreated() {
+        if (offlineTtsDelegate.isInitialized()) offlineTts.stop()
+    }
+
     init {
         applicationScope.launch {
             preferencesStore.preferences.collect { prefs ->
@@ -107,7 +136,13 @@ class AppContainer(application: ShadowApplication) {
                     prefs.audioPreProcessingEnabled
                 // Per-app language (v1.5.8): keep Live reply
                 // language in sync with the persisted choice.
+                currentLanguage = prefs.novaLanguage
                 geminiLiveClient.languageModeSync(prefs.novaLanguage)
+                // Offline TTS voice follows too (v1.5.10), but
+                // only if already created — never init for this.
+                if (offlineTtsDelegate.isInitialized()) {
+                    offlineTts.syncLanguage(prefs.novaLanguage)
+                }
                 ShadowAccessibilityService.instance
                     ?.cursorOverlayManager?.setTheme(
                         com.shadow.agent.overlay.CursorTheme
@@ -194,7 +229,11 @@ class AppContainer(application: ShadowApplication) {
             scope = applicationScope,
             audioEngine = audioEngine,
             toolExecutor = { call -> toolExecutor.execute(call) },
-            onEmergencyStop = { toolExecutor.emergencyStop() },
+            onEmergencyStop = {
+                toolExecutor.emergencyStop()
+                stopOfflineTtsIfCreated()
+            },
+            onBargeIn = { stopOfflineTtsIfCreated() },
             networkMonitor = networkMonitor,
             audioRouter = audioRouter
         )
@@ -209,6 +248,10 @@ class AppContainer(application: ShadowApplication) {
         language: com.shadow.agent.language.NovaLanguage
     ) {
         preferencesStore.setNovaLanguage(language)
+        currentLanguage = language
+        if (offlineTtsDelegate.isInitialized()) {
+            offlineTts.syncLanguage(language)
+        }
         kotlinx.coroutines.withContext(Dispatchers.Main) {
             com.shadow.agent.language.NovaLanguage.apply(language)
         }
@@ -241,11 +284,19 @@ class AppContainer(application: ShadowApplication) {
                         )
                     )
                 }.getOrNull()
-                geminiLiveClient.appendLocalExchange(
-                    trimmed,
-                    outcome?.result
-                        ?: "Local command chal nahi paya."
-                )
+                val reply = outcome?.result
+                    ?: "Local command chal nahi paya."
+                geminiLiveClient.appendLocalExchange(trimmed, reply)
+                // Offline voice confirmation (v1.5.10): when
+                // Live is not connected its voice cannot confirm,
+                // so on-device TTS speaks the result. Sanitizer
+                // inside refuses OTP/card/password text; no TTS
+                // voice = the chat bubble above is the fallback.
+                if (geminiLiveClient.connectionState.value !=
+                    com.shadow.agent.live.ConnectionState.CONNECTED
+                ) {
+                    offlineTts.speak(reply, flush = true)
+                }
             }
             return
         }
@@ -260,6 +311,13 @@ class AppContainer(application: ShadowApplication) {
                     "study dnd " +
                     "aur app kholna kar sakta hun — jaise " +
                     "\"torch on karo\" ya \"battery kitni hai\"."
+            )
+            // Concise spoken version of the bubble above.
+            offlineTts.speak(
+                "Abhi internet nahi hai. Offline commands chal " +
+                    "sakte hain, jaise torch on karo ya battery " +
+                    "kitni hai.",
+                flush = true
             )
             return
         }

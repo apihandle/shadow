@@ -403,7 +403,20 @@ fun StudyScreen(
                 }
 
                 Spacer(Modifier.height(16.dp))
-                FlashcardsSection(palette = palette)
+                FlashcardsSection(
+                    palette = palette,
+                    ttsProvider = { container.offlineTts }
+                )
+
+                // Study PDF page tutor (v1.5.10): SAF-picked
+                // PDF read RAM-only, one page at a time.
+                Spacer(Modifier.height(16.dp))
+                PdfStudySection(
+                    container = container,
+                    palette = palette,
+                    hasKey = hasKey,
+                    profileLanguage = profile?.language
+                )
 
                 if (!hasKey) {
                     Spacer(Modifier.height(16.dp))
@@ -676,7 +689,10 @@ fun StudyScreen(
  * only reads/writes when the Study tab is open.
  */
 @Composable
-private fun FlashcardsSection(palette: ShadowPalette) {
+private fun FlashcardsSection(
+    palette: ShadowPalette,
+    ttsProvider: () -> com.shadow.agent.tts.NovaOfflineTtsEngine
+) {
     val context = LocalContext.current
     val store = remember(context) {
         FlashcardStore(context.applicationContext)
@@ -741,6 +757,15 @@ private fun FlashcardsSection(palette: ShadowPalette) {
                 color = palette.textSecondary,
                 fontSize = 14.sp,
                 lineHeight = 20.sp
+            )
+            // Hands-Free Audio Quiz (v1.5.10): offline TTS over
+            // due cards; UI lives in AudioQuizSection.kt.
+            Spacer(Modifier.height(12.dp))
+            AudioFlashcardQuiz(
+                palette = palette,
+                store = store,
+                ttsProvider = ttsProvider,
+                onCardsChanged = { cards = store.loadAll() }
             )
             if (current != null) {
                 Spacer(Modifier.height(14.dp))

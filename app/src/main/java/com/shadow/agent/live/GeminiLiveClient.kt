@@ -53,6 +53,11 @@ class GeminiLiveClient(
     /** Voice barge-in while tools run = emergency stop. */
     private val onEmergencyStop: () -> Unit = {},
     /**
+     * Any voice barge-in (v1.5.10): stops offline TTS speech
+     * immediately, even when no tools were running.
+     */
+    private val onBargeIn: () -> Unit = {},
+    /**
      * Event-driven connectivity for jittered reconnects (v1.5.4).
      * Null in tests / when unavailable: reconnects then rely on the
      * backoff schedule alone.
@@ -539,6 +544,8 @@ class GeminiLiveClient(
                             }
                         }
                         audioEngine.flushPlayback()
+                        // Offline TTS must not talk over the user.
+                        onBargeIn()
                         finalizePartial(ChatRole.SHADOW)
                     }
                     ServerEvent.TurnComplete -> {

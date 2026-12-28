@@ -115,6 +115,16 @@ fun SettingsScreen(
     var shownKey by remember { mutableStateOf<String?>(null) }
     var biometricMessage by remember { mutableStateOf<String?>(null) }
 
+    // Privacy shield (v1.5.10): Settings hosts the API Key
+    // Vault, Biometric Lock and .novabak Backup sections, so
+    // the whole screen is FLAG_SECURE (+ overlay guard) while
+    // composed and cleared on dispose — Study/Home screenshots
+    // keep working. While screen recording is visible the key
+    // preview below is masked.
+    com.shadow.agent.security.SecureScreenEffect(enabled = true)
+    val recordingVisible by com.shadow.agent.security
+        .ScreenRecordingState.isRecordingVisible.collectAsState()
+
     val micGranted = ContextCompat.checkSelfPermission(
         context, Manifest.permission.RECORD_AUDIO
     ) == PackageManager.PERMISSION_GRANTED
@@ -463,13 +473,18 @@ fun SettingsScreen(
                             color = ShadowAmber
                         )
                     }
-                    shownKey?.let {
-                        Text(
-                            it,
-                            color = ShadowTextSecondary,
-                            fontSize = 12.sp
-                        )
-                    }
+                    // Masked while screen recording is visible
+                    // (v1.5.10 privacy shield).
+                    com.shadow.agent.security.PrivacyShieldLogic
+                        .maskKeyPreview(
+                            shownKey, recordingVisible
+                        )?.let {
+                            Text(
+                                it,
+                                color = ShadowTextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
                 }
             }
 

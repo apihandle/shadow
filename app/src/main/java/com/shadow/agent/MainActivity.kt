@@ -7,6 +7,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -60,6 +68,22 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Privacy shield (v1.5.10): Android 15 screen-recording
+        // detection, registered foreground-only; the guard
+        // inspects the synchronous initial state so a recorder
+        // started before Nova foregrounded is caught at once.
+        com.shadow.agent.security.ScreenRecordingGuard
+            .register(this)
+    }
+
+    override fun onStop() {
+        com.shadow.agent.security.ScreenRecordingGuard
+            .unregister(this)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         // Foreground host for BiometricPrompt (v1.5.6 Tier-2 gate).
@@ -76,6 +100,9 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
 private fun ShadowRoot(container: AppContainer) {
     val preferences by container.preferencesStore.preferences
         .collectAsState(initial = null)
+    // Privacy shield banner state (v1.5.10).
+    val recordingVisible by com.shadow.agent.security
+        .ScreenRecordingState.isRecordingVisible.collectAsState()
     var screen by remember { mutableStateOf(RootScreen.SPLASH) }
 
     val appearance = when (screen) {
@@ -166,6 +193,30 @@ private fun ShadowRoot(container: AppContainer) {
                         screen = RootScreen.SETTINGS
                     }
                 )
+            }
+            // Non-blocking privacy banner (v1.5.10) while a
+            // screen recording is visible; key preview is
+            // masked in Settings and see_screen is paused.
+            if (recordingVisible &&
+                screen != RootScreen.SPLASH
+            ) {
+                val palette = LocalShadowPalette.current
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.accent)
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        com.shadow.agent.security
+                            .PrivacyShieldLogic.RECORDING_BANNER,
+                        color = palette.onAccent,
+                        fontSize = 13.sp
+                    )
+                }
             }
         }
     }
