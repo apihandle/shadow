@@ -149,7 +149,7 @@ object ScreenRecordingState {
  */
 object ScreenRecordingGuard {
 
-    private var callback: WindowManager.ScreenRecordingCallback? =
+    private var callback: java.util.function.Consumer<Int>? =
         null
 
     /**
@@ -170,7 +170,7 @@ object ScreenRecordingGuard {
         val windowManager = activity
             .getSystemService(WindowManager::class.java) ?: return
         val recordingCallback =
-            WindowManager.ScreenRecordingCallback { state ->
+            java.util.function.Consumer<Int> { state ->
                 ScreenRecordingState.update(
                     PrivacyShieldLogic.recordingVisible(
                         state,
