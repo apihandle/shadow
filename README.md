@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.14 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.15 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -221,6 +221,32 @@ off / battery saver / call / low battery, stops on opt-out
 and emergency stop. Wake opens the Mini Orb and starts the
 Gemini Live session. 100% offline inference, zero API quota,
 no audio stored.
+
+## v1.5.15 — Wake-word no-trigger fix (parity-proven)
+
+Phone report: mic ran and Home showed Listening, but saying
+"Hey Nova" never triggered. Local parity proof (Kotlin
+preprocessing replicated exactly in Python, real training
+WAVs, both models): INT8 positive max 0.996 (106 windows
+>= 0.85), negative max 0.223 with round quantization
+(0.281 with the old truncation — fixed to roundToInt);
+FP16 positive 0.9998 but negative max 0.394, so INT8 stays.
+Preprocessing was NOT the bug; phone-mic gain was: at
+-18 dB only 4 windows reach 0.85 because log-mel has no
+level invariance and training augmentation was +/-6 dB.
+Fixes: per-window RMS normalization toward training level
+(target 0.06, boost capped +18 dB; -18 dB then yields 83
+windows >= 0.85, negative max 0.41), default threshold
+0.70 (slider 0.50-0.95), RMS gate 0.008, one strong hit
+>= 0.85 OR two consecutive >= threshold, MIC audio source
+first (VOICE_RECOGNITION DSP alters level/spectrum),
+inference errors counted and shown in Settings, wake
+fires haptic + chime + orb pulse, wake during Gemini
+Error auto-retries and queues the mic, Home Voice card
+reads Listening with a Hey Nova detail (no clipping).
+Instrumented parity test feeds real positive/negative
+training windows through the exact Kotlin path and asserts
+>= 0.80 / < 0.30.
 
 ## v1.5.14 — Wake-word start fix + live test meter
 

@@ -507,6 +507,15 @@ private fun HomeContent(
     onDismissKeyPrompt: () -> Unit,
     onAddKey: () -> Unit
 ) {
+    // Wake-word orb pulse: 1.5 s energy burst on detection.
+    var wakePulse by remember { mutableStateOf(false) }
+    LaunchedEffect(wakeStatus.wakePulseAtMs) {
+        if (wakeStatus.wakePulseAtMs > 0L) {
+            wakePulse = true
+            delay(1500)
+            wakePulse = false
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -522,15 +531,20 @@ private fun HomeContent(
         Spacer(Modifier.height(6.dp))
         LivingOrb(
             palette = palette,
-            micActive = micActive,
+            micActive = micActive || wakePulse,
             speaking = speaking,
-            amplitude = amplitude,
+            amplitude = if (wakePulse) {
+                maxOf(amplitude, 0.9f)
+            } else {
+                amplitude
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(225.dp)
         )
         Text(
             when {
+                wakePulse -> "Hey Nova suna gaya!"
                 speaking -> "Nova bol raha hai..."
                 micActive -> "Sun raha hun, bolo..."
                 connection == ConnectionState.CONNECTED ->
@@ -570,15 +584,14 @@ private fun HomeContent(
                 title = "Voice",
                 value = when {
                     connection == ConnectionState.CONNECTED -> "Live"
-                    wakeStatus.running -> "Listening (\"Hey Nova\")"
+                    wakeStatus.running -> "Listening"
                     else -> "Standby"
                 },
-                detail = if (connection ==
-                    ConnectionState.CONNECTED
-                ) {
-                    "Gemini"
-                } else {
-                    wakeStatus.reason
+                detail = when {
+                    connection == ConnectionState.CONNECTED ->
+                        "Gemini"
+                    wakeStatus.running -> "Hey Nova"
+                    else -> wakeStatus.reason
                 },
                 modifier = Modifier.weight(1f),
                 onClick = onVoiceCard

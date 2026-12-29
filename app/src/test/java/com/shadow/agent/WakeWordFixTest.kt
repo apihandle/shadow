@@ -17,7 +17,7 @@ class WakeWordFixTest {
 
     @Test
     fun thresholdClampedToSliderRange() {
-        assertEquals(0.60f, WakeWordConstants.clampThreshold(0.1f), 0f)
+        assertEquals(0.50f, WakeWordConstants.clampThreshold(0.1f), 0f)
         assertEquals(0.95f, WakeWordConstants.clampThreshold(1.5f), 0f)
         assertEquals(0.85f, WakeWordConstants.clampThreshold(0.85f), 0f)
     }
@@ -40,7 +40,7 @@ class WakeWordFixTest {
         assertTrue(mic.contains("AudioRecord"))
         assertTrue(mic.contains("state=0"))
         assertEquals(
-            "Listening (\"Hey Nova\")",
+            "Listening",
             WakeWordRuntime.reasonFor(
                 NovaWakeWordEngine.StartResult.STARTED
             )
@@ -104,5 +104,24 @@ class WakeWordFixTest {
         assertTrue(
             config.readText().contains("hey_nova_int8.tflite")
         )
+    }
+
+    @Test
+    fun normalizeWindow_quietMicBoostedCapped() {
+        // Quiet window RMS 0.01 -> gain capped at +18 dB.
+        val quiet = FloatArray(24000) { 0.01f }
+        val out = WakeWordConstants.normalizeWindow(quiet)
+        val rms = com.shadow.agent.invocation.RmsGate.rms(out)
+        assertTrue(rms > 0.07 && rms < 0.09)
+        // Loud window RMS 0.12 -> scaled down toward 0.06.
+        val loud = FloatArray(24000) { 0.12f }
+        val out2 = WakeWordConstants.normalizeWindow(loud)
+        val rms2 = com.shadow.agent.invocation.RmsGate.rms(out2)
+        assertTrue(rms2 > 0.055 && rms2 < 0.065)
+        // Silence untouched.
+        val sil = WakeWordConstants.normalizeWindow(
+            FloatArray(24000)
+        )
+        assertTrue(sil.all { it == 0f })
     }
 }

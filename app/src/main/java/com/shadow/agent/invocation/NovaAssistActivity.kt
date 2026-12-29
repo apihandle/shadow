@@ -179,7 +179,13 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
                 NovaWakeWordService.EXTRA_WAKE, false
             ) == true
         ) {
-            toggleVoice()
+            // Immediate feedback on the orb's own decor view
+            // (service may have had no foreground view).
+            window?.decorView?.let {
+                com.shadow.agent.core.NovaHapticsController
+                    .confirm(it)
+            }
+            onWakeDetected()
             return
         }
         val container = (application as ShadowApplication).container
@@ -224,6 +230,43 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
                 )
                 finish()
             }
+        }
+    }
+
+    /**
+     * Wake-word entry: never drop the event. In Error state,
+     * explicitly clear + retry the Live session and start the
+     * mic once connected (pendingMicStart); CONNECTING queues
+     * the mic; CONNECTED starts it now.
+     */
+    private fun onWakeDetected() {
+        val container = (application as ShadowApplication).container
+        val client = container.geminiLiveClient
+        val micGranted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        when (client.connectionState.value) {
+            ConnectionState.CONNECTED -> {
+                if (micGranted) client.startMic()
+                else micPermissionLauncher.launch(
+                    Manifest.permission.RECORD_AUDIO
+                )
+            }
+            ConnectionState.CONNECTING -> {
+                pendingMicStart = true
+            }
+            ConnectionState.ERROR -> {
+                pendingMicStart = true
+                client.clearError()
+                container.connectLive()
+                client.retry()
+                if (!micGranted) {
+                    micPermissionLauncher.launch(
+                        Manifest.permission.RECORD_AUDIO
+                    )
+                }
+            }
+            else -> toggleVoice()
         }
     }
 

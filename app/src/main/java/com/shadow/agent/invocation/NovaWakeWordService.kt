@@ -168,7 +168,7 @@ class NovaWakeWordService : Service() {
         if (current.isRunning) {
             WakeWordRuntime.update {
                 it.copy(running = true, threshold = threshold,
-                    reason = "Listening (\"Hey Nova\")")
+                    reason = "Listening")
             }
             return
         }
@@ -205,6 +205,19 @@ class NovaWakeWordService : Service() {
     }
 
     private fun onWake() {
+        // Immediate feedback so the user knows it worked:
+        // haptic (foreground view if Nova is on screen; the
+        // orb activity also fires one), subtle chime, and an
+        // orb-pulse timestamp Home/Mini Orb render.
+        com.shadow.agent.core.NovaHapticsController.confirm()
+        WakeWordRuntime.update {
+            it.copy(
+                running = false, rms = 0f, confidence = 0f,
+                reason = "Hey Nova suna gaya!",
+                wakePulseAtMs = System.currentTimeMillis()
+            )
+        }
+        playWakeChime()
         // Engine already stopped itself (mic handoff to Live).
         val intent = Intent(this, NovaAssistActivity::class.java)
             .addFlags(
@@ -224,6 +237,23 @@ class NovaWakeWordService : Service() {
             optedIn = stillIn
             refreshEngine()
         }
+    }
+
+    /** Short local chime, no permission, self-releasing. */
+    private fun playWakeChime() {
+        Thread {
+            runCatching {
+                val tone = android.media.ToneGenerator(
+                    android.media.AudioManager.STREAM_NOTIFICATION,
+                    40
+                )
+                tone.startTone(
+                    android.media.ToneGenerator.TONE_PROP_BEEP, 150
+                )
+                Thread.sleep(250)
+                tone.release()
+            }.onFailure { Log.w(TAG, "wake chime failed", it) }
+        }.apply { isDaemon = true; start() }
     }
 
     private fun environment(): InvocationLogic.WakeEnvironment {

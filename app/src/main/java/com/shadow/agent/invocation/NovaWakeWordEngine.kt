@@ -20,6 +20,7 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,7 +36,8 @@ import android.util.Log
  * buffer) -> 40-bin log-mel spectrogram (frame 640, hop 320,
  * FFT 1024, Hann window) -> DS-CNN .tflite classifier
  * (0 = background, 1 = hey_nova) -> 2 consecutive hits at
- * confidence >= 0.85 + 2.5 s cooldown -> [onWake].
+ * confidence >= threshold (default 0.70;
+ * one strong hit >= 0.85 also triggers) + 2.5 s cooldown -> [onWake].
  *
  * The log-mel constants and math mirror the training notebook
  * (~/workspace/wake-word/Hey_Nova_Training.ipynb, Cell 4:
@@ -67,14 +69,43 @@ object WakeWordConstants {
     const val MEL_LOWER_HZ = 80.0
     const val MEL_UPPER_HZ = 7600.0
     const val LOG_EPSILON = 1e-6
-    const val THRESHOLD = 0.85f
+    const val THRESHOLD = 0.70f
+    /** One hit at/above this triggers immediately. */
+    const val STRONG_HIT_THRESHOLD = 0.85f
     const val CONSECUTIVE_HITS = 2
     const val COOLDOWN_MS = 2500L
-    const val RMS_GATE_THRESHOLD = 0.012
-    const val MIN_THRESHOLD = 0.60f
+    const val RMS_GATE_THRESHOLD = 0.008
+    const val MIN_THRESHOLD = 0.50f
     const val MAX_THRESHOLD = 0.95f
     fun clampThreshold(v: Float): Float =
         v.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
+
+    /**
+     * Phone-mic gain varies far more than the +/-6 dB the model
+     * was augmented with, and log-mel has no level invariance:
+     * a quiet mic shifts every mel bin down and scores collapse
+     * (parity sweep: -18 dB raw max 0.97 but only 4 windows
+     * >= 0.85; normalized: 83 windows >= 0.85, negative max
+     * 0.41). Normalize each window toward the training RMS
+     * before inference, capping boost at +18 dB so silence /
+     * room noise is not amplified into speech.
+     */
+    const val NORMALIZE_TARGET_RMS = 0.06
+    const val NORMALIZE_MAX_GAIN = 7.94 // +18 dB
+
+    fun normalizeWindow(
+        window: FloatArray,
+        rms: Double = RmsGate.rms(window)
+    ): FloatArray {
+        if (rms <= 0.0) return window
+        val gain = minOf(
+            NORMALIZE_TARGET_RMS / rms, NORMALIZE_MAX_GAIN
+        )
+        if (gain == 1.0) return window
+        return FloatArray(window.size) {
+            (window[it] * gain).toFloat().coerceIn(-1f, 1f)
+        }
+    }
 
     /** STFT frames per window: 1 + (24000-640)/320 = 74. */
     const val MEL_FRAMES =
@@ -230,6 +261,13 @@ class WakeHitTracker(
             run = 0
             return false
         }
+        if (confidence >=
+            WakeWordConstants.STRONG_HIT_THRESHOLD
+        ) {
+            run = 0
+            cooldownUntilMs = nowMs + cooldownMs
+            return true
+        }
         if (confidence >= threshold) {
             run++
             if (run >= requiredHits) {
@@ -382,7 +420,11 @@ object WakeWordRuntime {
         val rms: Float = 0f,
         val confidence: Float = 0f,
         val threshold: Float = WakeWordConstants.THRESHOLD,
-        val testMode: Boolean = false
+        val testMode: Boolean = false,
+        val inferenceErrors: Int = 0,
+        val lastInferenceError: String? = null,
+        /** System.currentTimeMillis of last wake (orb pulse). */
+        val wakePulseAtMs: Long = 0L
     )
     private val _status = MutableStateFlow(Status())
     val status: StateFlow<Status> = _status.asStateFlow()
@@ -397,7 +439,7 @@ object WakeWordRuntime {
     ): String = when (result) {
         NovaWakeWordEngine.StartResult.STARTED,
         NovaWakeWordEngine.StartResult.ALREADY_RUNNING ->
-            "Listening (\"Hey Nova\")"
+            "Listening"
         NovaWakeWordEngine.StartResult.MODEL_MISSING ->
             "Model missing: hey_nova_int8.tflite assets me nahi mila"
         NovaWakeWordEngine.StartResult.MODEL_INVALID ->
@@ -435,6 +477,10 @@ class NovaWakeWordEngine(
     @Volatile var lastDecision: InvocationLogic.WakeDecision? = null
         private set
     @Volatile var lastFailureDetail: String? = null
+        private set
+    @Volatile var inferenceErrorCount: Int = 0
+        private set
+    @Volatile var lastInferenceError: String? = null
         private set
     var threshold: Float
         get() = hitTracker.threshold
@@ -599,7 +645,12 @@ class NovaWakeWordEngine(
                     hitTracker.feed(0f, System.currentTimeMillis())
                     continue
                 }
-                val confidence = runInference(model, window)
+                val confidence = runInference(
+                    model,
+                    WakeWordConstants.normalizeWindow(
+                        window, rms.toDouble()
+                    )
+                )
                 if (confidence == null) {
                     onLevel?.invoke(rms, 0f)
                     continue
@@ -643,13 +694,15 @@ class NovaWakeWordEngine(
             org.tensorflow.lite.DataType.FLOAT32 ->
                 mel.forEach { input.putFloat(it) }
             org.tensorflow.lite.DataType.INT8 -> mel.forEach {
+                // roundToInt, not toInt: training used np.round;
+                // truncation biased every value down ~0.5 LSB.
                 val q = (it / inQuant.scale + inQuant.zeroPoint)
-                    .toInt().coerceIn(-128, 127)
+                    .roundToInt().coerceIn(-128, 127)
                 input.put(q.toByte())
             }
             org.tensorflow.lite.DataType.UINT8 -> mel.forEach {
                 val q = (it / inQuant.scale + inQuant.zeroPoint)
-                    .toInt().coerceIn(0, 255)
+                    .roundToInt().coerceIn(0, 255)
                 input.put(q.toByte())
             }
             else -> return null
@@ -676,6 +729,17 @@ class NovaWakeWordEngine(
             }
         }
         scores[1].coerceIn(0f, 1f)
+    }.onFailure {
+        inferenceErrorCount++
+        lastInferenceError =
+            it.message ?: it.javaClass.simpleName
+        Log.e(TAG, "inference failed (#$inferenceErrorCount)", it)
+        WakeWordRuntime.update { s ->
+            s.copy(
+                inferenceErrors = inferenceErrorCount,
+                lastInferenceError = lastInferenceError
+            )
+        }
     }.getOrNull()
 
     private fun loadModel(): Interpreter? {
@@ -720,9 +784,13 @@ class NovaWakeWordEngine(
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuffer <= 0) return null
+        // MIC first: VOICE_RECOGNITION DSP (AGC / noise
+        // suppression / echo cancelling on many OEMs) alters
+        // level and spectrum vs the raw training recording.
+        // VOICE_RECOGNITION stays as the init-failure fallback.
         for (source in intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
         )) {
             val record = runCatching {
                 AudioRecord(

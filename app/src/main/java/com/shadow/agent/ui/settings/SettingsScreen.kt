@@ -991,12 +991,12 @@ fun SettingsScreen(
                 )
                 Text(
                     "Sensitivity threshold: " +
-                        String.format("%.2f", prefs?.wakeThreshold ?: 0.85f) +
+                        String.format("%.2f", prefs?.wakeThreshold ?: 0.70f) +
                         " (kam = zyada sensitive)",
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Slider(
-                    value = prefs?.wakeThreshold ?: 0.85f,
+                    value = prefs?.wakeThreshold ?: 0.70f,
                     onValueChange = { v ->
                         wakeTestEngine.value?.threshold = v
                         scope.launch {
@@ -1004,7 +1004,7 @@ fun SettingsScreen(
                                 .setWakeThreshold(v)
                         }
                     },
-                    valueRange = 0.60f..0.95f
+                    valueRange = 0.50f..0.95f
                 )
                 Text(
                     "Mic RMS: " + String.format("%.3f", wakeTestRms),
@@ -1023,6 +1023,16 @@ fun SettingsScreen(
                     progress = { wakeTestConf.coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (wakeStatus.inferenceErrors > 0) {
+                    Text(
+                        "Inference errors: " +
+                            wakeStatus.inferenceErrors +
+                            " (" +
+                            (wakeStatus.lastInferenceError
+                                ?: "unknown") + ")",
+                        color = ShadowAmber, fontSize = 13.sp
+                    )
+                }
                 wakeTestMessage?.let { msg ->
                     Text(msg, color = ShadowAmber, fontSize = 13.sp)
                 }
@@ -1050,7 +1060,7 @@ fun SettingsScreen(
                                     "Wake word suna gaya!"
                             }
                         engine.threshold =
-                            prefs?.wakeThreshold ?: 0.85f
+                            prefs?.wakeThreshold ?: 0.70f
                         wakeTestEngine.value = engine
                         val result = engine.start(
                             listeningModeOn = true,
