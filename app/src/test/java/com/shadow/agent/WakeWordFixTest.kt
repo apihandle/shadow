@@ -112,7 +112,7 @@ class WakeWordFixTest {
         val quiet = FloatArray(24000) { 0.01f }
         val out = WakeWordConstants.normalizeWindow(quiet)
         val rms = com.shadow.agent.invocation.RmsGate.rms(out)
-        assertTrue(rms > 0.07 && rms < 0.09)
+        assertTrue(rms > 0.055 && rms < 0.065)
         // Loud window RMS 0.12 -> scaled down toward 0.06.
         val loud = FloatArray(24000) { 0.12f }
         val out2 = WakeWordConstants.normalizeWindow(loud)
