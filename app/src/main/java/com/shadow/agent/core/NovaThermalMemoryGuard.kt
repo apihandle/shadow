@@ -123,7 +123,7 @@ object ThermalLogic {
  * frames, longer screenshot cooldown, banner display, and — at SEVERE —
  * camera unbind, which is handled by the UI collecting the tier flow (this
  * guard deliberately does not own the camera lifecycle). [ThermalPolicy.pauseWakeWord]
- * is likewise only a policy flag: the wake-word engine is not auto-started
+ * is likewise only a policy flag: NovaWakeWordService honours it by pausing the engine
  * until its model ships, so nothing here starts or stops it directly.
  *
  * The one hardware action taken here is forcing the torch off on the

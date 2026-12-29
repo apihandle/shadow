@@ -67,6 +67,13 @@
     <uses-permission
         android:name="android.permission.DETECT_SCREEN_RECORDING" />
 
+    <!-- Hey Nova wake word (v1.5.13): foreground microphone
+         service, started only on explicit opt-in. -->
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="false" />
@@ -281,6 +288,13 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- Hey Nova wake-word foreground service (v1.5.13):
+             opt-in only, persistent notification with Stop. -->
+        <service
+            android:name=".invocation.NovaWakeWordService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <service
             android:name=".tile.NovaQuickTileService"

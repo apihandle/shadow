@@ -46,6 +46,7 @@ import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowTheme
 import com.shadow.agent.ui.novaEdgeToEdgePadding
 import com.shadow.agent.ui.theme.ThemeLogic
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 private enum class RootScreen { SPLASH, ONBOARDING, HOME, SETTINGS, STUDY }
@@ -75,6 +76,16 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         }
         // 6h-throttled, non-blocking, silent offline.
         container.appUpdateManager.autoCheckOnLaunch()
+        // Hey Nova wake word (v1.5.13): re-arm on app open if
+        // the user opted in (foreground start, guards re-checked
+        // inside the service/engine).
+        container.applicationScope.launch {
+            val prefs = container.preferencesStore.preferences.first()
+            if (prefs.wakeWordOptIn) {
+                com.shadow.agent.invocation.NovaWakeWordService
+                    .start(this@MainActivity)
+            }
+        }
         setContent {
             ShadowRoot(container = container)
         }

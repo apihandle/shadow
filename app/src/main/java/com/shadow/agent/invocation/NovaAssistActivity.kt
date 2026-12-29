@@ -174,6 +174,14 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
      * show the honest result, Quick Ask = main text input.
      */
     private fun handleWidgetAction(intent: Intent?) {
+        // Hey Nova wake (v1.5.13): open orb + start Live voice.
+        if (intent?.getBooleanExtra(
+                NovaWakeWordService.EXTRA_WAKE, false
+            ) == true
+        ) {
+            toggleVoice()
+            return
+        }
         val container = (application as ShadowApplication).container
         val action = NovaWidgetLogic.Action.fromId(
             intent?.getStringExtra(NovaWidgetLogic.EXTRA_ACTION)

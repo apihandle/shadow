@@ -71,6 +71,9 @@ class ShadowApplication : Application() {
             // an eyes-free reject haptic cue when Nova is on
             // screen (no VIBRATE permission involved).
             container.stopPomodoroIfCreated()
+            // Wake-word listening stops too (v1.5.13); opt-in
+            // preference is untouched, next app open re-arms.
+            com.shadow.agent.invocation.NovaWakeWordService.stop(this)
             com.shadow.agent.core.NovaHapticsController
                 .emergencyStop()
             container.geminiLiveClient.disconnect()

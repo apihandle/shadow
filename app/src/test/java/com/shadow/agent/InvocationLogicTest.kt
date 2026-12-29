@@ -124,8 +124,8 @@ class InvocationLogicTest {
     }
 
     @Test
-    fun `no bundled model means wake can never be ready`() {
-        assertFalse(InvocationLogic.MODEL_BUNDLED)
+    fun `bundled model plus opt-in is ready`() {
+        assertTrue(InvocationLogic.MODEL_BUNDLED)
         val decision = InvocationLogic.wakeDecision(
             WakeEnvironment(
                 userOptIn = true, batteryPercent = 100,
@@ -133,10 +133,11 @@ class InvocationLogicTest {
                 inCall = false, screenOn = true
             )
         )
-        assertEquals(WakeDecision.MODEL_NOT_BUNDLED, decision)
-        assertTrue(
-            InvocationLogic.wakeStatusText(decision)
-                .contains("bundled nahi")
+        assertEquals(WakeDecision.READY, decision)
+        // Missing-model guard still exists for safety.
+        assertEquals(
+            WakeDecision.MODEL_NOT_BUNDLED,
+            InvocationLogic.wakeDecision(env(model = false))
         )
     }
 

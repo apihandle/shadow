@@ -906,11 +906,8 @@ fun SettingsScreen(
                                                             ?.wakeWordOptIn
                                                             ?: false,
                                                     // Real asset
-                                                    // check: false
-                                                    // until a trained
-                                                    // model ships, so
-                                                    // status stays
-                                                    // honest.
+                                                    // check (model
+                                                    // bundled v1.5.13).
                                                     modelBundled =
                                                         com.shadow.agent
                                                             .invocation
@@ -938,6 +935,15 @@ fun SettingsScreen(
                             scope.launch {
                                 container.preferencesStore
                                     .setWakeWordOptIn(enabled)
+                                if (enabled) {
+                                    com.shadow.agent.invocation
+                                        .NovaWakeWordService
+                                        .start(context)
+                                } else {
+                                    com.shadow.agent.invocation
+                                        .NovaWakeWordService
+                                        .stop(context)
+                                }
                             }
                         },
                         colors = SwitchDefaults.colors(

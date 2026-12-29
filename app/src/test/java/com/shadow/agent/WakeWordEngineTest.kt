@@ -135,8 +135,8 @@ class WakeWordEngineTest {
     }
 
     @Test
-    fun modelAssetPresence_honestUntilRealModelShips() {
-        assertFalse(InvocationLogic.MODEL_BUNDLED)
+    fun modelAssetPresence_realModelBundled() {
+        assertTrue(InvocationLogic.MODEL_BUNDLED)
         assertFalse(
             NovaWakeWordEngine.isModelAssetPresent(
                 listOf("hey_nova_config.json")

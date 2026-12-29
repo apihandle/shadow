@@ -7,15 +7,15 @@ import kotlin.math.sqrt
  * (v1.5.3): Quick Settings tile launch branching, assist-intent
  * routing, wake-word Zero-Harm guards and the VAD gate.
  *
- * Honesty rule: no trained "Hey Nova" model is bundled in this
- * build, so [WakeGuard] can never return READY today
- * ([MODEL_BUNDLED] is false). Nothing here fakes detection; the
- * guards exist so a future model drops in behind them.
+ * The trained "Hey Nova" model (user's own voice, trained
+ * locally) is bundled in assets ([MODEL_BUNDLED] is true);
+ * detection is real on-device inference, never faked, and the
+ * guards below still gate every start.
  */
 object InvocationLogic {
 
     /** True only when a real trained wake-word model ships. */
-    const val MODEL_BUNDLED = false
+    const val MODEL_BUNDLED = true
 
     const val LOW_BATTERY_PERCENT = 15
 
@@ -72,7 +72,7 @@ object InvocationLogic {
      * is screen-ON or charging only; auto-pause below 15% battery
      * unplugged, on Battery Saver, and during calls. With no model
      * bundled the answer is always MODEL_NOT_BUNDLED once the user
-     * opts in, so no mic service ever starts.
+     * opts in, so no mic service starts without the model.
      */
     fun wakeDecision(env: WakeEnvironment): WakeDecision = when {
         !env.userOptIn -> WakeDecision.DISABLED_BY_USER
@@ -89,9 +89,8 @@ object InvocationLogic {
     fun wakeStatusText(decision: WakeDecision): String = when (decision) {
         WakeDecision.READY -> "Hey Nova sunne ke liye ready hai."
         WakeDecision.DISABLED_BY_USER ->
-            "Wake word band hai (default). Model abhi app me " +
-                "bundled nahi hai, isliye mic kabhi background me " +
-                "nahi chalta."
+            "Wake word band hai (default). On karne par " +
+                "\"Hey Nova\" sunne ke liye mic chalega."
         WakeDecision.MODEL_NOT_BUNDLED ->
             "Hey Nova model abhi bundled nahi hai — wake word " +
                 "abhi kaam nahi karega, mic start nahi hoga."

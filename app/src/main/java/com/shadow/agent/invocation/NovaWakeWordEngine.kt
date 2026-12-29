@@ -39,8 +39,8 @@ import kotlin.math.sqrt
  * log(x + 1e-6)) and hey_nova_config.json in assets, so
  * training and on-device preprocessing match exactly.
  *
- * Honesty rule: no trained model is bundled yet
- * ([InvocationLogic.MODEL_BUNDLED] stays false). If
+ * The trained model (user's own voice) is bundled in assets
+ * ([InvocationLogic.MODEL_BUNDLED] is true). If
  * hey_nova_int8.tflite is absent from assets, [start] returns
  * [StartResult.ModelMissing] and the microphone is NEVER
  * started; detection is never faked. The engine also only
@@ -606,10 +606,9 @@ class NovaWakeWordEngine(
 
     companion object {
         /**
-         * Future-proof asset check: true only when a real trained
-         * model file actually ships in assets. Until then this is
-         * false, [InvocationLogic.MODEL_BUNDLED] stays false, and
-         * the engine never starts the mic.
+         * Asset check: true only when the trained model file
+         * actually ships in assets; otherwise the engine never
+         * starts the mic.
          */
         fun isModelAssetPresent(
             context: Context,
