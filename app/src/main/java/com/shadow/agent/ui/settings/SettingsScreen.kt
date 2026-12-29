@@ -31,11 +31,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -148,6 +151,56 @@ fun SettingsScreen(
     val btPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> btGranted = granted }
+    // Wake word (v1.5.14): toggle must request RECORD_AUDIO —
+    // previously it never did, so the mic FGS died silently.
+    var wakeMicGranted by remember { mutableStateOf(micGranted) }
+    val wakeStatus by com.shadow.agent.invocation.WakeWordRuntime
+        .status.collectAsState()
+    var wakeTestRunning by remember { mutableStateOf(false) }
+    var wakeTestRms by remember { mutableStateOf(0f) }
+    var wakeTestConf by remember { mutableStateOf(0f) }
+    var wakeTestMessage by remember { mutableStateOf<String?>(null) }
+    val wakeTestEngine = remember {
+        mutableStateOf<com.shadow.agent.invocation
+            .NovaWakeWordEngine?>(null)
+    }
+    fun stopWakeTest(resumeService: Boolean) {
+        wakeTestEngine.value?.destroy()
+        wakeTestEngine.value = null
+        if (wakeTestRunning) {
+            wakeTestRunning = false
+            com.shadow.agent.invocation.WakeWordRuntime.update {
+                it.copy(testMode = false, rms = 0f, confidence = 0f)
+            }
+            if (resumeService && prefs?.wakeWordOptIn == true) {
+                com.shadow.agent.invocation.NovaWakeWordService
+                    .resumeAfterTest(context)
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { stopWakeTest(resumeService = true) }
+    }
+    val wakeMicLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        wakeMicGranted = granted
+        if (granted) {
+            scope.launch {
+                container.preferencesStore.setWakeWordOptIn(true)
+                com.shadow.agent.invocation.NovaWakeWordService
+                    .start(context)
+            }
+        } else {
+            com.shadow.agent.invocation.WakeWordRuntime.publish(
+                com.shadow.agent.invocation.WakeWordRuntime.Status(
+                    running = false,
+                    reason = "Mic permission nahi mili — " +
+                        "wake word nahi chal sakta"
+                )
+            )
+        }
+    }
     val accessibilityOn = accessibilityConnected ||
         isAccessibilityEnabled(context)
     // Focus Insights (v1.5.7): opt-in usage access status.
@@ -892,39 +945,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            com.shadow.agent.invocation
-                                .InvocationLogic.wakeStatusText(
-                                    com.shadow.agent.invocation
-                                        .InvocationLogic
-                                        .wakeDecision(
-                                            com.shadow.agent
-                                                .invocation
-                                                .InvocationLogic
-                                                .WakeEnvironment(
-                                                    userOptIn =
-                                                        prefs
-                                                            ?.wakeWordOptIn
-                                                            ?: false,
-                                                    // Real asset
-                                                    // check (model
-                                                    // bundled v1.5.13).
-                                                    modelBundled =
-                                                        com.shadow.agent
-                                                            .invocation
-                                                            .NovaWakeWordEngine
-                                                            .isModelAssetPresent(
-                                                                context
-                                                            ),
-                                                    batteryPercent =
-                                                        100,
-                                                    charging = true,
-                                                    batterySaverOn =
-                                                        false,
-                                                    inCall = false,
-                                                    screenOn = true
-                                                )
-                                        )
-                                ),
+                            wakeStatus.reason,
                             color = ShadowTextSecondary,
                             fontSize = 13.sp
                         )
@@ -932,17 +953,26 @@ fun SettingsScreen(
                     Switch(
                         checked = prefs?.wakeWordOptIn ?: false,
                         onCheckedChange = { enabled ->
-                            scope.launch {
-                                container.preferencesStore
-                                    .setWakeWordOptIn(enabled)
-                                if (enabled) {
-                                    com.shadow.agent.invocation
-                                        .NovaWakeWordService
-                                        .start(context)
-                                } else {
-                                    com.shadow.agent.invocation
-                                        .NovaWakeWordService
-                                        .stop(context)
+                            if (enabled && !wakeMicGranted) {
+                                // Permission first; launcher
+                                // callback enables + starts.
+                                wakeMicLauncher.launch(
+                                    Manifest.permission.RECORD_AUDIO
+                                )
+                            } else {
+                                scope.launch {
+                                    container.preferencesStore
+                                        .setWakeWordOptIn(enabled)
+                                    if (enabled) {
+                                        com.shadow.agent.invocation
+                                            .NovaWakeWordService
+                                            .start(context)
+                                    } else {
+                                        stopWakeTest(false)
+                                        com.shadow.agent.invocation
+                                            .NovaWakeWordService
+                                            .stop(context)
+                                    }
                                 }
                             }
                         },
@@ -950,6 +980,123 @@ fun SettingsScreen(
                             checkedThumbColor = ShadowBackground,
                             checkedTrackColor = ShadowAmber
                         )
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Wake word test (sirf ye screen khuli ho tab)",
+                    color = ShadowTextPrimary,
+                    fontWeight = FontWeight.SemiBold, fontSize = 13.sp
+                )
+                Text(
+                    "Sensitivity threshold: " +
+                        String.format("%.2f", prefs?.wakeThreshold ?: 0.85f) +
+                        " (kam = zyada sensitive)",
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Slider(
+                    value = prefs?.wakeThreshold ?: 0.85f,
+                    onValueChange = { v ->
+                        wakeTestEngine.value?.threshold = v
+                        scope.launch {
+                            container.preferencesStore
+                                .setWakeThreshold(v)
+                        }
+                    },
+                    valueRange = 0.60f..0.95f
+                )
+                Text(
+                    "Mic RMS: " + String.format("%.3f", wakeTestRms),
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                LinearProgressIndicator(
+                    progress = { (wakeTestRms * 4f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "\"Hey Nova\" confidence: " +
+                        String.format("%.2f", wakeTestConf),
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                LinearProgressIndicator(
+                    progress = { wakeTestConf.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                wakeTestMessage?.let { msg ->
+                    Text(msg, color = ShadowAmber, fontSize = 13.sp)
+                }
+                Button(onClick = {
+                    if (wakeTestRunning) {
+                        stopWakeTest(resumeService = true)
+                        wakeTestMessage = null
+                    } else if (!wakeMicGranted) {
+                        wakeMicLauncher.launch(
+                            Manifest.permission.RECORD_AUDIO
+                        )
+                    } else {
+                        com.shadow.agent.invocation
+                            .NovaWakeWordService.pauseForTest()
+                        val engine = com.shadow.agent.invocation
+                            .NovaWakeWordEngine(
+                                context.applicationContext,
+                                forceInference = true,
+                                onLevel = { rms, conf ->
+                                    wakeTestRms = rms
+                                    wakeTestConf = conf
+                                }
+                            ) {
+                                wakeTestMessage =
+                                    "Wake word suna gaya!"
+                            }
+                        engine.threshold =
+                            prefs?.wakeThreshold ?: 0.85f
+                        wakeTestEngine.value = engine
+                        val result = engine.start(
+                            listeningModeOn = true,
+                            environment = com.shadow.agent.invocation
+                                .InvocationLogic.WakeEnvironment(
+                                    userOptIn = true,
+                                    modelBundled = true,
+                                    batteryPercent = 100,
+                                    charging = true,
+                                    batterySaverOn = false,
+                                    inCall = false,
+                                    screenOn = true
+                                )
+                        )
+                        if (result == com.shadow.agent.invocation
+                                .NovaWakeWordEngine
+                                .StartResult.STARTED
+                        ) {
+                            wakeTestRunning = true
+                            wakeTestMessage =
+                                "Test chal raha hai — \"Hey Nova\" bolo"
+                            com.shadow.agent.invocation
+                                .WakeWordRuntime.update {
+                                    it.copy(testMode = true)
+                                }
+                        } else {
+                            wakeTestMessage =
+                                com.shadow.agent.invocation
+                                    .WakeWordRuntime.reasonFor(
+                                        result,
+                                        engine.lastDecision,
+                                        engine.lastFailureDetail
+                                    )
+                            engine.destroy()
+                            wakeTestEngine.value = null
+                            if (prefs?.wakeWordOptIn == true) {
+                                com.shadow.agent.invocation
+                                    .NovaWakeWordService
+                                    .resumeAfterTest(context)
+                            }
+                        }
+                    }
+                }) {
+                    Text(
+                        if (wakeTestRunning) "Test band karo"
+                        else "Wake word test shuru karo"
                     )
                 }
                 Spacer(Modifier.height(14.dp))

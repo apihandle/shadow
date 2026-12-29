@@ -3,6 +3,7 @@ package com.shadow.agent.core
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -28,6 +29,8 @@ data class ShadowPreferences(
     val appearanceMode: AppearanceMode = ThemeLogic.DEFAULT,
     /** Wake-word opt-in (v1.5.3). OFF by default; no model bundled yet. */
     val wakeWordOptIn: Boolean = false,
+    /** Wake sensitivity (v1.5.14): 0.60-0.95, default 0.85. */
+    val wakeThreshold: Float = 0.85f,
     /**
      * Biometric lock opt-in (v1.5.6): gates API-key view and Tier-2
      * confirmed actions. OFF by default; can only turn on when
@@ -79,6 +82,7 @@ class PreferencesStore(
                 stored[KEY_APPEARANCE_MODE]
             ),
             wakeWordOptIn = stored[KEY_WAKE_WORD_OPT_IN] ?: false,
+            wakeThreshold = (stored[KEY_WAKE_THRESHOLD] ?: 0.85f).coerceIn(0.60f, 0.95f),
             biometricLockEnabled =
                 stored[KEY_BIOMETRIC_LOCK] ?: false,
             novaLanguage = NovaLanguage.decode(
@@ -129,6 +133,12 @@ class PreferencesStore(
 
     suspend fun setWakeWordOptIn(enabled: Boolean) {
         dataStore.edit { it[KEY_WAKE_WORD_OPT_IN] = enabled }
+    }
+
+    suspend fun setWakeThreshold(threshold: Float) {
+        dataStore.edit {
+            it[KEY_WAKE_THRESHOLD] = threshold.coerceIn(0.60f, 0.95f)
+        }
     }
 
     suspend fun setBiometricLockEnabled(enabled: Boolean) {
@@ -203,6 +213,8 @@ class PreferencesStore(
             stringPreferencesKey("appearance_mode")
         private val KEY_WAKE_WORD_OPT_IN =
             booleanPreferencesKey("wake_word_opt_in")
+        private val KEY_WAKE_THRESHOLD =
+            floatPreferencesKey("wake_threshold")
         private val KEY_BIOMETRIC_LOCK =
             booleanPreferencesKey("biometric_lock_enabled")
         private val KEY_NOVA_LANGUAGE =

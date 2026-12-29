@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.13 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.14 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -221,3 +221,23 @@ off / battery saver / call / low battery, stops on opt-out
 and emergency stop. Wake opens the Mini Orb and starts the
 Gemini Live session. 100% offline inference, zero API quota,
 no audio stored.
+
+## v1.5.14 — Wake-word start fix + live test meter
+
+Phone report: wake word never started (no mic indicator, Home
+stuck on Standby). Root causes fixed: Settings toggle never
+requested RECORD_AUDIO, so the microphone-type foreground
+service died silently on API 34+; every failure path swallowed
+its reason; Home Voice card showed Gemini state only. Now the
+toggle requests mic permission first, the service checks
+permission before starting and publishes the exact failure
+reason (permission / model / AudioRecord / battery / saver /
+call / screen-off / thermal) to Home + Settings, Home shows
+Listening ("Hey Nova") only while the engine truly runs, the
+engine falls back VOICE_RECOGNITION -> MIC and openFd mmap ->
+byte-buffer model load, and Settings has a live test meter
+(mic RMS, confidence, 0.60-0.95 threshold slider persisted)
+that pauses the service engine while testing. Log-mel parity
+with the Python training pipeline is unit-tested against
+numpy-computed values; real TFLite load + silence inference
+is an instrumented test.

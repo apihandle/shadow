@@ -17,6 +17,9 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import android.Manifest
+import android.content.pm.PackageManager
+import android.util.Log
 import com.shadow.agent.ShadowApplication
 import com.shadow.agent.core.ThermalLogic
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +47,7 @@ class NovaWakeWordService : Service() {
     private var engine: NovaWakeWordEngine? = null
     @Volatile private var optedIn = false
     @Volatile private var thermalPaused = false
+    @Volatile private var threshold = WakeWordConstants.THRESHOLD
 
     private val envReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -55,7 +59,13 @@ class NovaWakeWordService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundCompat()
+        instance = this
+        if (!startForegroundCompat()) {
+            // e.g. mic-type FGS without RECORD_AUDIO (API 34+):
+            // surface the exact reason, never die silently.
+            stopSelf()
+            return
+        }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -70,7 +80,16 @@ class NovaWakeWordService : Service() {
         scope.launch {
             app.container.preferencesStore.preferences.collect { prefs ->
                 optedIn = prefs.wakeWordOptIn
+                threshold = prefs.wakeThreshold
+                engine?.threshold = threshold
                 if (!optedIn) {
+                    WakeWordRuntime.publish(
+                        WakeWordRuntime.Status(
+                            running = false,
+                            reason = "Wake word band hai (Settings se ON karo)",
+                            threshold = threshold
+                        )
+                    )
                     stopSelf()
                 } else {
                     refreshEngine()
@@ -95,42 +114,94 @@ class NovaWakeWordService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundCompat()
+        if (!startForegroundCompat()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         refreshEngine()
         return START_STICKY
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         runCatching { unregisterReceiver(envReceiver) }
         engine?.destroy()
         engine = null
+        if (!WakeWordRuntime.status.value.testMode) {
+            WakeWordRuntime.update {
+                it.copy(running = false, rms = 0f, confidence = 0f)
+            }
+        }
         scope.cancel()
         super.onDestroy()
     }
 
     @Synchronized
     private fun refreshEngine() {
-        if (!optedIn || thermalPaused) {
+        if (testPaused) {
             engine?.stop()
             return
         }
-        val current = engine ?: NovaWakeWordEngine(applicationContext) {
-            onWake()
-        }.also { engine = it }
-        if (current.isRunning) return
+        if (!optedIn) {
+            engine?.stop()
+            return
+        }
+        if (thermalPaused) {
+            engine?.stop()
+            WakeWordRuntime.publish(
+                WakeWordRuntime.Status(
+                    running = false, threshold = threshold,
+                    reason = "Phone garam hai — wake word pause hai"
+                )
+            )
+            return
+        }
+        val current = engine ?: NovaWakeWordEngine(
+            applicationContext,
+            onLevel = { rms, conf ->
+                WakeWordRuntime.update {
+                    it.copy(rms = rms, confidence = conf)
+                }
+            }
+        ) { onWake() }.also { engine = it }
+        current.threshold = threshold
+        if (current.isRunning) {
+            WakeWordRuntime.update {
+                it.copy(running = true, threshold = threshold,
+                    reason = "Listening (\"Hey Nova\")")
+            }
+            return
+        }
         val result = current.start(
             listeningModeOn = true,
             environment = environment()
+        )
+        Log.i(TAG, "engine start result=$result " +
+            "decision=${current.lastDecision} " +
+            "detail=${current.lastFailureDetail}")
+        WakeWordRuntime.publish(
+            WakeWordRuntime.Status(
+                running = result ==
+                    NovaWakeWordEngine.StartResult.STARTED ||
+                    result ==
+                    NovaWakeWordEngine.StartResult.ALREADY_RUNNING,
+                reason = WakeWordRuntime.reasonFor(
+                    result, current.lastDecision,
+                    current.lastFailureDetail
+                ),
+                threshold = threshold
+            )
         )
         if (result == NovaWakeWordEngine.StartResult.MODEL_MISSING ||
             result == NovaWakeWordEngine.StartResult.MODEL_INVALID ||
             result == NovaWakeWordEngine.StartResult.NO_PERMISSION
         ) {
             // Nothing to wait for: stop instead of idling.
+            // Reason stays published for Home/Settings.
             stopSelf()
         }
-        // NOT_READY (screen off / saver / call / low battery):
-        // stay foreground, envReceiver retries on change.
+        // NOT_READY / MIC_FAILED: stay foreground, envReceiver
+        // and next app-open retry on change.
     }
 
     private fun onWake() {
@@ -179,7 +250,7 @@ class NovaWakeWordService : Service() {
         )
     }
 
-    private fun startForegroundCompat() {
+    private fun startForegroundCompat(): Boolean {
         val manager = getSystemService(NotificationManager::class.java)
         manager?.createNotificationChannel(
             NotificationChannel(
@@ -212,31 +283,92 @@ class NovaWakeWordService : Service() {
                 .setOnlyAlertOnce(true)
                 .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
                 .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(
-                NOTIFICATION_ID, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(
+                    NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.onFailure {
+            Log.e(TAG, "startForeground failed", it)
+            WakeWordRuntime.publish(
+                WakeWordRuntime.Status(
+                    running = false, threshold = threshold,
+                    reason = "Wake service start fail: " +
+                        (it.message ?: it.javaClass.simpleName) +
+                        " (mic permission check karo)"
+                )
             )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        }.getOrDefault(false)
     }
 
     companion object {
+        private const val TAG = "NovaWakeWord"
+        @Volatile private var instance: NovaWakeWordService? = null
+        @Volatile private var testPaused = false
+
+        /** Settings test meter owns the mic while it runs. */
+        fun pauseForTest() {
+            testPaused = true
+            instance?.engine?.stop()
+        }
+
+        fun resumeAfterTest(context: Context) {
+            testPaused = false
+            val svc = instance
+            if (svc != null) svc.refreshEngine() else start(context)
+        }
+
         const val EXTRA_WAKE = "com.shadow.agent.extra.WAKE"
         private const val ACTION_STOP = "com.shadow.agent.action.WAKE_STOP"
         private const val CHANNEL_ID = "nova_wake_word"
         private const val NOTIFICATION_ID = 1513
         private const val REARM_DELAY_MS = 60_000L
 
-        /** Start only from a foreground context (toggle / app open). */
-        fun start(context: Context) {
-            runCatching {
+        /**
+         * Start only from a foreground context (toggle / app
+         * open). Permission is checked first: a microphone-type
+         * FGS without RECORD_AUDIO throws on API 34+ and was
+         * the silent-death path. Failure reason is published.
+         */
+        fun start(context: Context): Boolean {
+            if (ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.RECORD_AUDIO
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                WakeWordRuntime.publish(
+                    WakeWordRuntime.Status(
+                        running = false,
+                        reason = WakeWordRuntime.reasonFor(
+                            NovaWakeWordEngine.StartResult
+                                .NO_PERMISSION
+                        )
+                    )
+                )
+                Log.w(TAG, "start refused: no RECORD_AUDIO")
+                return false
+            }
+            return runCatching {
                 ContextCompat.startForegroundService(
                     context,
                     Intent(context, NovaWakeWordService::class.java)
                 )
-            }
+                true
+            }.onFailure {
+                Log.e(TAG, "startForegroundService failed", it)
+                WakeWordRuntime.publish(
+                    WakeWordRuntime.Status(
+                        running = false,
+                        reason = "Wake service start fail: " +
+                            (it.message
+                                ?: it.javaClass.simpleName)
+                    )
+                )
+            }.getOrDefault(false)
         }
 
         fun stop(context: Context) {

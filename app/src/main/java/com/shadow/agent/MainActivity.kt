@@ -109,6 +109,17 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Wake word (v1.5.14): re-arm on every foreground return
+        // when opted in (service.start checks mic permission and
+        // publishes the exact reason if it cannot start).
+        val container = (application as ShadowApplication).container
+        container.applicationScope.launch {
+            val prefs = container.preferencesStore.preferences.first()
+            if (prefs.wakeWordOptIn) {
+                com.shadow.agent.invocation.NovaWakeWordService
+                    .start(this@MainActivity)
+            }
+        }
         // Foreground host for BiometricPrompt (v1.5.6 Tier-2 gate).
         com.shadow.agent.security.BiometricGate.register(this)
         // Semantic haptics (v1.5.12): decor view for view-less

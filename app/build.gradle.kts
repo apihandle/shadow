@@ -15,8 +15,8 @@ android {
         applicationId = "com.shadow.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.5.13"
+        versionCode = 23
+        versionName = "1.5.14"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -84,7 +84,7 @@ android {
         generateLocaleConfig = true
         // Wake-word model (future drop-in): keep .tflite assets
         // uncompressed so the engine can mmap them via openFd.
-        noCompress += listOf("tflite")
+        noCompress += listOf("tflite", "lite")
     }
 
     buildFeatures {
@@ -212,6 +212,8 @@ dependencies {
 
     // Unit tests
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation(composeBom)

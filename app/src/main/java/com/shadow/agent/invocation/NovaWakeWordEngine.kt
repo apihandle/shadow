@@ -21,6 +21,10 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import android.util.Log
 
 /**
  * "Hey Nova" on-device wake-word engine.
@@ -67,6 +71,10 @@ object WakeWordConstants {
     const val CONSECUTIVE_HITS = 2
     const val COOLDOWN_MS = 2500L
     const val RMS_GATE_THRESHOLD = 0.012
+    const val MIN_THRESHOLD = 0.60f
+    const val MAX_THRESHOLD = 0.95f
+    fun clampThreshold(v: Float): Float =
+        v.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
 
     /** STFT frames per window: 1 + (24000-640)/320 = 74. */
     const val MEL_FRAMES =
@@ -96,6 +104,7 @@ data class WakeWordConfig(
         get() = 1 + (windowSamples - frameLength) / frameStep
 
     companion object {
+        private const val TAG = "NovaWakeWord"
         /**
          * Minimal, dependency-free parse of the flat config JSON
          * (pure Kotlin so unit tests need no Android stubs).
@@ -207,7 +216,7 @@ class WakeRingBuffer(private val capacity: Int) {
  * are ignored until the cooldown expires.
  */
 class WakeHitTracker(
-    private val threshold: Float = WakeWordConstants.THRESHOLD,
+    @Volatile var threshold: Float = WakeWordConstants.THRESHOLD,
     private val requiredHits: Int =
         WakeWordConstants.CONSECUTIVE_HITS,
     private val cooldownMs: Long = WakeWordConstants.COOLDOWN_MS
@@ -365,11 +374,74 @@ class LogMelExtractor(
     }
 }
 
+/** Live, honest wake-word status for Home/Settings (v1.5.14). */
+object WakeWordRuntime {
+    data class Status(
+        val running: Boolean = false,
+        val reason: String = "Wake word band hai (Settings se ON karo)",
+        val rms: Float = 0f,
+        val confidence: Float = 0f,
+        val threshold: Float = WakeWordConstants.THRESHOLD,
+        val testMode: Boolean = false
+    )
+    private val _status = MutableStateFlow(Status())
+    val status: StateFlow<Status> = _status.asStateFlow()
+    fun publish(status: Status) { _status.value = status }
+    fun update(transform: (Status) -> Status) {
+        _status.value = transform(_status.value)
+    }
+    fun reasonFor(
+        result: NovaWakeWordEngine.StartResult,
+        decision: InvocationLogic.WakeDecision? = null,
+        detail: String? = null
+    ): String = when (result) {
+        NovaWakeWordEngine.StartResult.STARTED,
+        NovaWakeWordEngine.StartResult.ALREADY_RUNNING ->
+            "Listening (\"Hey Nova\")"
+        NovaWakeWordEngine.StartResult.MODEL_MISSING ->
+            "Model missing: hey_nova_int8.tflite assets me nahi mila"
+        NovaWakeWordEngine.StartResult.MODEL_INVALID ->
+            "Model load fail: " + (detail ?: "TFLite interpreter error")
+        NovaWakeWordEngine.StartResult.NO_PERMISSION ->
+            "Mic permission nahi hai — Settings me wake word dobara ON karke permission do"
+        NovaWakeWordEngine.StartResult.MIC_FAILED ->
+            "AudioRecord init failed / mic busy: " +
+                (detail ?: "dusra app mic use kar raha hoga")
+        NovaWakeWordEngine.StartResult.NOT_READY -> when (decision) {
+            InvocationLogic.WakeDecision.LOW_BATTERY ->
+                "Battery 15% se kam hai, wake word pause hai"
+            InvocationLogic.WakeDecision.BATTERY_SAVER ->
+                "Battery Saver on hai, wake word pause hai"
+            InvocationLogic.WakeDecision.IN_CALL ->
+                "Call ke dauran wake word pause hai"
+            InvocationLogic.WakeDecision.SCREEN_OFF_NOT_CHARGING ->
+                "Screen off hai aur charging nahi — wake word pause hai"
+            InvocationLogic.WakeDecision.DISABLED_BY_USER ->
+                "Wake word band hai (Settings se ON karo)"
+            InvocationLogic.WakeDecision.MODEL_NOT_BUNDLED ->
+                "Model missing"
+            else -> "Wake word ready nahi hai"
+        }
+    }
+}
+
 class NovaWakeWordEngine(
     private val context: Context,
     private val config: WakeWordConfig = WakeWordConfig.load(context),
+    private val forceInference: Boolean = false,
+    private val onLevel: ((rms: Float, confidence: Float) -> Unit)? = null,
     private val onWake: () -> Unit
 ) {
+    @Volatile var lastDecision: InvocationLogic.WakeDecision? = null
+        private set
+    @Volatile var lastFailureDetail: String? = null
+        private set
+    var threshold: Float
+        get() = hitTracker.threshold
+        set(value) {
+            hitTracker.threshold =
+                WakeWordConstants.clampThreshold(value)
+        }
     enum class StartResult {
         STARTED,
         ALREADY_RUNNING,
@@ -416,7 +488,9 @@ class NovaWakeWordEngine(
                 modelBundled = true
             )
         )
+        lastDecision = decision
         if (decision != InvocationLogic.WakeDecision.READY) {
+            Log.w(TAG, "start refused: $decision")
             return StartResult.NOT_READY
         }
         if (ContextCompat.checkSelfPermission(
@@ -425,7 +499,10 @@ class NovaWakeWordEngine(
         ) {
             return StartResult.NO_PERMISSION
         }
-        val model = loadModel() ?: return StartResult.MODEL_INVALID
+        val model = loadModel() ?: run {
+            Log.e(TAG, "model load failed: $lastFailureDetail")
+            return StartResult.MODEL_INVALID
+        }
         val record = createRecord()
         if (record == null) {
             runCatching { model.close() }
@@ -434,8 +511,24 @@ class NovaWakeWordEngine(
         interpreter = model
         audioRecord = record
         hitTracker.reset()
+        val started = runCatching {
+            record.startRecording()
+            record.recordingState ==
+                AudioRecord.RECORDSTATE_RECORDING
+        }.onFailure {
+            lastFailureDetail = it.message ?: it.javaClass.simpleName
+        }.getOrDefault(false)
+        if (!started) {
+            Log.e(TAG, "startRecording failed: $lastFailureDetail")
+            runCatching { record.release() }
+            runCatching { model.close() }
+            interpreter = null; audioRecord = null
+            if (lastFailureDetail == null) {
+                lastFailureDetail = "recordingState != RECORDING"
+            }
+            return StartResult.MIC_FAILED
+        }
         isRunning = true
-        runCatching { record.startRecording() }
         worker = Thread({ captureLoop(record, model) },
             "nova-wake-word").apply {
             isDaemon = true
@@ -476,7 +569,13 @@ class NovaWakeWordEngine(
                     val read = record.read(
                         step, filled, step.size - filled
                     )
-                    if (read <= 0) break
+                    if (read < 0) {
+                        lastFailureDetail =
+                            "AudioRecord.read error $read"
+                        Log.e(TAG, lastFailureDetail!!)
+                        break
+                    }
+                    if (read == 0) break
                     filled += read
                 }
                 if (!isRunning || filled == 0) break
@@ -489,16 +588,23 @@ class NovaWakeWordEngine(
                 )
                 if (!ring.isFull) continue
                 val window = ring.snapshot()
-                // Silence gate: zero inference cost in silence.
-                if (!RmsGate.isAboveGate(
+                val rms = RmsGate.rms(window).toFloat()
+                // Silence gate: zero inference cost in silence
+                // (test meter forces inference for a live score).
+                if (!forceInference && !RmsGate.isAboveGate(
                         window, config.rmsGateThreshold
                     )
                 ) {
+                    onLevel?.invoke(rms, 0f)
                     hitTracker.feed(0f, System.currentTimeMillis())
                     continue
                 }
                 val confidence = runInference(model, window)
-                    ?: continue
+                if (confidence == null) {
+                    onLevel?.invoke(rms, 0f)
+                    continue
+                }
+                onLevel?.invoke(rms, confidence)
                 if (hitTracker.feed(
                         confidence, System.currentTimeMillis()
                     )
@@ -510,8 +616,14 @@ class NovaWakeWordEngine(
                     return
                 }
             }
-        } catch (_: Exception) {
-            // Mic/route failure: stop cleanly, never spin.
+        } catch (e: Exception) {
+            // Mic/route failure: surface, stop cleanly, never spin.
+            lastFailureDetail = e.message ?: e.javaClass.simpleName
+            Log.e(TAG, "capture loop failed", e)
+            WakeWordRuntime.update {
+                it.copy(running = false, rms = 0f, confidence = 0f,
+                    reason = "Mic band ho gaya: $lastFailureDetail")
+            }
             stop()
         }
     }
@@ -566,19 +678,39 @@ class NovaWakeWordEngine(
         scores[1].coerceIn(0f, 1f)
     }.getOrNull()
 
-    private fun loadModel(): Interpreter? = runCatching {
-        val fd = context.assets.openFd(config.modelFile)
-        val buffer: MappedByteBuffer = FileInputStream(
-            fd.fileDescriptor
-        ).channel.map(
-            FileChannel.MapMode.READ_ONLY,
-            fd.startOffset, fd.declaredLength
-        )
-        Interpreter(
-            buffer,
-            Interpreter.Options().setNumThreads(2)
-        )
-    }.getOrNull()
+    private fun loadModel(): Interpreter? {
+        // Fast path: mmap uncompressed asset (noCompress tflite).
+        runCatching {
+            val fd = context.assets.openFd(config.modelFile)
+            val buffer: MappedByteBuffer = FileInputStream(
+                fd.fileDescriptor
+            ).channel.map(
+                FileChannel.MapMode.READ_ONLY,
+                fd.startOffset, fd.declaredLength
+            )
+            return Interpreter(
+                buffer, Interpreter.Options().setNumThreads(2)
+            )
+        }.onFailure {
+            Log.w(TAG, "openFd mmap failed, byte fallback", it)
+        }
+        // Robust fallback: works even if the asset is compressed.
+        return runCatching {
+            val bytes = context.assets.open(config.modelFile)
+                .use { it.readBytes() }
+            require(bytes.isNotEmpty()) { "model asset empty" }
+            val buffer = ByteBuffer.allocateDirect(bytes.size)
+                .order(ByteOrder.nativeOrder())
+            buffer.put(bytes); buffer.rewind()
+            Interpreter(
+                buffer, Interpreter.Options().setNumThreads(2)
+            )
+        }.onFailure {
+            lastFailureDetail =
+                it.message ?: it.javaClass.simpleName
+            Log.e(TAG, "model byte-load failed", it)
+        }.getOrNull()
+    }
 
     @SuppressLint("MissingPermission")
     private fun createRecord(): AudioRecord? {
@@ -588,20 +720,32 @@ class NovaWakeWordEngine(
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuffer <= 0) return null
-        val record = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                config.sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuffer, config.stepSamples * 2 * 4)
-            )
-        }.getOrNull() ?: return null
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
+        for (source in intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )) {
+            val record = runCatching {
+                AudioRecord(
+                    source,
+                    config.sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuffer, config.stepSamples * 2 * 4)
+                )
+            }.onFailure {
+                lastFailureDetail =
+                    it.message ?: it.javaClass.simpleName
+                Log.w(TAG, "AudioRecord source $source failed", it)
+            }.getOrNull() ?: continue
+            if (record.state == AudioRecord.STATE_INITIALIZED) {
+                return record
+            }
+            lastFailureDetail =
+                "AudioRecord state=${record.state} source=$source"
+            Log.w(TAG, lastFailureDetail!!)
             runCatching { record.release() }
-            return null
         }
-        return record
+        return null
     }
 
     companion object {

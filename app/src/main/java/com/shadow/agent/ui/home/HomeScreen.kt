@@ -132,6 +132,8 @@ fun HomeScreen(
     val accessibilityConnected by container.accessibilityConnected
         .collectAsState()
     val micAmplitude by container.audioEngine.micAmplitude.collectAsState()
+    val wakeStatus by com.shadow.agent.invocation.WakeWordRuntime
+        .status.collectAsState()
     val playbackAmplitude by container.audioEngine.playbackAmplitude
         .collectAsState()
     val speaking by container.audioEngine.isSpeaking.collectAsState()
@@ -297,6 +299,7 @@ fun HomeScreen(
                                 .get(Calendar.HOUR_OF_DAY)
                         ),
                         connection = connection,
+                        wakeStatus = wakeStatus,
                         accessibilityActive = accessibilityConnected ||
                             isAccessibilityEnabled(context),
                         micActive = micActive,
@@ -483,6 +486,7 @@ private fun HomeContent(
     palette: ShadowPalette,
     greeting: String,
     connection: ConnectionState,
+    wakeStatus: com.shadow.agent.invocation.WakeWordRuntime.Status,
     accessibilityActive: Boolean,
     micActive: Boolean,
     speaking: Boolean,
@@ -564,12 +568,18 @@ private fun HomeContent(
                 palette = palette,
                 icon = Icons.Filled.Mic,
                 title = "Voice",
-                value = if (connection == ConnectionState.CONNECTED) {
-                    "Live"
-                } else {
-                    "Standby"
+                value = when {
+                    connection == ConnectionState.CONNECTED -> "Live"
+                    wakeStatus.running -> "Listening (\"Hey Nova\")"
+                    else -> "Standby"
                 },
-                detail = "Gemini",
+                detail = if (connection ==
+                    ConnectionState.CONNECTED
+                ) {
+                    "Gemini"
+                } else {
+                    wakeStatus.reason
+                },
                 modifier = Modifier.weight(1f),
                 onClick = onVoiceCard
             )
