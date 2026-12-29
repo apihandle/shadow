@@ -267,3 +267,26 @@ that pauses the service engine while testing. Log-mel parity
 with the Python training pipeline is unit-tested against
 numpy-computed values; real TFLite load + silence inference
 is an instrumented test.
+
+## v1.5.16 — Speed, control reliability, permission onboarding
+
+First-launch permission checklist (mic, notifications API 33+,
+overlay, accessibility + restricted-settings note; optional
+write-settings/DND) with live Granted/Required/Optional badges
+refreshed on resume, reachable from Home Control card and
+Settings; screen-control pre-flight guard opens Accessibility
+Settings instead of failing silently. Default live model is
+now gemini-live-1 (fast, MINIMAL thinking; Study MEDIUM;
+gemini-4-live remains the free-tier option; implicit caching
+is automatic on gemini-live-1, no client field). Compact
+pruned indexed UI tree (60-node / 4800-char caps) with delta
+snapshots and full fallback on index shift. New compound
+tools type_and_submit + open_app_and_wait (46 tools total).
+Event-driven settle wait (180ms debounce, 1000ms cap) replaces
+fixed sleeps; 3-tier verified click (node/ancestor/gesture
+with IME-occlusion + SafetyGate region checks,
+SCREEN_CHANGED vs NO_EFFECT), verified text injection
+(SET_TEXT -> focus+PASTE, clipboard save/restore),
+scroll_and_find duplicate-hash stop, 250ms tap indicator.
+SafetyGate hard blocks preserved and extended to blind
+coordinate taps.

@@ -521,9 +521,29 @@ object ScrollLogic {
         scrollsDone: Int,
         maxScrolls: Int,
         lastContentChanged: Boolean
+    ): String = findStep(
+        found, scrollsDone, maxScrolls, lastContentChanged,
+        duplicateHash = false
+    )
+
+    /**
+     * scroll_and_find decision with cycle detection (v1.5.16):
+     * [duplicateHash] means the current screen hash was already
+     * seen earlier in this search (A -> B -> A loop in a carousel
+     * or recycling feed), so scrolling further only revisits
+     * screens: STOP_DUPLICATE. The step budget ([maxScrolls],
+     * clamped 0..20) and the unchanged-hash end stop still apply.
+     */
+    fun findStep(
+        found: Boolean,
+        scrollsDone: Int,
+        maxScrolls: Int,
+        lastContentChanged: Boolean,
+        duplicateHash: Boolean
     ): String = when {
         found -> "FOUND"
         scrollsDone >= maxScrolls.coerceIn(0, 20) -> "STOP_MAX"
+        scrollsDone > 0 && duplicateHash -> "STOP_DUPLICATE"
         scrollsDone > 0 && !lastContentChanged -> "STOP_END"
         else -> "SCROLL_AGAIN"
     }

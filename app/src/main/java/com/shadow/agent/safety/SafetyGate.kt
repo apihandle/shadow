@@ -1,5 +1,6 @@
 package com.shadow.agent.safety
 
+import com.shadow.agent.accessibility.AgentLogic
 import com.shadow.agent.accessibility.UiElement
 import com.shadow.agent.superassistant.SuperAssistantLogic
 
@@ -100,6 +101,116 @@ class SafetyGate {
 
         // ---- SAFE ------------------------------------------------------
         return SafetyVerdict(RiskLevel.SAFE, "Safe action")
+    }
+
+    // ---- Additive hard-block helpers (v1.5.16) -------------------
+    // evaluate() above is unchanged. These guard the paths that
+    // have no confirmation card to fall back on: blind gesture /
+    // coordinate taps, text injection, and screen vision. A
+    // non-null return is a hard block: the action must not run.
+
+    /**
+     * Hard block for a tap whose exact target is known only by
+     * label/point (gesture tier, tap_coordinates): password
+     * field, OTP/PIN/CVV/UPI-PIN target, factory-reset /
+     * device-admin target or screen, and — when
+     * [includePaymentPackage] — any banking/UPI/payment app in
+     * the foreground (a blind gesture there is never allowed;
+     * precise ACTION_CLICK on a resolved, gate-evaluated node is
+     * a different path). [includePaymentLabel] additionally
+     * blocks pay/upi/transfer-style labels, for coordinate taps
+     * where no confirmation flow exists for the actual button
+     * under the point. Code-entry phrases are matched on the
+     * target label, not the whole screen, so unrelated targets
+     * on an OTP screen stay tappable by precise ACTION_CLICK;
+     * only the blind gesture/coordinate tap on an OTP/PIN-style
+     * target is refused. Typing and vision use the stricter
+     * helpers below.
+     */
+    fun hardBlockReason(
+        packageName: String,
+        targetLabel: String,
+        targetIsPassword: Boolean,
+        screenText: String = "",
+        includePaymentPackage: Boolean = true,
+        includePaymentLabel: Boolean = false
+    ): String? {
+        if (targetIsPassword) {
+            return "Nova never touches password fields"
+        }
+        val label = normalize(targetLabel)
+        if (containsAny(label, BLOCKED_PHRASES) ||
+            containsAny(normalize(screenText), BLOCKED_SCREEN_PHRASES)
+        ) {
+            return "This action is blocked for your safety"
+        }
+        if (containsAny(label, CODE_ENTRY_PHRASES)) {
+            return "Nova never enters OTP or PIN codes"
+        }
+        if (includePaymentPackage &&
+            AgentLogic.isPaymentPackage(packageName)
+        ) {
+            return "Nova never taps inside banking, UPI or " +
+                "payment apps"
+        }
+        if (includePaymentLabel &&
+            containsAny(label, PAYMENT_PHRASES)
+        ) {
+            return "This looks like a payment or purchase"
+        }
+        return null
+    }
+
+    /**
+     * Hard block for text injection: password field, or an
+     * OTP/PIN/CVV/UPI-PIN field/screen (matched on the field
+     * label AND the screen, mirroring evaluate()'s TYPE rule),
+     * or a factory-reset/device-admin screen. Typing ordinary
+     * text inside a payment app (e.g. a search box) is not
+     * hard-blocked here; the payment action itself still goes
+     * through evaluate()'s confirmation.
+     */
+    fun typeBlockReason(
+        packageName: String,
+        targetLabel: String,
+        targetIsPassword: Boolean,
+        screenText: String = ""
+    ): String? {
+        if (targetIsPassword) {
+            return "Nova never touches password fields"
+        }
+        val label = normalize(targetLabel)
+        val screen = normalize(screenText)
+        if (containsAny(label, BLOCKED_PHRASES) ||
+            containsAny(screen, BLOCKED_SCREEN_PHRASES)
+        ) {
+            return "This action is blocked for your safety"
+        }
+        if (containsAny(label, CODE_ENTRY_PHRASES) ||
+            containsAny(screen, CODE_ENTRY_PHRASES)
+        ) {
+            return "Nova never enters OTP or PIN codes"
+        }
+        return null
+    }
+
+    /**
+     * Hard block for screen vision (see_screen / OCR screenshot):
+     * banking/UPI/payment app in the foreground, a focused
+     * password field, or a focused OTP/PIN-style editable.
+     * Mirrors AgentLogic.screenshotBlocked so the executor-side
+     * guard and the tool-side guard can never disagree.
+     */
+    fun visionBlockReason(
+        packageName: String,
+        focusedIsPassword: Boolean,
+        focusedSensitiveLabel: Boolean
+    ): String? = when {
+        AgentLogic.isPaymentPackage(packageName) ->
+            "Nova never screenshots banking, UPI or payment apps"
+        focusedIsPassword || focusedSensitiveLabel ->
+            "Nova never screenshots password or OTP fields"
+        else -> null
     }
 
     private fun normalize(value: String): String =

@@ -202,12 +202,12 @@ private fun ApiKeyPage(container: AppContainer, onNext: () -> Unit) {
             )
             Spacer(Modifier.height(10.dp))
             ModelChoice(
-                label = "gemini-4-live · Free Tier — Default",
+                label = LiveProtocol.FREE_TIER_MODEL_LABEL,
                 selected = selectedModel == LiveProtocol.FREE_TIER_MODEL
             ) { selectedModel = LiveProtocol.FREE_TIER_MODEL }
             Spacer(Modifier.height(8.dp))
             ModelChoice(
-                label = "gemini-live-1 · Paid Tier",
+                label = LiveProtocol.DEFAULT_MODEL_LABEL,
                 selected = selectedModel == LiveProtocol.PAID_TIER_MODEL
             ) { selectedModel = LiveProtocol.PAID_TIER_MODEL }
             Spacer(Modifier.height(16.dp))

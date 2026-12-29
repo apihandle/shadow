@@ -266,7 +266,10 @@ class GeminiLiveClient(
         openSocket(includeSpeechConfig = true)
     }
 
-    private fun openSocket(includeSpeechConfig: Boolean) {
+    private fun openSocket(
+        includeSpeechConfig: Boolean,
+        includeThinkingConfig: Boolean = true
+    ) {
         // Route mic/TTS to connected earbuds for this session;
         // idempotent, phone fallback when unavailable (v1.5.5).
         audioRouter?.start()
@@ -280,7 +283,7 @@ class GeminiLiveClient(
             request,
             Listener(
                 lastModel, lastVoice, includeSpeechConfig,
-                studyMode, studyProfile
+                studyMode, studyProfile, includeThinkingConfig
             )
         )
         startSetupTimeout()
@@ -468,7 +471,8 @@ class GeminiLiveClient(
         private val voiceName: String,
         private val includeSpeechConfig: Boolean,
         private val listenerStudyMode: Boolean,
-        private val listenerProfile: StudyProfile?
+        private val listenerProfile: StudyProfile?,
+        private val includeThinkingConfig: Boolean = true
     ) : WebSocketListener() {
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -476,6 +480,7 @@ class GeminiLiveClient(
                 LiveProtocol.buildSetupJson(
                     model, voiceName, includeSpeechConfig,
                     studyMode = listenerStudyMode,
+                    includeThinkingConfig = includeThinkingConfig,
                     profile = listenerProfile,
                     language = languageMode
                 )
@@ -637,8 +642,9 @@ class GeminiLiveClient(
                 }
                 return
             }
-            // Setup rejected (e.g. invalid voice): one fallback retry
-            // without speechConfig before surfacing the exact error.
+            // Setup rejected (e.g. invalid voice/thinking level):
+            // one fallback retry without the optional speech and
+            // thinking configs before surfacing the exact error.
             if (!wasSetup && (code == 1007 || code == 1008) &&
                 trySpeechConfigFallback()
             ) return
@@ -648,14 +654,17 @@ class GeminiLiveClient(
             scheduleReconnect()
         }
 
-        /** Returns true if a no-speechConfig retry was started. */
+        /** Returns true if a bare-setup retry was started. */
         private fun trySpeechConfigFallback(): Boolean {
             if (!includeSpeechConfig || speechConfigFallbackTried) {
                 return false
             }
             speechConfigFallbackTried = true
             this@GeminiLiveClient.webSocket = null
-            openSocket(includeSpeechConfig = false)
+            openSocket(
+                includeSpeechConfig = false,
+                includeThinkingConfig = false
+            )
             return true
         }
     }

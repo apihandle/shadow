@@ -825,6 +825,217 @@ object ReliabilityLogic {
 }
 
 /**
+ * Pure v1.5.16 control-reliability logic (no Android APIs, JVM
+ * unit-tested): event-driven settle decisions, 3-tier verified
+ * click planning + gesture-point occlusion, text-injection
+ * verification steps, and the Volume-Down double-press detector.
+ */
+
+/** Axis-aligned pixel rectangle (right/bottom exclusive). */
+data class PxRect(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+) {
+    val width: Int get() = right - left
+    val height: Int get() = bottom - top
+    fun contains(x: Int, y: Int): Boolean =
+        x in left until right && y in top until bottom
+}
+
+object EventSettleLogic {
+
+    /** Quiet window after the last UI event before "settled". */
+    const val DEBOUNCE_MS = 180L
+
+    /** Hard cap for one event-driven settle wait. */
+    const val MAX_WAIT_MS = 1_000L
+
+    /**
+     * Settle decision for an event-driven wait that started at
+     * [startedAtMs], last saw a TYPE_WINDOW_STATE_CHANGED /
+     * TYPE_WINDOW_CONTENT_CHANGED event at [lastEventAtMs]
+     * (0 = none known), evaluated at [nowMs]:
+     * SETTLED once [debounceMs] passed with no new event,
+     * TIMEOUT at [maxMs] from the start, else WAITING.
+     *
+     * The quiet window never starts before the wait itself: a
+     * screen that was already quiet long before the action still
+     * gets one full debounce window, so an event that is merely
+     * late (action -> event latency) cannot fake a settle.
+     */
+    fun decision(
+        startedAtMs: Long,
+        lastEventAtMs: Long,
+        nowMs: Long,
+        debounceMs: Long = DEBOUNCE_MS,
+        maxMs: Long = MAX_WAIT_MS
+    ): String {
+        val quietSince = maxOf(startedAtMs, lastEventAtMs)
+            .coerceAtMost(nowMs)
+        return when {
+            nowMs - startedAtMs >= maxMs -> "TIMEOUT"
+            nowMs - quietSince >= debounceMs -> "SETTLED"
+            else -> "WAITING"
+        }
+    }
+
+    /**
+     * Milliseconds until the next decision point (debounce expiry
+     * or the max cap, whichever is sooner); 0 when [decision] is
+     * already SETTLED/TIMEOUT. Lets the caller sleep exactly
+     * until it must re-check instead of polling on a fixed tick.
+     */
+    fun waitMs(
+        startedAtMs: Long,
+        lastEventAtMs: Long,
+        nowMs: Long,
+        debounceMs: Long = DEBOUNCE_MS,
+        maxMs: Long = MAX_WAIT_MS
+    ): Long {
+        if (decision(startedAtMs, lastEventAtMs, nowMs,
+                debounceMs, maxMs) != "WAITING"
+        ) return 0L
+        val quietSince = maxOf(startedAtMs, lastEventAtMs)
+            .coerceAtMost(nowMs)
+        val untilSettled = quietSince + debounceMs - nowMs
+        val untilTimeout = startedAtMs + maxMs - nowMs
+        return minOf(untilSettled, untilTimeout).coerceAtLeast(1L)
+    }
+}
+
+/** One tier of the 3-tier verified click, in attempt order. */
+enum class ClickTier { NODE, ANCESTOR, GESTURE }
+
+object ClickTierLogic {
+
+    const val SCREEN_CHANGED = "SCREEN_CHANGED"
+    const val SCREEN_UNCHANGED = ReliabilityLogic.NO_EFFECT
+
+    /**
+     * Tier plan for one verified click: ACTION_CLICK on the node
+     * itself first (some WebView/custom nodes accept it even when
+     * isClickable is false), then the nearest clickable ancestor
+     * (skipped when it IS the node), then a dispatchGesture at
+     * the bounds centre — only when [gesturePointAllowed] (point
+     * verified outside the IME window and outside every
+     * SafetyGate hard-blocked region).
+     */
+    fun plan(
+        hasClickableAncestor: Boolean,
+        ancestorIsTarget: Boolean,
+        gesturePointAllowed: Boolean
+    ): List<ClickTier> = buildList {
+        add(ClickTier.NODE)
+        if (hasClickableAncestor && !ancestorIsTarget) {
+            add(ClickTier.ANCESTOR)
+        }
+        if (gesturePointAllowed) add(ClickTier.GESTURE)
+    }
+
+    /**
+     * Gesture-point verdict: OK / IN_IME (point inside the
+     * TYPE_INPUT_METHOD window — tapping there would hit the
+     * keyboard, never the target) / BLOCKED_REGION (SafetyGate
+     * hard block) / OFF_SCREEN. Pure; the caller supplies the
+     * live IME bounds and the SafetyGate verdict.
+     */
+    fun gesturePointVerdict(
+        x: Int,
+        y: Int,
+        imeBounds: PxRect?,
+        safetyBlocked: Boolean,
+        screenWidthPx: Int,
+        screenHeightPx: Int
+    ): String = when {
+        screenWidthPx > 0 && screenHeightPx > 0 &&
+            (x !in 0 until screenWidthPx ||
+                y !in 0 until screenHeightPx) -> "OFF_SCREEN"
+        imeBounds != null && imeBounds.contains(x, y) -> "IN_IME"
+        safetyBlocked -> "BLOCKED_REGION"
+        else -> "OK"
+    }
+
+    /** Post-action hash verdict token for the tap result. */
+    fun screenChangeToken(
+        beforeHash: String,
+        afterHash: String
+    ): String = if (beforeHash != afterHash) {
+        SCREEN_CHANGED
+    } else {
+        SCREEN_UNCHANGED
+    }
+
+    /** Success status per tier once the screen hash changed. */
+    fun successStatus(tier: ClickTier): String = when (tier) {
+        ClickTier.GESTURE -> "GESTURE_OK_CHANGED"
+        ClickTier.NODE, ClickTier.ANCESTOR -> "CLICK_OK_CHANGED"
+    }
+}
+
+object TextInjectionLogic {
+
+    /**
+     * True when the field now holds exactly [expected] (trimmed
+     * comparison only). A mere contains() is NOT verification:
+     * pre-existing text containing the expected string would fake
+     * success when the injection actually failed.
+     */
+    fun isVerified(observed: String?, expected: String): Boolean =
+        observed != null && observed.trim() == expected.trim()
+
+    /**
+     * Injection step decision: VERIFIED / TRY_PASTE (SET_TEXT
+     * did not verify, paste fallback not yet tried) / FAILED.
+     * [setTextReturned] is deliberately not trusted on its own —
+     * ACTION_SET_TEXT can return true without the text landing,
+     * and false after landing; only the re-read field text
+     * decides.
+     */
+    fun step(
+        observedAfterSetText: String?,
+        expected: String,
+        pasteTried: Boolean,
+        observedAfterPaste: String? = null
+    ): String = when {
+        isVerified(observedAfterSetText, expected) -> "VERIFIED"
+        !pasteTried -> "TRY_PASTE"
+        isVerified(observedAfterPaste, expected) -> "VERIFIED"
+        else -> "FAILED"
+    }
+}
+
+/**
+ * Volume-Down x2 emergency-stop detector (pure): two ACTION_DOWN
+ * presses (repeatCount 0, key auto-repeat never counts) within
+ * [windowMs] fire exactly once, then the detector resets so the
+ * next press starts a fresh pair.
+ */
+class DoublePressDetector(
+    private val windowMs: Long = DEFAULT_WINDOW_MS
+) {
+    private var lastPressAtMs: Long = 0L
+
+    /** True only on the second press of a qualifying pair. */
+    fun onPress(nowMs: Long, repeatCount: Int = 0): Boolean {
+        if (repeatCount != 0) return false
+        val isDouble = lastPressAtMs != 0L &&
+            nowMs - lastPressAtMs in 0..windowMs
+        lastPressAtMs = if (isDouble) 0L else nowMs
+        return isDouble
+    }
+
+    fun reset() {
+        lastPressAtMs = 0L
+    }
+
+    companion object {
+        const val DEFAULT_WINDOW_MS = 600L
+    }
+}
+
+/**
  * Serializes every dispatchGesture behind one coroutine Mutex so
  * gestures never overlap (Chrome/WebView reliability). Tracks the
  * max concurrency so tests can prove serialization.

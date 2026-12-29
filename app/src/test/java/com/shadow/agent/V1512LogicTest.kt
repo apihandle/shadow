@@ -32,7 +32,7 @@ import org.junit.Test
 /**
  * v1.5.12: Material You/adaptive branching, zero-WakeLock
  * Pomodoro math/state/notification discipline, permission-free
- * semantic haptic mapping, pomodoro local commands, 44 tools.
+ * semantic haptic mapping, pomodoro local commands, 46 tools.
  */
 class V1512LogicTest {
 
@@ -439,11 +439,11 @@ class V1512LogicTest {
     }
 
     @Test
-    fun `44 tools including pomodoro mapped`() {
+    fun `46 tools including pomodoro mapped`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(44, names.size)
+        assertEquals(46, names.size)
         assertTrue("pomodoro_timer" in names)
         assertTrue(
             LiveProtocol.plannedActionFor(

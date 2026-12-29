@@ -92,10 +92,32 @@ sealed interface ServerEvent {
  */
 object LiveProtocol {
 
-    /** Free-tier default so AI Studio keys work out of the box. */
-    const val DEFAULT_MODEL = "gemini-4-live"
+    /**
+     * Speed default: gemini-live-1 (paid tier, fastest turns,
+     * automatic implicit caching). gemini-4-live stays selectable
+     * for free-tier keys, which cannot use the default.
+     */
+    const val DEFAULT_MODEL = "gemini-live-1"
     const val FREE_TIER_MODEL = "gemini-4-live"
     const val PAID_TIER_MODEL = "gemini-live-1"
+
+    /** Model-picker labels (single source for onboarding/settings). */
+    const val DEFAULT_MODEL_LABEL =
+        "gemini-live-1 · Paid Tier — Default (Fast)"
+    const val FREE_TIER_MODEL_LABEL = "gemini-4-live · Free Tier"
+
+    /**
+     * Thinking levels for setup generationConfig.thinkingConfig
+     * (BidiGenerateContent enum casing). Normal mode is MINIMAL
+     * (fastest turn); Study Mode gets MEDIUM for multi-step
+     * tutoring. thinkingBudget is rejected by both live models,
+     * so it is never sent.
+     */
+    const val NORMAL_THINKING_LEVEL = "MINIMAL"
+    const val STUDY_THINKING_LEVEL = "MEDIUM"
+
+    fun thinkingLevelFor(studyMode: Boolean): String =
+        if (studyMode) STUDY_THINKING_LEVEL else NORMAL_THINKING_LEVEL
     const val DEFAULT_VOICE = "Kore"
     // Widely-valid prebuilt voices only (Fola is rejected by
     // gemini-4-live setups on some keys, so it is not offered).
@@ -106,7 +128,8 @@ object LiveProtocol {
     /** Sanitizes a persisted voice; unknown/legacy values -> Kore. */
     fun sanitizeVoice(stored: String?): String =
         stored?.takeIf { it in VOICE_PRESETS } ?: DEFAULT_VOICE
-    val MODEL_OPTIONS = listOf(FREE_TIER_MODEL, PAID_TIER_MODEL)
+    /** Default first, free-tier fallback second. */
+    val MODEL_OPTIONS = listOf(PAID_TIER_MODEL, FREE_TIER_MODEL)
 
     /**
      * Normal-mode instruction (compat for existing callers/tests).
@@ -123,6 +146,14 @@ object LiveProtocol {
         add(declaration(
             "open_app", "Open an installed app by its name.",
             mapOf("app_name" to "App name, e.g. WhatsApp or YouTube.")
+        ))
+        add(declaration(
+            "open_app_and_wait",
+            "Compound fast-path: open an app by name AND wait until " +
+                "it is foreground/settled, returning the compact " +
+                "screen snapshot in the same call. Prefer this over " +
+                "open_app + get_screen_elements.",
+            mapOf("appName" to "App name, e.g. WhatsApp or YouTube.")
         ))
         add(declaration("go_home", "Go to the Android home screen.", emptyMap()))
         add(declaration("go_back", "Press the Android back button.", emptyMap()))
@@ -176,12 +207,36 @@ object LiveProtocol {
             ),
             required = listOf("text")
         ))
+        add(typedDeclaration(
+            "type_and_submit",
+            "Compound fast-path: type text into the input at index " +
+                "and press Enter/Search in ONE call (search boxes). " +
+                "Prefer this over type_text + press_enter. For a " +
+                "public send/post/comment use send=true with " +
+                "confirmed=true only after explicit user approval " +
+                "(explicit send karo with the text counts).",
+            listOf(
+                Triple("index", "INTEGER",
+                    "Index of the input box from the latest snapshot."),
+                Triple("text", "STRING", "The exact text to type."),
+                Triple("pressEnter", "BOOLEAN",
+                    "Press Enter/Search after typing. Default true."),
+                Triple("send", "BOOLEAN",
+                    "Public send/post/comment intent (Tier-2)."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved sending (Tier-2).")
+            ),
+            required = listOf("index", "text")
+        ))
         add(declaration(
             "get_screen_elements",
-            "Inspect the current screen: package name and visible " +
-                "interactive elements, each with a sequential index " +
-                "([1], [2], ... up to 60), text, description, bounds. " +
-                "Call this before tapping, then tap_element by index.",
+            "Inspect the current screen: compact lines " +
+                "[n] role \"label\" flags bounds for actionable/" +
+                "informative elements only (up to 60). Same-app " +
+                "repeats may return delta=true with only " +
+                "added/changed (+) and removed (-) lines; " +
+                "unchanged indexes stay valid. Call this before " +
+                "tapping, then tap_element by index.",
             emptyMap()
         ))
         add(declaration(
@@ -214,7 +269,9 @@ object LiveProtocol {
         add(declaration(
             "open_settings", "Open Android Settings, optionally a section.",
             mapOf("setting" to "Section: accessibility, wifi, bluetooth, " +
-                "display, sound, apps, battery, or empty for main settings.")
+                "display, sound, apps, battery, location, security, " +
+                "privacy, notifications, language, date, storage, " +
+                "nfc, or empty for main settings.")
         ))
         add(declaration(
             "see_screen",
@@ -355,9 +412,9 @@ object LiveProtocol {
         add(declaration(
             "open_system_panel",
             "Open a system panel directly: wifi, internet, " +
-                "volume, bluetooth, or battery.",
+                "volume, bluetooth, battery, nfc, or location.",
             mapOf("panel" to "wifi | internet | volume | " +
-                "bluetooth | battery")
+                "bluetooth | battery | nfc | location")
         ))
         add(typedDeclaration(
             "get_unread_notifications",
@@ -645,13 +702,20 @@ object LiveProtocol {
     /**
      * BidiGenerateContentSetup message — exact supported fields only.
      * [includeSpeechConfig] = false is the one-shot fallback retry if
-     * the server rejects the voice preset (close 1007/1008).
+     * the server rejects the voice preset (close 1007/1008); that
+     * retry also drops thinkingConfig ([includeThinkingConfig]).
+     *
+     * Implicit caching needs no client field: gemini-live-1 caches
+     * the repeated system-instruction/tool prefix automatically
+     * (gemini-4-live has no caching). No cachedContent/explicit
+     * cache field is sent — inventing one would break setup.
      */
     fun buildSetupJson(
         model: String,
         voiceName: String,
         includeSpeechConfig: Boolean = true,
         studyMode: Boolean = false,
+        includeThinkingConfig: Boolean = true,
         profile: StudyProfile? = null,
         language: com.shadow.agent.language.NovaLanguage =
             com.shadow.agent.language.NovaLanguage.DEFAULT
@@ -662,6 +726,14 @@ object LiveProtocol {
                 putJsonObject("generationConfig") {
                     putJsonArray("responseModalities") {
                         add(JsonPrimitive("AUDIO"))
+                    }
+                    if (includeThinkingConfig) {
+                        putJsonObject("thinkingConfig") {
+                            put(
+                                "thinkingLevel",
+                                thinkingLevelFor(studyMode)
+                            )
+                        }
                     }
                     if (includeSpeechConfig) {
                         putJsonObject("speechConfig") {
@@ -766,6 +838,15 @@ object LiveProtocol {
     fun submitArg(call: ToolCall): Boolean =
         call.args["submit"]?.lowercase() != "false"
 
+    /** type_and_submit pressEnter flag; default true. */
+    fun pressEnterArg(call: ToolCall): Boolean =
+        (call.args["pressEnter"] ?: call.args["submit"])
+            ?.lowercase() != "false"
+
+    /** open_app_and_wait app name (appName, app_name alias). */
+    fun appNameArg(call: ToolCall): String =
+        call.args["appName"] ?: call.args["app_name"].orEmpty()
+
     /** toolResponse matched to the originating call by id. */
     fun buildToolResponseJson(call: ToolCall, outcome: ToolOutcome): String =
         buildJsonObject {
@@ -788,6 +869,10 @@ object LiveProtocol {
         "open_app" -> PlannedAction(
             AgentActionType.OPEN_APP, text = call.args["app_name"].orEmpty()
         )
+        // Same SafetyGate tier as open_app (payment apps confirm).
+        "open_app_and_wait" -> PlannedAction(
+            AgentActionType.OPEN_APP, text = appNameArg(call)
+        )
         "go_home" -> PlannedAction(AgentActionType.HOME)
         "go_back" -> PlannedAction(AgentActionType.BACK)
         "scroll" -> PlannedAction(
@@ -805,6 +890,12 @@ object LiveProtocol {
                 ?: call.args["index"].orEmpty()
         )
         "type_text" -> PlannedAction(
+            AgentActionType.TYPE, text = call.args["text"].orEmpty()
+        )
+        // Same SafetyGate tier as type_text (OTP/PIN blocked,
+        // sending/payment phrases confirm in strict mode); the
+        // public-send confirm is enforced again in ToolExecutor.
+        "type_and_submit" -> PlannedAction(
             AgentActionType.TYPE, text = call.args["text"].orEmpty()
         )
         "get_screen_elements" -> PlannedAction(AgentActionType.WAIT)
@@ -989,6 +1080,10 @@ object LiveProtocol {
 
     /** Tools that work without the accessibility service. */
     val ACCESSIBILITY_OPTIONAL_TOOLS = setOf(
+        // Launcher intent works without accessibility; the
+        // foreground wait/snapshot is verified only when the
+        // service is on (result says so honestly otherwise).
+        "open_app_and_wait",
         "open_settings", "web_search", "save_study_profile",
         "save_study_flashcard", "start_revision_quiz",
         "system_action", "set_alarm", "set_timer", "open_url",
@@ -1070,7 +1165,8 @@ object LiveProtocol {
     fun friendlyError(httpCode: Int?, detail: String?): String = when {
         httpCode == 400 ->
             "Gemini rejected the request (400). Check the model name in " +
-                "Settings — gemini-live-1 needs a paid-tier API key."
+                "Settings — gemini-live-1 needs a paid-tier API key; " +
+                "free-tier keys should pick gemini-4-live."
         httpCode == 401 || httpCode == 403 ->
             "Your Gemini API key was rejected ($httpCode). Paste a valid " +
                 "key in Settings and try again."

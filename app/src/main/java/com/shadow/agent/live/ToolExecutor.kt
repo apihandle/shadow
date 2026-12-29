@@ -21,6 +21,7 @@ import com.shadow.agent.accessibility.StuckLoopDetector
 import android.app.SearchManager
 import android.net.Uri
 import com.shadow.agent.accessibility.UiElement
+import com.shadow.agent.accessibility.UiSnapshotText
 import com.shadow.agent.safety.AgentActionType
 import com.shadow.agent.safety.PlannedAction
 import com.shadow.agent.safety.RiskLevel
@@ -347,6 +348,7 @@ class ToolExecutor(
             }
         }
         when (call.name) {
+            "open_app_and_wait" -> return openAppAndWait(call)
             "system_action" -> return systemAction(call)
             "set_alarm" -> return setAlarm(call)
             "set_timer" -> return setTimer(call)
@@ -386,28 +388,12 @@ class ToolExecutor(
             val snap = service.captureSnapshot()
             service.rememberSnapshot(snap)
             expectedPackage = snap.packageName
-            val rawNodes = snap.elements.map { it.toRawNode() }
-            val body = if (snap.packageName == lastSentPackage &&
-                lastSentElements.isNotEmpty()
-            ) {
-                ReliabilityLogic.deltaJson(
-                    snap.packageName, lastSentElements, rawNodes,
-                    snap.keyboardOpen, snap.keyboardTopNorm
-                )
-            } else {
-                ScreenLogic.snapshotJson(
-                    snap.packageName, rawNodes,
-                    snap.keyboardOpen, snap.keyboardTopNorm,
-                    snap.isDismissiblePopup
-                )
-            }
-            lastSentPackage = snap.packageName
-            lastSentElements = rawNodes
             return ToolOutcome(
                 ToolDecision.EXECUTE,
                 "Screen elements (tap by index; " +
                     "occludedByKeyboard elements are behind the " +
-                    "keyboard, never tap them): " + body
+                    "keyboard, never tap them):\n" +
+                    snapshotBody(snap)
             )
         }
         if (call.name == "see_screen") {
@@ -560,15 +546,57 @@ class ToolExecutor(
                     } + screenSuffix(service)
                 )
             }
-            "type_text" -> {
+            "type_text", "type_and_submit" -> {
                 val sendIntent = ScrollLogic.boolArg(
                     call.args["send"]
                 )
+                if (call.name == "type_and_submit") {
+                    val index = AgentLogic.parseIndex(
+                        call.args["index"]
+                    ) ?: return ToolOutcome(
+                        ToolDecision.EXECUTE,
+                        "type_and_submit needs the input index " +
+                            "from the latest snapshot."
+                    )
+                    val atIndex = snapshot.elementById(index)
+                    if (atIndex != null && !atIndex.isEditable) {
+                        return ToolOutcome(
+                            ToolDecision.EXECUTE,
+                            "Element [$index] is not an input " +
+                                "box. Call get_screen_elements " +
+                                "and retry with the input index."
+                        )
+                    }
+                    // Tier-2 public send/post/comment: same
+                    // confirm rule as submit_active_input.
+                    if (sendIntent &&
+                        !ScrollLogic.boolArg(
+                            call.args["confirmed"]
+                        )
+                    ) {
+                        onConfirmationNeeded("Send/Post karun?")
+                        return ToolOutcome(
+                            ToolDecision.NEEDS_CONFIRMATION,
+                            "Tier-2 public send/post: ask the " +
+                                "user to confirm, then retry " +
+                                "type_and_submit with " +
+                                "confirmed=true. Explicit send " +
+                                "karo instruction counts as " +
+                                "confirmation."
+                        )
+                    }
+                }
                 val result = service.actionExecutor
                     .typeTextAdvanced(
                         text = call.args["text"].orEmpty(),
                         targetHint = call.args["target"],
-                        submit = LiveProtocol.submitArg(call),
+                        submit = if (call.name ==
+                            "type_and_submit"
+                        ) {
+                            LiveProtocol.pressEnterArg(call)
+                        } else {
+                            LiveProtocol.submitArg(call)
+                        },
                         index = AgentLogic.parseIndex(
                             call.args["index"]
                         ),
@@ -745,6 +773,9 @@ class ToolExecutor(
             ScrollLogic.boolArg(call.args["confirmed"])
         call.name == "type_text" ->
             ScrollLogic.boolArg(call.args["send"])
+        call.name == "type_and_submit" ->
+            ScrollLogic.boolArg(call.args["send"]) &&
+                ScrollLogic.boolArg(call.args["confirmed"])
         else -> false
     }
 
@@ -842,6 +873,22 @@ class ToolExecutor(
             "sound" -> Settings.ACTION_SOUND_SETTINGS
             "apps" -> Settings.ACTION_APPLICATION_SETTINGS
             "battery" -> Settings.ACTION_BATTERY_SAVER_SETTINGS
+            "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            "security" -> Settings.ACTION_SECURITY_SETTINGS
+            "privacy" -> Settings.ACTION_PRIVACY_SETTINGS
+            // No public constant for the notifications list.
+            "notifications", "notification" ->
+                "android.settings.NOTIFICATION_SETTINGS"
+            "language", "locale" -> Settings.ACTION_LOCALE_SETTINGS
+            "date", "time", "datetime" -> Settings.ACTION_DATE_SETTINGS
+            "storage" -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
+            "nfc" -> Settings.ACTION_NFC_SETTINGS
+            "volume", "sound_panel" ->
+                if (Build.VERSION.SDK_INT >= 29) {
+                    Settings.Panel.ACTION_VOLUME
+                } else {
+                    Settings.ACTION_SOUND_SETTINGS
+                }
             else -> Settings.ACTION_SETTINGS
         }
         return runCatching {
@@ -852,6 +899,28 @@ class ToolExecutor(
         }.getOrElse {
             ToolOutcome(ToolDecision.EXECUTE, "Could not open Settings.")
         }
+    }
+
+    /**
+     * Model payload for one snapshot (RAM-only delta state):
+     * index-stable delta vs the last sent snapshot of the same
+     * package, else the full compact snapshot. Updates the
+     * last-sent state either way.
+     */
+    private fun snapshotBody(snap: ScreenSnapshot): String {
+        val rawNodes = snap.elements.map { it.toRawNode() }
+        val body = UiSnapshotText.renderDelta(
+            lastSentPackage, lastSentElements,
+            snap.packageName, rawNodes,
+            snap.keyboardOpen, snap.keyboardTopNorm
+        ) ?: UiSnapshotText.renderFull(
+            snap.packageName, rawNodes,
+            snap.keyboardOpen, snap.keyboardTopNorm,
+            snap.isDismissiblePopup
+        )
+        lastSentPackage = snap.packageName
+        lastSentElements = rawNodes
+        return body
     }
 
     /**
@@ -896,24 +965,8 @@ class ToolExecutor(
             expectedPackage = current.packageName
         }
         service.rememberSnapshot(current)
-        val rawNodes = current.elements.map { it.toRawNode() }
-        val body = if (current.packageName == lastSentPackage &&
-            lastSentElements.isNotEmpty()
-        ) {
-            ReliabilityLogic.deltaJson(
-                current.packageName, lastSentElements, rawNodes,
-                current.keyboardOpen, current.keyboardTopNorm
-            )
-        } else {
-            ScreenLogic.snapshotJson(
-                current.packageName, rawNodes,
-                current.keyboardOpen, current.keyboardTopNorm,
-                current.isDismissiblePopup
-            )
-        }
-        lastSentPackage = current.packageName
-        lastSentElements = rawNodes
-        return recoveryNote + " | Screen now (tap by index): " + body
+        return recoveryNote + " | Screen now (tap by index):\n" +
+            snapshotBody(current)
     }
 
     /** Global web search: ACTION_WEB_SEARCH, browser URL fallback. */
@@ -1358,8 +1411,35 @@ class ToolExecutor(
     private suspend fun openApp(
         call: ToolCall,
         service: ShadowAccessibilityService
+    ): ToolOutcome = launchApp(
+        name = call.args["app_name"].orEmpty(),
+        service = service,
+        waitForForeground = false,
+        retryTool = "open_app"
+    )
+
+    /**
+     * open_app_and_wait compound: launcher intent, then poll
+     * (RAM-only) until the app is foreground, settle, and
+     * return the compact snapshot in the same call. Without
+     * accessibility the launch still happens but foreground
+     * is honestly reported as unverified.
+     */
+    private suspend fun openAppAndWait(
+        call: ToolCall
+    ): ToolOutcome = launchApp(
+        name = LiveProtocol.appNameArg(call),
+        service = ShadowAccessibilityService.instance,
+        waitForForeground = true,
+        retryTool = "open_app_and_wait"
+    )
+
+    private suspend fun launchApp(
+        name: String,
+        service: ShadowAccessibilityService?,
+        waitForForeground: Boolean,
+        retryTool: String
     ): ToolOutcome {
-        val name = call.args["app_name"].orEmpty()
         val resolver = AppLauncherResolver(appContext)
         val candidates = resolver.candidates(name)
         return when {
@@ -1372,18 +1452,63 @@ class ToolExecutor(
                 ToolDecision.EXECUTE,
                 "Multiple close matches for \"$name\": " +
                     candidates.joinToString(", ") { it.label } +
-                    ". Pick the right one with open_app again " +
+                    ". Pick the right one with $retryTool again " +
                     "using its exact name, or ask the user."
             )
-            resolver.launch(candidates.first()) -> ToolOutcome(
-                ToolDecision.EXECUTE,
-                "Done: opened ${candidates.first().label}" +
-                    screenSuffix(service)
-            )
-            else -> ToolOutcome(
-                ToolDecision.EXECUTE,
-                "Failed: could not open ${candidates.first().label}"
-            )
+            else -> {
+                val app = candidates.first()
+                expectedPackage = app.packageName
+                if (!resolver.launch(app)) {
+                    return ToolOutcome(
+                        ToolDecision.EXECUTE,
+                        "Failed: could not open ${app.label}"
+                    )
+                }
+                if (!waitForForeground) {
+                    return ToolOutcome(
+                        ToolDecision.EXECUTE,
+                        "Done: opened ${app.label}" +
+                            (service?.let { screenSuffix(it) }
+                                ?: "")
+                    )
+                }
+                if (service == null) {
+                    delay(OPEN_APP_SETTLE_MS)
+                    return ToolOutcome(
+                        ToolDecision.EXECUTE,
+                        "Done: opened ${app.label} (foreground " +
+                            "unverified: accessibility is off, " +
+                            "so no snapshot). Ask the user to " +
+                            "enable it for screen control."
+                    )
+                }
+                val startedAt = System.currentTimeMillis()
+                var foreground = ""
+                while (System.currentTimeMillis() - startedAt <
+                    OPEN_APP_WAIT_MS
+                ) {
+                    foreground = runCatching {
+                        service.captureSnapshot().packageName
+                    }.getOrDefault("")
+                    if (foreground == app.packageName) break
+                    delay(OPEN_APP_POLL_MS)
+                }
+                val waitedMs =
+                    System.currentTimeMillis() - startedAt
+                val verified = foreground == app.packageName
+                ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    (if (verified) {
+                        "Done: opened ${app.label}, foreground " +
+                            "verified after ${waitedMs}ms."
+                    } else {
+                        "Opened ${app.label} but foreground is " +
+                            "\"$foreground\" after ${waitedMs}ms " +
+                            "(still loading or another app is " +
+                            "on top). Do not claim it is ready."
+                    }) + screenSuffix(service)
+                )
+            }
         }
     }
 
@@ -1635,12 +1760,38 @@ class ToolExecutor(
 
     private fun openSystemPanel(call: ToolCall): ToolOutcome {
         val panel = call.args["panel"].orEmpty()
+        // Panels ReliabilityLogic has no spec for: direct
+        // Settings intents, still no menu clicking.
+        val extraAction = when (
+            panel.lowercase().trim().replace('-', '_')
+        ) {
+            "nfc" -> Settings.ACTION_NFC_SETTINGS
+            "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            else -> null
+        }
+        if (extraAction != null) {
+            val opened = runCatching {
+                appContext.startActivity(
+                    Intent(extraAction)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+                true
+            }.getOrDefault(false)
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                if (opened) {
+                    "Done: opened $panel panel."
+                } else {
+                    "Failed: could not open $panel panel."
+                }
+            )
+        }
         val spec = ReliabilityLogic.systemPanel(
             panel, Build.VERSION.SDK_INT
         ) ?: return ToolOutcome(
             ToolDecision.EXECUTE,
             "open_system_panel: use wifi, internet, volume, " +
-                "bluetooth, or battery."
+                "bluetooth, battery, nfc, or location."
         )
         return ToolOutcome(
             ToolDecision.EXECUTE,
@@ -2011,6 +2162,13 @@ class ToolExecutor(
 
     private fun describe(call: ToolCall): String = when (call.name) {
         "open_app" -> "opened ${call.args["app_name"].orEmpty()}"
+        "open_app_and_wait" ->
+            "opened ${LiveProtocol.appNameArg(call)} and waited"
+        "type_and_submit" -> if (LiveProtocol.pressEnterArg(call)) {
+            "typed and submitted: ${call.args["text"].orEmpty()}"
+        } else {
+            "typed the text"
+        }
         "go_home" -> "went to the home screen"
         "go_back" -> "went back"
         "scroll" -> "scrolled ${call.args["direction"].orEmpty()}"
@@ -2066,10 +2224,19 @@ class ToolExecutor(
 }
 
 
-private val SNAPSHOT_TOOLS = setOf("open_app", "scroll", "go_home", "go_back")
+private const val OPEN_APP_WAIT_MS = 3_000L
+private const val OPEN_APP_POLL_MS = 150L
+private const val OPEN_APP_SETTLE_MS = 800L
+
+private val SNAPSHOT_TOOLS = setOf(
+    "open_app", "open_app_and_wait", "scroll", "go_home", "go_back"
+)
 
 /** Not counted against the step budget (read-only / local). */
 private val NATIVE_TOOLS = setOf(
+    // Launcher intent + optional foreground wait; SafetyGate
+    // verdict above runs before anything launches.
+    "open_app_and_wait",
     "system_action", "set_alarm", "set_timer", "open_url",
     "youtube_search", "maps_navigate", "prepare_call",
     "prepare_sms", "prepare_whatsapp", "open_system_panel",
@@ -2094,8 +2261,9 @@ private val UNGUARDED_TOOLS = setOf(
 
 /** Screen-changing tools watched by the stuck-loop detector. */
 private val SCREEN_TOOLS = setOf(
-    "open_app", "go_home", "go_back", "scroll", "tap_element",
-    "type_text", "press_enter", "scroll_and_find", "web_search",
+    "open_app", "open_app_and_wait", "go_home", "go_back",
+    "scroll", "tap_element", "type_text", "type_and_submit",
+    "press_enter", "scroll_and_find", "web_search",
     "tap_coordinates", "long_press", "swipe_gesture", "open_url",
     "toggle_mobile_data", "toggle_hotspot", "youtube_search",
     "maps_navigate", "open_system_panel"

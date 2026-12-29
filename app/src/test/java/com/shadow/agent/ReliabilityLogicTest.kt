@@ -443,7 +443,7 @@ class ReliabilityLogicTest {
                 name in LiveProtocol.ACCESSIBILITY_OPTIONAL_TOOLS
             )
         }
-        assertEquals(44, LiveProtocol.toolDeclarations().size)
+        assertEquals(46, LiveProtocol.toolDeclarations().size)
     }
 
     @Test

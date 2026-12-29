@@ -86,7 +86,7 @@ import com.shadow.agent.superassistant.RoutinesStore
 import com.shadow.agent.ui.common.ShadowBackdrop
 import com.shadow.agent.ui.common.SoftCard
 import com.shadow.agent.ui.common.isAccessibilityEnabled
-import com.shadow.agent.ui.common.openAccessibilitySettings
+import com.shadow.agent.ui.onboarding.ensureAccessibilityForScreenControl
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowAmber
 import com.shadow.agent.ui.theme.ShadowBackground
@@ -116,7 +116,8 @@ fun HomeScreen(
     container: AppContainer,
     onOpenSettings: () -> Unit,
     onOpenApiKeySettings: () -> Unit = onOpenSettings,
-    onOpenStudy: () -> Unit = {}
+    onOpenStudy: () -> Unit = {},
+    onOpenPermissions: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val hapticView =
@@ -325,11 +326,11 @@ fun HomeScreen(
                             )
                         },
                         onVoiceCard = { toggleVoice() },
-                        onControlCard = {
-                            if (!accessibilityConnected) {
-                                openAccessibilitySettings(context)
-                            }
-                        },
+                        // Control card (Setup/Active) opens the
+                        // permission checklist: live badges for
+                        // every required/optional permission,
+                        // Accessibility row leads to Settings.
+                        onControlCard = { onOpenPermissions() },
                         onDismissError = { client.clearError() },
                         onRetryError = {
                             client.clearError()
@@ -338,7 +339,10 @@ fun HomeScreen(
                         },
                         onDismissAccessibility = {
                             client.clearAccessibilityBanner()
-                            openAccessibilitySettings(context)
+                            // Pre-flight guard: informs the user
+                            // and opens Accessibility Settings
+                            // when screen control is unavailable.
+                            ensureAccessibilityForScreenControl(context)
                         },
                         onDismissConfirmation = {
                             client.clearConfirmation()
@@ -1283,7 +1287,9 @@ private fun ToolsContent(
         "scan_qr_code" to "QR scan karo (bina camera permission)",
         "set_nova_language" to "Language badlo (Hinglish/Hindi/English)",
         "set_study_dnd" to "Study Focus DND on/off (priority only)",
-        "pomodoro_timer" to "Study Pomodoro focus timer (25/5, 50/10)"
+        "pomodoro_timer" to "Study Pomodoro focus timer (25/5, 50/10)",
+        "type_and_submit" to "Type karke ek hi step me submit karo",
+        "open_app_and_wait" to "App kholo aur screen ready hone tak ruko"
     )
     Column(
         modifier = Modifier

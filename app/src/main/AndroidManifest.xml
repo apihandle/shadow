@@ -11,6 +11,7 @@
 
     <!-- Active voice session and agent alerts (Android 13+ runtime). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
     <!-- Gemini Live WebSocket (user's own API key). -->
     <uses-permission android:name="android.permission.INTERNET" />

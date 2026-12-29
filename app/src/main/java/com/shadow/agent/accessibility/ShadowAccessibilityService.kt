@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.shadow.agent.ShadowApplication
 import com.shadow.agent.overlay.CursorOverlayManager
 import com.shadow.agent.safety.ConfirmationOverlay
+import com.shadow.agent.safety.SafetyGate
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
@@ -50,7 +51,9 @@ class ShadowAccessibilityService : AccessibilityService() {
      * ([1], [2], ...). tap_element/type_text resolve index here.
      */
     val indexedCache = IndexedElementCache()
-    private var lastVolumeDownAtMs: Long = 0L
+
+    /** Volume-Down x2 emergency stop (600 ms window, pure logic). */
+    private val volumeDownStop = DoublePressDetector()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -70,10 +73,21 @@ class ShadowAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            _lastWindowChangeAtMs.value = System.currentTimeMillis()
-            event.packageName?.toString()?.let { packageName ->
-                _foregroundPackage.value = packageName
+        // Event-driven settle feed (v1.5.16): window-state and
+        // window-content changes are the two event types the
+        // service config subscribes to; ActionExecutor debounces
+        // on this timestamp instead of sleeping a fixed delay.
+        when (event?.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                val now = System.currentTimeMillis()
+                _lastWindowChangeAtMs.value = now
+                _lastUiEventAtMs.value = now
+                event.packageName?.toString()?.let { packageName ->
+                    _foregroundPackage.value = packageName
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                _lastUiEventAtMs.value = System.currentTimeMillis()
             }
         }
     }
@@ -83,17 +97,16 @@ class ShadowAccessibilityService : AccessibilityService() {
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        // Emergency stop, preserved: Volume-Down twice within
+        // 600 ms (auto-repeat never counts) kills the session.
         if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
             event.action == KeyEvent.ACTION_DOWN &&
-            event.repeatCount == 0
+            volumeDownStop.onPress(
+                System.currentTimeMillis(), event.repeatCount
+            )
         ) {
-            val now = System.currentTimeMillis()
-            if (now - lastVolumeDownAtMs <= DOUBLE_PRESS_WINDOW_MS) {
-                lastVolumeDownAtMs = 0L
-                triggerKillSwitch()
-                return true
-            }
-            lastVolumeDownAtMs = now
+            triggerKillSwitch()
+            return true
         }
         return super.onKeyEvent(event)
     }
@@ -131,8 +144,13 @@ class ShadowAccessibilityService : AccessibilityService() {
         return roots
     }
 
-    /** Top of the IME window in px, or null when keyboard closed. */
-    fun keyboardTopPx(): Int? {
+    /**
+     * Bounds of the IME (TYPE_INPUT_METHOD) window in screen px,
+     * or null when the keyboard is closed (v1.5.16). Gesture taps
+     * verify their point is outside this rectangle so a tap can
+     * never land on the keyboard instead of the target.
+     */
+    fun imeWindowBounds(): PxRect? {
         val height = resources.displayMetrics.heightPixels
         return runCatching {
             windows.orEmpty()
@@ -142,12 +160,18 @@ class ShadowAccessibilityService : AccessibilityService() {
                 }?.let { window ->
                     val bounds = Rect()
                     window.getBoundsInScreen(bounds)
-                    bounds.top.takeIf {
-                        bounds.height() > 0 && it < height
+                    PxRect(
+                        bounds.left, bounds.top,
+                        bounds.right, bounds.bottom
+                    ).takeIf {
+                        it.height > 0 && it.top < height
                     }
                 }
         }.getOrNull()
     }
+
+    /** Top of the IME window in px, or null when keyboard closed. */
+    fun keyboardTopPx(): Int? = imeWindowBounds()?.top
 
     /**
      * Current screen as a privacy-redacted multi-window snapshot.
@@ -207,6 +231,24 @@ class ShadowAccessibilityService : AccessibilityService() {
      */
     suspend fun takeScreenshotBitmap(): Bitmap? {
         if (Build.VERSION.SDK_INT < 30) return null
+        // Defense in depth (v1.5.16): callers already run the
+        // SafetyGate vision guard, but the capture itself now
+        // also refuses banking/UPI/payment apps and focused
+        // password/OTP fields, so no future caller can screenshot
+        // them by forgetting the guard.
+        val snapshot = runCatching { captureSnapshot() }.getOrNull()
+        if (snapshot != null) {
+            val focused = snapshot.elements.firstOrNull {
+                it.isEditable && it.isFocused
+            }
+            val blocked = SafetyGate().visionBlockReason(
+                packageName = snapshot.packageName,
+                focusedIsPassword = focused?.isPassword == true,
+                focusedSensitiveLabel = focused != null &&
+                    ScreenLogic.isSensitiveLabel(focused.toRawNode())
+            )
+            if (blocked != null) return null
+        }
         val result = withTimeoutOrNull(5_000L) {
             suspendCancellableCoroutine<ScreenshotResult?> { cont ->
                 val executor = Executor { runnable ->
@@ -331,6 +373,7 @@ class ShadowAccessibilityService : AccessibilityService() {
     }
 
     private fun cleanup() {
+        volumeDownStop.reset()
         if (::cursorOverlayManager.isInitialized) {
             cursorOverlayManager.removeAll()
         }
@@ -344,7 +387,6 @@ class ShadowAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val DOUBLE_PRESS_WINDOW_MS = 600L
         private const val MAX_SCREENSHOT_HEIGHT = 720
 
         @Volatile
@@ -357,6 +399,15 @@ class ShadowAccessibilityService : AccessibilityService() {
         private val _lastWindowChangeAtMs = MutableStateFlow(0L)
         val lastWindowChangeAtMs: StateFlow<Long> =
             _lastWindowChangeAtMs.asStateFlow()
+
+        /**
+         * Last TYPE_WINDOW_STATE_CHANGED /
+         * TYPE_WINDOW_CONTENT_CHANGED event time (v1.5.16);
+         * the event-driven settle wait debounces on this.
+         */
+        private val _lastUiEventAtMs = MutableStateFlow(0L)
+        val lastUiEventAtMs: StateFlow<Long> =
+            _lastUiEventAtMs.asStateFlow()
 
         private val _foregroundPackage = MutableStateFlow("")
         val foregroundPackage: StateFlow<String> = _foregroundPackage.asStateFlow()

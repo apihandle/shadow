@@ -59,7 +59,14 @@ data class ShadowPreferences(
      * Semantic haptic feedback (v1.5.12). Default ON; permission-
      * free performHapticFeedback cues, system setting honoured.
      */
-    val hapticsEnabled: Boolean = true
+    val hapticsEnabled: Boolean = true,
+    /**
+     * Permission checklist acknowledgement: set when the user
+     * explicitly continues past the first-launch checklist, so it
+     * stops showing on open. Reopening it from Home/Settings does
+     * not depend on this flag.
+     */
+    val permissionChecklistAcknowledged: Boolean = false
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -93,7 +100,9 @@ class PreferencesStore(
             studyDndOptIn = stored[KEY_STUDY_DND_OPT_IN] ?: false,
             dynamicColorEnabled =
                 stored[KEY_DYNAMIC_COLOR] ?: false,
-            hapticsEnabled = stored[KEY_HAPTICS] ?: true
+            hapticsEnabled = stored[KEY_HAPTICS] ?: true,
+            permissionChecklistAcknowledged =
+                stored[KEY_PERMISSION_CHECKLIST_ACK] ?: false
         )
     }
 
@@ -165,6 +174,14 @@ class PreferencesStore(
         dataStore.edit { it[KEY_HAPTICS] = enabled }
     }
 
+    suspend fun setPermissionChecklistAcknowledged(
+        acknowledged: Boolean
+    ) {
+        dataStore.edit {
+            it[KEY_PERMISSION_CHECKLIST_ACK] = acknowledged
+        }
+    }
+
     // ---- Study DND snapshot (v1.5.9) ------------------------------
     // One integer: the interruption filter from before Nova set
     // PRIORITY. Cleared immediately after restore.
@@ -229,5 +246,7 @@ class PreferencesStore(
             booleanPreferencesKey("nova_dynamic_color")
         private val KEY_HAPTICS =
             booleanPreferencesKey("nova_haptics_enabled")
+        private val KEY_PERMISSION_CHECKLIST_ACK =
+            booleanPreferencesKey("permission_checklist_acknowledged")
     }
 }

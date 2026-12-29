@@ -59,8 +59,9 @@ class LiveProtocolTest {
         }
         assertEquals(
             listOf(
-                "open_app", "go_home", "go_back", "scroll",
-                "tap_element", "type_text",
+                "open_app", "open_app_and_wait", "go_home",
+                "go_back", "scroll", "tap_element", "type_text",
+                "type_and_submit",
                 "get_screen_elements", "press_enter",
                 "scroll_and_find", "web_search", "open_settings",
                 "see_screen", "tap_coordinates", "long_press",
@@ -276,18 +277,46 @@ class LiveProtocolTest {
             setup.keys
         )
         assertEquals(
-            setOf("responseModalities", "speechConfig"),
+            setOf(
+                "responseModalities", "thinkingConfig",
+                "speechConfig"
+            ),
             setup["generationConfig"]!!.jsonObject.keys
         )
-        // Fallback retry omits speechConfig entirely.
+        // Normal mode thinks minimally; Study mode deeper.
+        assertEquals(
+            "MINIMAL",
+            setup["generationConfig"]!!.jsonObject[
+                "thinkingConfig"]!!.jsonObject["thinkingLevel"]!!
+                .jsonPrimitive.content
+        )
+        val study = parse(
+            LiveProtocol.buildSetupJson(
+                "gemini-live-1", "Kore", studyMode = true
+            )
+        )["setup"]!!.jsonObject
+        assertEquals(
+            "MEDIUM",
+            study["generationConfig"]!!.jsonObject[
+                "thinkingConfig"]!!.jsonObject["thinkingLevel"]!!
+                .jsonPrimitive.content
+        )
+        // Bare fallback retry omits speech+thinking entirely.
         val fallback = parse(
             LiveProtocol.buildSetupJson(
-                "gemini-4-live", "Kore", includeSpeechConfig = false
+                "gemini-4-live", "Kore",
+                includeSpeechConfig = false,
+                includeThinkingConfig = false
             )
         )["setup"]!!.jsonObject
         assertEquals(
             setOf("responseModalities"),
             fallback["generationConfig"]!!.jsonObject.keys
+        )
+        assertEquals("gemini-live-1", LiveProtocol.DEFAULT_MODEL)
+        assertEquals(
+            listOf("gemini-live-1", "gemini-4-live"),
+            LiveProtocol.MODEL_OPTIONS
         )
         assertEquals("Kore", LiveProtocol.DEFAULT_VOICE)
         assertEquals("Kore", LiveProtocol.sanitizeVoice("Fola"))

@@ -28,10 +28,18 @@ sealed interface ExecutionResult {
     data class Failed(val message: String) : ExecutionResult
 }
 
-/** Verified tap outcome (zero-guessing, v1.5.1). */
+/**
+ * Verified tap outcome (zero-guessing, v1.5.1). [screenChanged]
+ * is the post-action screen-hash verdict (true = SCREEN_CHANGED,
+ * false = NO_EFFECT_SCREEN_UNCHANGED, null = not hash-verified,
+ * e.g. long-press); [tier] names the click tier that landed
+ * (NODE / ANCESTOR / GESTURE, v1.5.16).
+ */
 data class TapResult(
     val status: String,
-    val detail: String = ""
+    val detail: String = "",
+    val screenChanged: Boolean? = null,
+    val tier: String = ""
 ) {
     val succeeded: Boolean
         get() = status == "CLICK_OK_CHANGED" ||
@@ -142,7 +150,23 @@ class ActionExecutor(
     }
 
     private suspend fun tap(target: UiElement, longPress: Boolean): Boolean {
+        if (target.isPassword) return false
+        // Never gesture-tap through the keyboard: if the point is
+        // inside the live IME window the tap would hit Gboard,
+        // not the target.
+        val metrics = service.resources.displayMetrics
+        val verdict = ClickTierLogic.gesturePointVerdict(
+            target.centerX, target.centerY,
+            imeBounds = service.imeWindowBounds(),
+            safetyBlocked = false,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        if (verdict != "OK") return false
         cursorOverlayManager.moveTo(target.centerX, target.centerY)
+        cursorOverlayManager.showTapIndicator(
+            target.centerX, target.centerY
+        )
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
         val path = Path().apply {
@@ -153,32 +177,123 @@ class ActionExecutor(
     }
 
     private suspend fun typeText(target: UiElement, text: String): Boolean {
+        if (target.isPassword) return false
         tap(target, longPress = false)
-        delay(FOCUS_SETTLE_MS)
+        // Event-driven focus/IME settle (was a fixed delay).
+        waitForUiQuiet(maxMs = 600L, debounceMs = 120L)
         val node = service.findEditableNodeAt(target.centerX, target.centerY)
             ?: return false
         try {
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            val arguments = Bundle().apply {
-                putCharSequence(
-                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                    text
-                )
-            }
-            if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) {
-                return true
-            }
-            // Fallback for fields that reject ACTION_SET_TEXT: clipboard
-            // paste through the accessibility paste action.
-            val clipboard = service.getSystemService(Context.CLIPBOARD_SERVICE)
-                as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("shadow", text))
-            return node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            return injectText(node, text)
         } finally {
             @Suppress("DEPRECATION")
             runCatching { node.recycle() }
         }
     }
+
+    /**
+     * Text injection (v1.5.16): ACTION_SET_TEXT, then VERIFY by
+     * re-reading the field (the performAction return value alone
+     * is not trusted). Only when verification fails, fall back to
+     * focus + select-all + ACTION_PASTE, then verify again. The
+     * user's clipboard is saved in RAM before the paste and
+     * restored in `finally` — on success, failure, and exception
+     * alike — and clip contents are never logged. When the
+     * original clip cannot be read (Android 10+ restricts
+     * clipboard reads for non-focused apps), the clip is cleared
+     * after the paste instead of leaving the injected text
+     * behind; the original was already overwritten by then.
+     * Password fields are never injected into.
+     */
+    private fun injectText(
+        node: AccessibilityNodeInfo,
+        text: String
+    ): Boolean {
+        if (node.isPassword) return false
+        runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }
+        val arguments = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo
+                    .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                text
+            )
+        }
+        runCatching {
+            node.performAction(
+                AccessibilityNodeInfo.ACTION_SET_TEXT, arguments
+            )
+        }
+        val observedAfterSet = readNodeText(node)
+        if (TextInjectionLogic.step(
+                observedAfterSet, text, pasteTried = false
+            ) == "VERIFIED"
+        ) {
+            return true
+        }
+        val clipboard = service.getSystemService(
+            Context.CLIPBOARD_SERVICE
+        ) as? ClipboardManager ?: return false
+        val savedClip = runCatching { clipboard.primaryClip }
+            .getOrNull()
+        try {
+            runCatching {
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            }
+            // Select existing content so paste replaces it instead
+            // of appending to whatever SET_TEXT left behind.
+            val existingLength = readNodeText(node)?.length ?: 0
+            if (existingLength > 0) {
+                val selection = Bundle().apply {
+                    putInt(
+                        AccessibilityNodeInfo
+                            .ACTION_ARGUMENT_SELECTION_START_INT,
+                        0
+                    )
+                    putInt(
+                        AccessibilityNodeInfo
+                            .ACTION_ARGUMENT_SELECTION_END_INT,
+                        existingLength
+                    )
+                }
+                runCatching {
+                    node.performAction(
+                        AccessibilityNodeInfo.ACTION_SET_SELECTION,
+                        selection
+                    )
+                }
+            }
+            clipboard.setPrimaryClip(
+                ClipData.newPlainText("shadow", text)
+            )
+            runCatching {
+                node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
+            return TextInjectionLogic.step(
+                observedAfterSet, text, pasteTried = true,
+                observedAfterPaste = readNodeText(node)
+            ) == "VERIFIED"
+        } finally {
+            // Restore even on failure; never log clip contents.
+            runCatching {
+                if (savedClip != null) {
+                    clipboard.setPrimaryClip(savedClip)
+                } else {
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText("", "")
+                    )
+                }
+            }
+        }
+    }
+
+    /** Current field text after a refresh; null when unreadable. */
+    private fun readNodeText(node: AccessibilityNodeInfo): String? =
+        runCatching {
+            node.refresh()
+            node.text?.toString()
+        }.getOrNull()
 
     private suspend fun swipe(direction: ScrollDirection): Boolean {
         val metrics = service.resources.displayMetrics
@@ -277,38 +392,48 @@ class ActionExecutor(
         )
 
     /**
-     * Waits adaptively (up to 1.2 s) for the screen hash to change
-     * after a tap. True as soon as it changes.
+     * Waits (up to 1.2 s) for the screen hash to change after a
+     * tap. Event-driven first (v1.5.16): a window-state/content
+     * event triggers an immediate hash check; the 150 ms poll
+     * tick remains only as a fallback for changes that fire no
+     * content event. True as soon as the hash changes.
      */
     private suspend fun waitHashChange(
         beforeHash: String,
         maxWaitMs: Long = TAP_VERIFY_WAIT_MS
     ): Boolean {
-        var waited = 0L
-        while (waited < maxWaitMs) {
-            delay(TAP_VERIFY_POLL_MS)
-            waited += TAP_VERIFY_POLL_MS
-            if (hashOf(service.captureSnapshot()) != beforeHash) {
-                return true
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        var lastEventSeen =
+            ShadowAccessibilityService.lastUiEventAtMs.value
+        var lastCheckAtMs = 0L
+        while (true) {
+            val now = System.currentTimeMillis()
+            val eventAt =
+                ShadowAccessibilityService.lastUiEventAtMs.value
+            if (eventAt != lastEventSeen ||
+                now - lastCheckAtMs >= TAP_VERIFY_POLL_MS
+            ) {
+                lastEventSeen = eventAt
+                lastCheckAtMs = now
+                if (hashOf(service.captureSnapshot()) != beforeHash) {
+                    return true
+                }
             }
+            if (now >= deadline) {
+                return hashOf(service.captureSnapshot()) != beforeHash
+            }
+            delay(EVENT_TICK_MS)
         }
-        return hashOf(service.captureSnapshot()) != beforeHash
     }
 
     /**
-     * Verified tap (v1.5.1 zero-guessing): ACTION_CLICK on the
-     * element/nearest clickable parent, adaptive hash check, then
-     * ONE dispatchGesture retry at exact bounds center (Chrome /
-     * WebView ACTION_CLICK often no-ops). Still unchanged ->
-     * NO_EFFECT_SCREEN_UNCHANGED, never claimed as success.
-     */
-    /**
      * ACTION_SHOW_ON_SCREEN before tapping a clipped / partially
      * offscreen target (v1.5.2, e.g. a comment row half under
-     * the keyboard or a chip cut off at the screen edge), with a
-     * 200 ms settle, then re-resolves the target by label on the
-     * fresh snapshot. Returns (target, rawNodes, freshSnapshot);
-     * the inputs unchanged when no show was needed/performed.
+     * the keyboard or a chip cut off at the screen edge), with an
+     * event-driven settle, then re-resolves the target by label
+     * on the fresh snapshot. Returns (target, rawNodes,
+     * freshSnapshot); the inputs unchanged when no show was
+     * needed/performed.
      */
     private suspend fun showOnScreenIfClipped(
         target: RawNode,
@@ -344,7 +469,9 @@ class ActionExecutor(
         @Suppress("DEPRECATION")
         runCatching { node.recycle() }
         if (!performed) return Triple(target, raw, null)
-        delay(SHOW_ON_SCREEN_SETTLE_MS)
+        // Event-driven settle for the scroll-into-view animation
+        // (was a fixed 200 ms delay).
+        waitForUiQuiet(maxMs = 600L, debounceMs = 120L)
         val fresh = service.captureSnapshot()
         val freshRaw = fresh.elements.map { it.toRawNode() }
         val label = ReliabilityLogic.labelOf(target).ifBlank {
@@ -367,6 +494,20 @@ class ActionExecutor(
         }
     }
 
+    /**
+     * 3-tier verified click (v1.5.16, zero-guessing preserved):
+     * tier 1 ACTION_CLICK on the node itself, tier 2 ACTION_CLICK
+     * on the nearest clickable ancestor, tier 3 dispatchGesture
+     * at the exact bounds centre. A tier that returns false falls
+     * through immediately; a tier that returns true must change
+     * the post-action screen hash (SCREEN_CHANGED) or the next
+     * tier runs. The gesture tier is pre-verified: its point must
+     * be outside the live IME (TYPE_INPUT_METHOD) window and
+     * outside every SafetyGate hard-blocked region (password /
+     * OTP-PIN target, banking/UPI/payment app), otherwise it is
+     * skipped and the result says why. Still unchanged after all
+     * tiers -> NO_EFFECT_SCREEN_UNCHANGED, never claimed success.
+     */
     suspend fun tapVerified(
         target: RawNode,
         raw: List<RawNode>,
@@ -388,11 +529,12 @@ class ActionExecutor(
         val (shownTarget, shownRaw, shownSnapshot) =
             showOnScreenIfClipped(target, raw)
         val effectiveTarget = shownTarget
-        val beforeHash = hashOf(shownSnapshot ?: before)
+        val beforeSnapshot = shownSnapshot ?: before
+        val beforeHash = hashOf(beforeSnapshot)
         cursorOverlayManager.moveTo(
             effectiveTarget.centerX, effectiveTarget.centerY
         )
-        cursorOverlayManager.showPulse(
+        cursorOverlayManager.showTapIndicator(
             effectiveTarget.centerX, effectiveTarget.centerY
         )
         delay(CURSOR_SETTLE_MS)
@@ -400,58 +542,118 @@ class ActionExecutor(
         val ancestor = ScreenLogic.clickableAncestor(
             shownRaw, effectiveTarget
         )
-        var clickReturned = false
-        if (ancestor != null) {
-            val node = findLiveNodeAt(
-                ancestor.centerX, ancestor.centerY
-            ) { it.isClickable }
-            if (node != null) {
-                clickReturned = runCatching {
-                    node.performAction(
-                        AccessibilityNodeInfo.ACTION_CLICK
-                    )
-                }.getOrDefault(false)
-                @Suppress("DEPRECATION")
-                runCatching { node.recycle() }
+        val label = ReliabilityLogic.labelOf(effectiveTarget)
+            .ifBlank {
+                ancestor?.let { ReliabilityLogic.labelOf(it) }
+                    .orEmpty()
             }
-        }
-        val changedAfterClick = clickReturned &&
-            waitHashChange(beforeHash)
-        when (ReliabilityLogic.tapVerifyStep(
-            clickReturned, changedAfterClick,
-            gestureRetried = false, hashChangedAfterGesture = false
-        )) {
-            "CLICK_OK_CHANGED" -> return TapResult(
-                "CLICK_OK_CHANGED", "ACTION_CLICK verified"
-            )
-        }
-        // Retry once with a real gesture at exact bounds center.
-        val path = Path().apply {
-            moveTo(
-                effectiveTarget.centerX.toFloat(),
-                effectiveTarget.centerY.toFloat()
-            )
-        }
-        val gestureDone = dispatchGesture(path, TAP_MS)
-        val changedAfterGesture = gestureDone &&
-            waitHashChange(beforeHash)
-        val status = ReliabilityLogic.tapVerifyStep(
-            clickReturned, changedAfterClick,
-            gestureRetried = true,
-            hashChangedAfterGesture = changedAfterGesture
+        val hardBlock = safetyGate.hardBlockReason(
+            packageName = beforeSnapshot.packageName,
+            targetLabel = label,
+            targetIsPassword = effectiveTarget.isPassword,
+            screenText = beforeSnapshot.compactPromptText
         )
-        return TapResult(
-            status,
-            if (status == ReliabilityLogic.NO_EFFECT) {
-                ReliabilityLogic.NO_EFFECT_GUIDANCE
-            } else {
-                "gesture retry verified"
+        val metrics = service.resources.displayMetrics
+        val gestureVerdict = ClickTierLogic.gesturePointVerdict(
+            effectiveTarget.centerX, effectiveTarget.centerY,
+            imeBounds = service.imeWindowBounds(),
+            safetyBlocked = hardBlock != null,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        val plan = ClickTierLogic.plan(
+            hasClickableAncestor = ancestor != null,
+            ancestorIsTarget = ancestor?.id == effectiveTarget.id,
+            gesturePointAllowed = gestureVerdict == "OK"
+        )
+        var lastTier = ""
+        for (tier in plan) {
+            val performed = when (tier) {
+                ClickTier.NODE ->
+                    clickLiveNodeFor(effectiveTarget) { true }
+                ClickTier.ANCESTOR -> ancestor?.let {
+                    clickLiveNodeFor(it) { node -> node.isClickable }
+                } ?: false
+                ClickTier.GESTURE -> {
+                    cursorOverlayManager.showTapIndicator(
+                        effectiveTarget.centerX,
+                        effectiveTarget.centerY
+                    )
+                    val path = Path().apply {
+                        moveTo(
+                            effectiveTarget.centerX.toFloat(),
+                            effectiveTarget.centerY.toFloat()
+                        )
+                    }
+                    dispatchGesture(path, TAP_MS)
+                }
             }
+            if (!performed) continue
+            lastTier = tier.name
+            if (waitHashChange(beforeHash)) {
+                return TapResult(
+                    status = ClickTierLogic.successStatus(tier),
+                    detail = "${ClickTierLogic.SCREEN_CHANGED} " +
+                        "via ${tier.name} tier",
+                    screenChanged = true,
+                    tier = tier.name
+                )
+            }
+            // Performed but no visible change: next tier.
+        }
+        val detail = when (gestureVerdict) {
+            "IN_IME" ->
+                "${ReliabilityLogic.NO_EFFECT}: gesture tier " +
+                    "skipped, tap point is inside the keyboard " +
+                    "(IME) window. Scroll or close the keyboard " +
+                    "first. " + ReliabilityLogic.NO_EFFECT_GUIDANCE
+            "BLOCKED_REGION" ->
+                "${ReliabilityLogic.NO_EFFECT}: gesture tier " +
+                    "skipped, SafetyGate hard block ($hardBlock). " +
+                    "Do NOT retry with tap_coordinates."
+            "OFF_SCREEN" ->
+                "${ReliabilityLogic.NO_EFFECT}: gesture tier " +
+                    "skipped, tap point is off screen. " +
+                    ReliabilityLogic.NO_EFFECT_GUIDANCE
+            else -> ReliabilityLogic.NO_EFFECT_GUIDANCE
+        }
+        return TapResult(
+            status = ReliabilityLogic.NO_EFFECT,
+            detail = detail,
+            screenChanged = false,
+            tier = lastTier
         )
     }
 
-    /** Tap a snapshot element reliably (parent click -> gesture). */
+    /**
+     * ACTION_CLICK on the live node for [rawNode]: exact-bounds
+     * match first, else the smallest node matching [predicate]
+     * that contains the centre (never a big container that merely
+     * contains the point). True only when ACTION_CLICK returned
+     * true.
+     */
+    private fun clickLiveNodeFor(
+        rawNode: RawNode,
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): Boolean {
+        val node = findLiveNodeFor(rawNode, predicate) ?: return false
+        val clicked = runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }.getOrDefault(false)
+        @Suppress("DEPRECATION")
+        runCatching { node.recycle() }
+        return clicked
+    }
+
+    /**
+     * Tap a snapshot element reliably (node -> clickable ancestor
+     * -> gesture, v1.5.16). Password elements are refused; the
+     * gesture tier verifies its point is outside the IME window
+     * and outside SafetyGate hard-blocked regions. Callers that
+     * need proof of effect hash-verify themselves (submit path).
+     */
     suspend fun tapElement(element: UiElement, raw: List<RawNode>): Boolean {
+        if (element.isPassword) return false
         val targetRaw = element.toRawNode()
         val (shown, shownRaw, _) =
             showOnScreenIfClipped(targetRaw, raw)
@@ -470,35 +672,64 @@ class ActionExecutor(
             )
         }
         cursorOverlayManager.moveTo(effective.centerX, effective.centerY)
-        cursorOverlayManager.showPulse(effective.centerX, effective.centerY)
+        cursorOverlayManager.showTapIndicator(
+            effective.centerX, effective.centerY
+        )
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
+        val effectiveRaw = effective.toRawNode()
         val ancestor = ScreenLogic.clickableAncestor(
-            shownRaw, effective.toRawNode()
+            shownRaw, effectiveRaw
         )
-        if (ancestor != null) {
-            val node = findLiveNodeAt(ancestor.centerX, ancestor.centerY) {
-                it.isClickable
-            }
-            if (node != null) {
-                val clicked = runCatching {
-                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                }.getOrDefault(false)
-                @Suppress("DEPRECATION")
-                runCatching { node.recycle() }
-                if (clicked) return true
-            }
+        val label = ReliabilityLogic.labelOf(effectiveRaw).ifBlank {
+            ancestor?.let { ReliabilityLogic.labelOf(it) }.orEmpty()
         }
-        // Fallback: real gesture at bounds center.
-        val path = Path().apply {
-            moveTo(effective.centerX.toFloat(), effective.centerY.toFloat())
+        val hardBlock = safetyGate.hardBlockReason(
+            packageName =
+                ShadowAccessibilityService.foregroundPackage.value,
+            targetLabel = label,
+            targetIsPassword = effective.isPassword
+        )
+        val metrics = service.resources.displayMetrics
+        val gestureVerdict = ClickTierLogic.gesturePointVerdict(
+            effective.centerX, effective.centerY,
+            imeBounds = service.imeWindowBounds(),
+            safetyBlocked = hardBlock != null,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        val plan = ClickTierLogic.plan(
+            hasClickableAncestor = ancestor != null,
+            ancestorIsTarget = ancestor?.id == effectiveRaw.id,
+            gesturePointAllowed = gestureVerdict == "OK"
+        )
+        for (tier in plan) {
+            val performed = when (tier) {
+                ClickTier.NODE ->
+                    clickLiveNodeFor(effectiveRaw) { true }
+                ClickTier.ANCESTOR -> ancestor?.let {
+                    clickLiveNodeFor(it) { node -> node.isClickable }
+                } ?: false
+                ClickTier.GESTURE -> {
+                    val path = Path().apply {
+                        moveTo(
+                            effective.centerX.toFloat(),
+                            effective.centerY.toFloat()
+                        )
+                    }
+                    dispatchGesture(path, TAP_MS)
+                }
+            }
+            if (performed) return true
         }
-        return dispatchGesture(path, TAP_MS)
+        return false
     }
 
     /**
      * Type with auto-focus + optional submit (Enter/Search).
-     * Clipboard paste fallback only for non-password fields.
+     * Injection is verified (SET_TEXT -> re-read -> paste
+     * fallback with clipboard save/restore, see [injectText]);
+     * password/OTP/PIN fields are hard-blocked by SafetyGate.
      */
     suspend fun typeTextAdvanced(
         text: String,
@@ -528,6 +759,18 @@ class ActionExecutor(
         if (editable.isPassword) {
             return TypeResult(false, false, "password field")
         }
+        // SafetyGate hard block: never type into OTP/PIN/CVV/
+        // UPI-PIN fields or on such screens (defense in depth;
+        // the tool path already gate-evaluates TYPE).
+        val typeBlock = safetyGate.typeBlockReason(
+            packageName = snapshot.packageName,
+            targetLabel = ReliabilityLogic.labelOf(editable),
+            targetIsPassword = editable.isPassword,
+            screenText = snapshot.compactPromptText
+        )
+        if (typeBlock != null) {
+            return TypeResult(false, false, "blocked: $typeBlock")
+        }
         if (editable.occludedByKeyboard && !editable.isFocused) {
             return TypeResult(
                 false, false,
@@ -548,7 +791,8 @@ class ActionExecutor(
         )
         if (!editable.isFocused) {
             tapElement(element, raw)
-            delay(FOCUS_WAIT_MS)
+            // Event-driven focus/IME settle (was a fixed delay).
+            waitForUiQuiet(maxMs = 600L, debounceMs = 120L)
         }
         val node = findLiveNodeAt(element.centerX, element.centerY) {
             it.isEditable
@@ -558,35 +802,21 @@ class ActionExecutor(
             if (node.isPassword) {
                 return TypeResult(false, false, "password field")
             }
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            val args = Bundle().apply {
-                putCharSequence(
-                    AccessibilityNodeInfo
-                        .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                    text
-                )
-            }
-            typed = node.performAction(
-                AccessibilityNodeInfo.ACTION_SET_TEXT, args
-            )
-            if (!typed) {
-                val clipboard = service.getSystemService(
-                    Context.CLIPBOARD_SERVICE
-                ) as ClipboardManager
-                clipboard.setPrimaryClip(
-                    ClipData.newPlainText("shadow", text)
-                )
-                typed = node.performAction(
-                    AccessibilityNodeInfo.ACTION_PASTE
-                )
-            }
+            typed = injectText(node, text)
         } finally {
             @Suppress("DEPRECATION")
             runCatching { node.recycle() }
         }
-        if (!typed) return TypeResult(false, false, "typing failed")
+        if (!typed) {
+            return TypeResult(
+                false, false,
+                "typing failed (field text did not verify)"
+            )
+        }
         if (submit || sendIntent) {
-            delay(SUBMIT_WAIT_MS)
+            // Let the Send/Search control enable after typing:
+            // event-driven quiet wait (was a fixed delay).
+            waitForUiQuiet(maxMs = 800L, debounceMs = 150L)
             val submitted = pressEnterOrSend(text, sendIntent)
             return TypeResult(
                 typed = true,
@@ -759,22 +989,75 @@ class ActionExecutor(
     // ---- v1.3.2 reliable scroll / search / settle -------------------
 
     /**
-     * Adaptive settle: poll package+content hash every ~175 ms until
-     * stable across 2 checks (cap ~2.8 s). Returns settled snapshot.
+     * Event-driven UI-quiet wait (v1.5.16): returns once no
+     * TYPE_WINDOW_STATE_CHANGED / TYPE_WINDOW_CONTENT_CHANGED
+     * event has arrived for [debounceMs] (default 180 ms), or at
+     * the [maxMs] cap (default 1000 ms), whichever comes first.
+     * Replaces the fixed settle delays in the control path; the
+     * pure decision lives in [EventSettleLogic].
      */
-    suspend fun waitForSettle(): ScreenSnapshot {
-        val tracker = SettleTracker()
-        var snapshot = service.captureSnapshot()
+    suspend fun waitForUiQuiet(
+        maxMs: Long = EventSettleLogic.MAX_WAIT_MS,
+        debounceMs: Long = EventSettleLogic.DEBOUNCE_MS
+    ) {
+        val startedAtMs = System.currentTimeMillis()
         while (true) {
-            val key = ScrollLogic.contentHash(
-                snapshot.packageName,
-                snapshot.elements.map { it.toRawNode() }
+            val nowMs = System.currentTimeMillis()
+            val lastEventMs =
+                ShadowAccessibilityService.lastUiEventAtMs.value
+            when (EventSettleLogic.decision(
+                startedAtMs, lastEventMs, nowMs, debounceMs, maxMs
+            )) {
+                "WAITING" -> delay(
+                    EventSettleLogic.waitMs(
+                        startedAtMs, lastEventMs, nowMs,
+                        debounceMs, maxMs
+                    ).coerceIn(1L, EVENT_TICK_MS)
+                )
+                else -> return
+            }
+        }
+    }
+
+    /**
+     * Event-driven settle (v1.5.16): debounce 180 ms of UI-event
+     * quiet, hard cap 1000 ms, plus a content-hash stability
+     * check — if the hash moved during the quiet window without
+     * (or after) an event, that counts as activity and the
+     * debounce restarts inside the same cap. Returns the settled
+     * snapshot. (Was: 175 ms hash polling, 2 stable checks,
+     * ~2.8 s cap.)
+     */
+    suspend fun waitForSettle(
+        maxWaitMs: Long = EventSettleLogic.MAX_WAIT_MS,
+        debounceMs: Long = EventSettleLogic.DEBOUNCE_MS
+    ): ScreenSnapshot {
+        val startedAtMs = System.currentTimeMillis()
+        var lastHash = hashOf(service.captureSnapshot())
+        var hashActivityAtMs = 0L
+        while (true) {
+            val nowMs = System.currentTimeMillis()
+            val lastEventMs = maxOf(
+                ShadowAccessibilityService.lastUiEventAtMs.value,
+                hashActivityAtMs
             )
-            when (tracker.poll(key, System.currentTimeMillis())) {
-                "SETTLED", "TIMEOUT" -> return snapshot
+            when (EventSettleLogic.decision(
+                startedAtMs, lastEventMs, nowMs,
+                debounceMs, maxWaitMs
+            )) {
+                "WAITING" -> delay(
+                    EventSettleLogic.waitMs(
+                        startedAtMs, lastEventMs, nowMs,
+                        debounceMs, maxWaitMs
+                    ).coerceIn(1L, EVENT_TICK_MS)
+                )
+                "TIMEOUT" -> return service.captureSnapshot()
                 else -> {
-                    delay(SETTLE_POLL_MS)
-                    snapshot = service.captureSnapshot()
+                    val fresh = service.captureSnapshot()
+                    val freshHash = hashOf(fresh)
+                    if (freshHash == lastHash) return fresh
+                    lastHash = freshHash
+                    hashActivityAtMs = System.currentTimeMillis()
                 }
             }
         }
@@ -814,7 +1097,9 @@ class ActionExecutor(
                 lastContentChanged = last.contentChanged,
                 lastPerformed = last.performed
             )) {
-                "CONTINUE" -> delay(SCROLL_BATCH_SETTLE_MS)
+                // scrollOnce already event-settles; no extra
+                // fixed delay between batched scrolls.
+                "CONTINUE" -> Unit
                 else -> break
             }
         }
@@ -840,7 +1125,12 @@ class ActionExecutor(
             before.elements.map { it.toRawNode() }
         )
         if (container != null && (dir == "down" || dir == "up")) {
-            val node = findLiveNodeAt(container.centerX, container.centerY) {
+            // Largest scrollable containing the centre: the
+            // container the snapshot picked, not an inner list.
+            val node = findLiveNodeAt(
+                container.centerX, container.centerY,
+                smallest = false
+            ) {
                 it.isScrollable
             }
             if (node != null) {
@@ -857,28 +1147,24 @@ class ActionExecutor(
             }
         }
         if (!performed) {
-            val metrics = service.resources.displayMetrics
-            val plan = ScrollLogic.swipePlan(
-                dir, amount, metrics.widthPixels, metrics.heightPixels
-            )
-            cursorOverlayManager.moveTo(
-                plan.startX.toInt(), plan.startY.toInt()
-            )
-            delay(CURSOR_SETTLE_MS)
-            val path = Path().apply {
-                moveTo(plan.startX, plan.startY)
-                lineTo(plan.endX, plan.endY)
-            }
-            performed = dispatchGesture(path, plan.durationMs)
+            performed = gestureSwipe(dir, amount)
             if (performed) method = "gesture"
-            cursorOverlayManager.moveTo(
-                plan.endX.toInt(), plan.endY.toInt()
-            )
         }
-        val after = waitForSettle()
-        val afterHash = ScrollLogic.contentHash(
-            after.packageName, after.elements.map { it.toRawNode() }
-        )
+        var after = waitForSettle()
+        var afterHash = hashOf(after)
+        if (performed && method == "node" &&
+            afterHash == beforeHash && dir != "up"
+        ) {
+            // Node claimed the scroll but nothing moved (nested
+            // scroller / already at the end): one gesture try.
+            // Never for "up": that gesture drags down and would
+            // trigger pull-to-refresh at the top of a feed.
+            if (gestureSwipe(dir, amount)) {
+                method = "node+gesture"
+                after = waitForSettle()
+                afterHash = hashOf(after)
+            }
+        }
         return ScrollOutcome(
             performed = performed,
             contentChanged = ScrollLogic.contentChanged(
@@ -886,6 +1172,30 @@ class ActionExecutor(
             ),
             method = method
         )
+    }
+
+    /** Gesture swipe for [dir]/[amount] from display metrics. */
+    private suspend fun gestureSwipe(
+        dir: String,
+        amount: ScrollAmount
+    ): Boolean {
+        val metrics = service.resources.displayMetrics
+        val plan = ScrollLogic.swipePlan(
+            dir, amount, metrics.widthPixels, metrics.heightPixels
+        )
+        cursorOverlayManager.moveTo(
+            plan.startX.toInt(), plan.startY.toInt()
+        )
+        delay(CURSOR_SETTLE_MS)
+        val path = Path().apply {
+            moveTo(plan.startX, plan.startY)
+            lineTo(plan.endX, plan.endY)
+        }
+        val performed = dispatchGesture(path, plan.durationMs)
+        cursorOverlayManager.moveTo(
+            plan.endX.toInt(), plan.endY.toInt()
+        )
+        return performed
     }
 
     /**
@@ -900,12 +1210,20 @@ class ActionExecutor(
     ): Triple<Boolean, Boolean, Int> {
         var scrolls = 0
         var lastChanged = true
+        // Duplicate-hash stop (v1.5.16): a screen hash already
+        // seen in this search means scrolling is cycling
+        // (carousel / recycling feed) or stuck at the end.
+        val seenHashes = mutableSetOf<String>()
         while (true) {
             val snapshot = waitForSettle()
             val raw = snapshot.elements.map { it.toRawNode() }
             val match = ScreenLogic.matchTapTarget(raw, query)
+            val hash = hashOf(snapshot)
+            val duplicateHash = hash in seenHashes
+            seenHashes += hash
             when (ScrollLogic.findStep(
-                match != null, scrolls, maxScrolls, lastChanged
+                match != null, scrolls, maxScrolls, lastChanged,
+                duplicateHash
             )) {
                 "FOUND" -> {
                     var tapped = false
@@ -982,12 +1300,15 @@ class ActionExecutor(
         if (!longPress) {
             return tapVerified(fresh, raw, snapshot)
         }
-        val (shownFresh, _, _) = showOnScreenIfClipped(fresh, raw)
+        val (shownFresh, _, shownSnapshot) =
+            showOnScreenIfClipped(fresh, raw)
         cursorOverlayManager.moveTo(shownFresh.centerX, shownFresh.centerY)
-        cursorOverlayManager.showPulse(shownFresh.centerX, shownFresh.centerY)
+        cursorOverlayManager.showTapIndicator(
+            shownFresh.centerX, shownFresh.centerY
+        )
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
-        val node = findLiveNodeAt(shownFresh.centerX, shownFresh.centerY) {
+        val node = findLiveNodeFor(shownFresh) {
             it.isLongClickable
         }
         if (node != null) {
@@ -998,7 +1319,35 @@ class ActionExecutor(
             }.getOrDefault(false)
             @Suppress("DEPRECATION")
             runCatching { node.recycle() }
-            if (pressed) return TapResult("LONG_PRESS_OK")
+            if (pressed) {
+                return TapResult(
+                    "LONG_PRESS_OK", tier = ClickTier.NODE.name
+                )
+            }
+        }
+        // Gesture long-press: same point verification as the
+        // tap gesture tier (outside IME, no hard-blocked region).
+        val beforeSnapshot = shownSnapshot ?: snapshot
+        val hardBlock = safetyGate.hardBlockReason(
+            packageName = beforeSnapshot.packageName,
+            targetLabel = ReliabilityLogic.labelOf(shownFresh),
+            targetIsPassword = shownFresh.isPassword,
+            screenText = beforeSnapshot.compactPromptText
+        )
+        val metrics = service.resources.displayMetrics
+        val verdict = ClickTierLogic.gesturePointVerdict(
+            shownFresh.centerX, shownFresh.centerY,
+            imeBounds = service.imeWindowBounds(),
+            safetyBlocked = hardBlock != null,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        if (verdict != "OK") {
+            return TapResult(
+                "FAILED",
+                "long-press gesture skipped: $verdict" +
+                    (hardBlock?.let { " ($it)" } ?: "")
+            )
         }
         val path = Path().apply {
             moveTo(shownFresh.centerX.toFloat(), shownFresh.centerY.toFloat())
@@ -1006,17 +1355,51 @@ class ActionExecutor(
         val done = dispatchGesture(path, LONG_PRESS_MS)
         return TapResult(
             if (done) "LONG_PRESS_OK" else "FAILED",
-            "long-press gesture"
+            "long-press gesture",
+            tier = ClickTier.GESTURE.name
         )
     }
 
-    /** Tap normalized 0..1000 coordinates (vision fallback). */
+    /**
+     * Tap normalized 0..1000 coordinates (vision fallback).
+     * Blind point tap, so it is hard-verified first (v1.5.16):
+     * the point must be outside the IME window, and the element
+     * under the point must not be a password/OTP/PIN target or a
+     * payment control, nor the foreground app a banking/UPI/
+     * payment app — coordinate taps have no confirmation card,
+     * so those go through tap_element + SafetyGate confirmation
+     * instead. Returns false when refused.
+     */
     suspend fun tapCoordinates(xNorm: Double, yNorm: Double): Boolean {
         val metrics = service.resources.displayMetrics
         val x = AgentLogic.normToPx(xNorm, metrics.widthPixels)
         val y = AgentLogic.normToPx(yNorm, metrics.heightPixels)
+        val snapshot = service.captureSnapshot()
+        val atPoint = snapshot.elements
+            .filter { it.bounds.contains(x, y) }
+            .minByOrNull {
+                it.bounds.width().toLong() * it.bounds.height()
+            }
+        val label = atPoint?.let {
+            ReliabilityLogic.labelOf(it.toRawNode())
+        }.orEmpty()
+        val hardBlock = safetyGate.hardBlockReason(
+            packageName = snapshot.packageName,
+            targetLabel = label,
+            targetIsPassword = atPoint?.isPassword == true,
+            screenText = snapshot.compactPromptText,
+            includePaymentLabel = true
+        )
+        val verdict = ClickTierLogic.gesturePointVerdict(
+            x, y,
+            imeBounds = service.imeWindowBounds(),
+            safetyBlocked = hardBlock != null,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        if (verdict != "OK") return false
         cursorOverlayManager.moveTo(x, y)
-        cursorOverlayManager.showPulse(x, y)
+        cursorOverlayManager.showTapIndicator(x, y)
         delay(CURSOR_SETTLE_MS)
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         return dispatchGesture(path, TAP_MS)
@@ -1070,14 +1453,137 @@ class ActionExecutor(
         return service.performGlobalAction(global)
     }
 
+    /**
+     * Live node matching [predicate] whose bounds contain
+     * ([x], [y]): the smallest such node by default (the actual
+     * control under the point, not a container that merely
+     * contains it — v1.5.16; was first DFS match). Pass
+     * [smallest] = false for the largest (scroll containers).
+     * Caller owns the returned node and must recycle it.
+     */
     private fun findLiveNodeAt(
         x: Int,
         y: Int,
+        smallest: Boolean = true,
         predicate: (AccessibilityNodeInfo) -> Boolean
-    ): AccessibilityNodeInfo? = findLiveNode { node ->
-        val bounds = android.graphics.Rect()
-        node.getBoundsInScreen(bounds)
-        bounds.contains(x, y) && predicate(node)
+    ): AccessibilityNodeInfo? {
+        val candidates = collectLiveNodes { node ->
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            bounds.contains(x, y) && predicate(node)
+        }
+        return pickByArea(candidates, smallest)
+    }
+
+    /**
+     * Live node for a snapshot [rawNode] matching [predicate]:
+     * exact-bounds match first (the same node the snapshot saw),
+     * else the smallest matching node containing its centre.
+     * Caller owns the returned node and must recycle it.
+     */
+    private fun findLiveNodeFor(
+        rawNode: RawNode,
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): AccessibilityNodeInfo? {
+        val candidates = collectLiveNodes(predicate)
+        val exact = candidates.filter { node ->
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            kotlin.math.abs(bounds.left - rawNode.boundsLeft) <= 2 &&
+                kotlin.math.abs(bounds.top - rawNode.boundsTop) <= 2 &&
+                kotlin.math.abs(
+                    bounds.right - rawNode.boundsRight
+                ) <= 2 &&
+                kotlin.math.abs(
+                    bounds.bottom - rawNode.boundsBottom
+                ) <= 2
+        }
+        if (exact.isNotEmpty()) {
+            val chosen = exact.firstOrNull { it.isClickable }
+                ?: exact.first()
+            candidates.filter { it !== chosen }.forEach { node ->
+                @Suppress("DEPRECATION")
+                runCatching { node.recycle() }
+            }
+            return chosen
+        }
+        val containing = candidates.filter { node ->
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            bounds.contains(rawNode.centerX, rawNode.centerY)
+        }
+        candidates.filter { it !in containing }.forEach { node ->
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+        }
+        return pickByArea(containing, smallest = true)
+    }
+
+    /** Picks min/max-area node; recycles every other candidate. */
+    private fun pickByArea(
+        candidates: List<AccessibilityNodeInfo>,
+        smallest: Boolean
+    ): AccessibilityNodeInfo? {
+        if (candidates.isEmpty()) return null
+        fun area(node: AccessibilityNodeInfo): Long {
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            return bounds.width().toLong() * bounds.height()
+        }
+        val chosen = if (smallest) {
+            candidates.minByOrNull { area(it) }
+        } else {
+            candidates.maxByOrNull { area(it) }
+        } ?: return null
+        candidates.filter { it !== chosen }.forEach { node ->
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+        }
+        return chosen
+    }
+
+    /**
+     * All visible live nodes matching [predicate] across every
+     * window (popup/comment dialogs included), capped so a huge
+     * tree cannot flood memory. Caller owns every returned node.
+     */
+    private fun collectLiveNodes(
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): List<AccessibilityNodeInfo> {
+        val out = mutableListOf<AccessibilityNodeInfo>()
+        val roots = service.liveRoots()
+        try {
+            for ((_, root) in roots) {
+                collectNode(root, predicate, out, isRoot = true)
+            }
+        } finally {
+            roots.forEach { (_, root) ->
+                @Suppress("DEPRECATION")
+                runCatching { root.recycle() }
+            }
+        }
+        return out
+    }
+
+    private fun collectNode(
+        node: AccessibilityNodeInfo,
+        predicate: (AccessibilityNodeInfo) -> Boolean,
+        out: MutableList<AccessibilityNodeInfo>,
+        isRoot: Boolean = false
+    ) {
+        if (out.size < MAX_COLLECTED_NODES &&
+            node.isVisibleToUser && predicate(node)
+        ) {
+            out += AccessibilityNodeInfo.obtain(node)
+        }
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            collectNode(child, predicate, out)
+        }
+        if (!isRoot) {
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+        }
     }
 
     private fun findLiveNode(
@@ -1134,17 +1640,34 @@ class ActionExecutor(
         private const val TAP_MS = 80L
         private const val LONG_PRESS_MS = 600L
         private const val SWIPE_MS = 350L
+
+        /**
+         * Explicit WAIT action duration — the action's own
+         * semantics, not a settle guess; kept fixed on purpose.
+         * Every settle/focus/submit wait in the control path is
+         * event-driven ([waitForUiQuiet] / [waitForSettle]).
+         */
         private const val WAIT_MS = 1000L
+
+        /**
+         * Cursor spring-animation time before the tap lands, so
+         * the user sees where Nova is about to tap. Visual, not
+         * a screen-settle wait; kept fixed on purpose.
+         */
         private const val CURSOR_SETTLE_MS = 280L
-        private const val FOCUS_SETTLE_MS = 250L
-        private const val FOCUS_WAIT_MS = 200L
-        private const val SUBMIT_WAIT_MS = 300L
         private const val GESTURE_TIMEOUT_MS = 3000L
         private const val SWIPE_FRACTION = 0.6f
-        private const val SETTLE_POLL_MS = 175L
+
+        /** Hash-change verification cap after a tap tier. */
         private const val TAP_VERIFY_WAIT_MS = 1_200L
+
+        /** Fallback hash poll tick when no UI event fires. */
         private const val TAP_VERIFY_POLL_MS = 150L
-        private const val SHOW_ON_SCREEN_SETTLE_MS = 200L
-        private const val SCROLL_BATCH_SETTLE_MS = 100L
+
+        /** Re-check tick while waiting on UI events. */
+        private const val EVENT_TICK_MS = 50L
+
+        /** Cap for collectLiveNodes candidate lists. */
+        private const val MAX_COLLECTED_NODES = 64
     }
 }

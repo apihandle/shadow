@@ -56,8 +56,8 @@ class OnboardingLogicTest {
     }
 
     @Test
-    fun `default model is free tier and both models persist`() {
-        assertEquals("gemini-4-live", LiveProtocol.DEFAULT_MODEL)
+    fun `default model is paid fast tier and both models persist`() {
+        assertEquals("gemini-live-1", LiveProtocol.DEFAULT_MODEL)
         assertEquals(
             "gemini-4-live",
             OnboardingLogic.sanitizeModel("gemini-4-live")
@@ -71,16 +71,16 @@ class OnboardingLogicTest {
     }
 
     @Test
-    fun `unknown stored model falls back to free default`() {
+    fun `unknown stored model falls back to fast default`() {
         assertEquals(
-            "gemini-4-live", OnboardingLogic.sanitizeModel(null)
+            "gemini-live-1", OnboardingLogic.sanitizeModel(null)
         )
         assertEquals(
-            "gemini-4-live",
+            "gemini-live-1",
             OnboardingLogic.sanitizeModel("gemini-2.0-flash-live-001")
         )
         assertEquals(
-            "gemini-4-live", OnboardingLogic.sanitizeModel("")
+            "gemini-live-1", OnboardingLogic.sanitizeModel("")
         )
     }
 

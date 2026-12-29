@@ -221,8 +221,10 @@ object StudyPrompt {
             "type_text with send=true when the user says send " +
             "karo/post karo so Nova taps the Send/Post button. " +
             "Delta snapshots (delta=true) list only " +
-            "added/changed elements plus an indexLabels map; " +
-            "indexes are from that snapshot. Use fast-paths: " +
+            "added/changed (+) and removed (-) elements; " +
+            "indexes are from that snapshot. Prefer compound " +
+            "tools type_and_submit and open_app_and_wait to " +
+            "finish common flows in one call. Use fast-paths: " +
             "youtube_search, maps_navigate, open_system_panel, " +
             "toggle_mobile_data and toggle_hotspot for data/" +
             "hotspot (verified tile state), and prepare_call/" +

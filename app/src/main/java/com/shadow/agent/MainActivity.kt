@@ -36,8 +36,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.shadow.agent.core.LaunchRoute
 import com.shadow.agent.core.OnboardingLogic
+import com.shadow.agent.core.PermissionLogic
 import com.shadow.agent.ui.home.HomeScreen
 import com.shadow.agent.ui.onboarding.OnboardingScreen
+import com.shadow.agent.ui.onboarding.PermissionChecklistScreen
+import com.shadow.agent.ui.onboarding.readPermissionChecklist
 import com.shadow.agent.ui.settings.SettingsScreen
 import com.shadow.agent.ui.splash.SplashScreen
 import com.shadow.agent.ui.study.StudyScreen
@@ -49,7 +52,9 @@ import com.shadow.agent.ui.theme.ThemeLogic
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-private enum class RootScreen { SPLASH, ONBOARDING, HOME, SETTINGS, STUDY }
+private enum class RootScreen {
+    SPLASH, ONBOARDING, PERMISSIONS, HOME, SETTINGS, STUDY
+}
 
 /**
  * Single-activity Compose host (v1.4.0): Splash -> smart routing ->
@@ -149,10 +154,16 @@ private fun ShadowRoot(container: AppContainer) {
     val thermalBanner = com.shadow.agent.core.ThermalLogic
         .policyFor(thermalTier).banner
     var screen by remember { mutableStateOf(RootScreen.SPLASH) }
+    // Permission checklist origin: null = mandatory first-open
+    // showing (no back), HOME/SETTINGS = opened from there.
+    var permissionsFrom by remember {
+        mutableStateOf<RootScreen?>(null)
+    }
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     val appearance = when (screen) {
-        RootScreen.ONBOARDING, RootScreen.SETTINGS ->
-            AppearanceMode.DARK
+        RootScreen.ONBOARDING, RootScreen.PERMISSIONS,
+        RootScreen.SETTINGS -> AppearanceMode.DARK
         else -> preferences?.appearanceMode ?: ThemeLogic.DEFAULT
     }
 
@@ -195,7 +206,8 @@ private fun ShadowRoot(container: AppContainer) {
                 .AdaptiveLogic.useNavigationRail(
                     maxWidth.value.toInt()
                 ) && screen != RootScreen.SPLASH &&
-                screen != RootScreen.ONBOARDING
+                screen != RootScreen.ONBOARDING &&
+                screen != RootScreen.PERMISSIONS
             val compactHeight = com.shadow.agent.ui.theme
                 .AdaptiveLogic.isCompactSplitScreen(
                     maxHeight.value.toInt()
@@ -251,10 +263,15 @@ private fun ShadowRoot(container: AppContainer) {
             // restores normal mode + prior DND filter.
             PredictiveBackHandler(
                 enabled = screen == RootScreen.SETTINGS ||
-                    screen == RootScreen.STUDY
+                    screen == RootScreen.STUDY ||
+                    (screen == RootScreen.PERMISSIONS &&
+                        permissionsFrom != null)
             ) { progress ->
                 try {
                     progress.collect { }
+                    if (screen == RootScreen.PERMISSIONS) {
+                        screen = permissionsFrom ?: RootScreen.HOME
+                    } else {
                     val client = container.geminiLiveClient
                     if (client.isStudyMode) {
                         client.reconnectWithMode(
@@ -265,6 +282,7 @@ private fun ShadowRoot(container: AppContainer) {
                         }
                     }
                     screen = RootScreen.HOME
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     // Gesture cancelled: stay on the sub-screen.
                     throw e
@@ -278,15 +296,59 @@ private fun ShadowRoot(container: AppContainer) {
                                 preferences?.onboardingCompleted ?: false
                             )
                         ) {
-                            LaunchRoute.HOME -> RootScreen.HOME
                             LaunchRoute.ONBOARDING_API_KEY ->
                                 RootScreen.ONBOARDING
+                            // Mandatory permission checklist on
+                            // first open (and after upgrade) until
+                            // required permissions are granted or
+                            // the user explicitly continues.
+                            LaunchRoute.HOME -> if (
+                                PermissionLogic.shouldShowChecklist(
+                                    onboardingCompleted = true,
+                                    checklistAcknowledged =
+                                        preferences
+                                            ?.permissionChecklistAcknowledged
+                                            ?: false,
+                                    requiredComplete =
+                                        readPermissionChecklist(context)
+                                            .requiredComplete
+                                )
+                            ) {
+                                permissionsFrom = null
+                                RootScreen.PERMISSIONS
+                            } else {
+                                RootScreen.HOME
+                            }
                         }
                     }
                 )
                 RootScreen.ONBOARDING -> OnboardingScreen(
                     container = container,
-                    onFinished = { screen = RootScreen.HOME }
+                    onFinished = {
+                        // Existing API-key/permissions flow first,
+                        // then the full checklist unless every
+                        // required permission is already granted.
+                        if (readPermissionChecklist(context)
+                                .requiredComplete
+                        ) {
+                            screen = RootScreen.HOME
+                        } else {
+                            permissionsFrom = null
+                            screen = RootScreen.PERMISSIONS
+                        }
+                    }
+                )
+                RootScreen.PERMISSIONS -> PermissionChecklistScreen(
+                    onContinue = {
+                        container.applicationScope.launch {
+                            container.preferencesStore
+                                .setPermissionChecklistAcknowledged(true)
+                        }
+                        screen = permissionsFrom ?: RootScreen.HOME
+                    },
+                    onBack = permissionsFrom?.let { from ->
+                        { screen = from }
+                    }
                 )
                 RootScreen.HOME -> HomeScreen(
                     container = container,
@@ -294,10 +356,18 @@ private fun ShadowRoot(container: AppContainer) {
                     onOpenApiKeySettings = {
                         screen = RootScreen.SETTINGS
                     },
-                    onOpenStudy = { screen = RootScreen.STUDY }
+                    onOpenStudy = { screen = RootScreen.STUDY },
+                    onOpenPermissions = {
+                        permissionsFrom = RootScreen.HOME
+                        screen = RootScreen.PERMISSIONS
+                    }
                 )
                 RootScreen.SETTINGS -> SettingsScreen(
                     container = container,
+                    onOpenPermissions = {
+                        permissionsFrom = RootScreen.SETTINGS
+                        screen = RootScreen.PERMISSIONS
+                    },
                     onBack = {
                         // Settings can be reached from Study Mode
                         // (Add API Key); going Home restores normal.

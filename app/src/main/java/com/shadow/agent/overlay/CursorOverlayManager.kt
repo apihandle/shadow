@@ -37,6 +37,9 @@ class CursorOverlayManager(context: Context) {
     private var cursorView: CursorRendererView? = null
     private var cursorParams: WindowManager.LayoutParams? = null
     private var stopPillView: TextView? = null
+
+    /** In-flight tap pulses, so [removeAll] can detach them too. */
+    private val pulseViews = mutableSetOf<View>()
     private var springX: SpringAnimation? = null
     private var springY: SpringAnimation? = null
 
@@ -86,6 +89,17 @@ class CursorOverlayManager(context: Context) {
     }
 
     /**
+     * 250 ms tap indicator at ([x], [y]) shown where a tap is
+     * about to land (v1.5.16). Reuses [showPulse]: accessibility
+     * overlay when available, application overlay when
+     * SYSTEM_ALERT_WINDOW is granted, silently no-op when no
+     * overlay route is permitted — the tap itself still lands.
+     */
+    fun showTapIndicator(x: Int, y: Int) {
+        showPulse(x, y, TAP_INDICATOR_MS)
+    }
+
+    /**
      * Subtle non-blocking tap/swipe pulse at ([x], [y]), styled by
      * the selected Cursor Style. Uses the accessibility overlay
      * (no permission needed from the service); if that is refused
@@ -93,7 +107,7 @@ class CursorOverlayManager(context: Context) {
      * application overlay. No overlay permission at all = silently
      * skipped, the gesture itself still lands.
      */
-    fun showPulse(x: Int, y: Int) {
+    fun showPulse(x: Int, y: Int, durationMs: Long = PULSE_MS) {
         val sizePx = dp(56)
         val ring = View(appContext).apply {
             background = GradientDrawable().apply {
@@ -134,10 +148,12 @@ class CursorOverlayManager(context: Context) {
                 }.getOrDefault(false)
             )
         if (!added) return
+        pulseViews += ring
         ring.animate()
             .scaleX(1.15f).scaleY(1.15f).alpha(0f)
-            .setDuration(450L)
+            .setDuration(durationMs.coerceAtLeast(1L))
             .withEndAction {
+                pulseViews -= ring
                 runCatching { windowManager.removeView(ring) }
             }
             .start()
@@ -219,6 +235,11 @@ class CursorOverlayManager(context: Context) {
         springY?.cancel()
         springX = null
         springY = null
+        pulseViews.toList().forEach { pulse ->
+            pulse.animate().cancel()
+            runCatching { windowManager.removeView(pulse) }
+        }
+        pulseViews.clear()
         hideStopPill()
         val view = cursorView
         cursorView = null
@@ -264,4 +285,12 @@ class CursorOverlayManager(context: Context) {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY
         }
+
+    companion object {
+        /** Tap indicator lifetime (v1.5.16). */
+        const val TAP_INDICATOR_MS = 250L
+
+        /** Default swipe/long-press pulse lifetime. */
+        const val PULSE_MS = 450L
+    }
 }

@@ -91,7 +91,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen(
     container: AppContainer,
-    onBack: (() -> Unit)? = null
+    onBack: (() -> Unit)? = null,
+    onOpenPermissions: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -749,7 +750,7 @@ fun SettingsScreen(
             Spacer(Modifier.height(16.dp))
             SectionCard("Live Model") {
                 ChoiceRow(
-                    label = "gemini-4-live · Free Tier — Default",
+                    label = LiveProtocol.FREE_TIER_MODEL_LABEL,
                     selected = prefs?.liveModel ==
                         LiveProtocol.FREE_TIER_MODEL
                 ) {
@@ -761,7 +762,7 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(8.dp))
                 ChoiceRow(
-                    label = "gemini-live-1 · Paid Tier",
+                    label = LiveProtocol.DEFAULT_MODEL_LABEL,
                     selected = prefs?.liveModel ==
                         LiveProtocol.PAID_TIER_MODEL
                 ) {
@@ -839,6 +840,24 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(16.dp))
             SectionCard("Permissions") {
+                // Full checklist: live Granted/Required/Optional
+                // badges and the grant action for every row.
+                Text(
+                    "Permission Checklist kholo ›",
+                    color = ShadowAmber,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable {
+                        onOpenPermissions()
+                    }
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Microphone, Notifications, Overlay, " +
+                        "Accessibility aur optional permissions — " +
+                        "sab ek jagah, live status ke saath.",
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(10.dp))
                 PermissionRow("Microphone", micGranted)
                 PermissionRow("Notifications", notifGranted)
                 PermissionRow("Accessibility Control", accessibilityOn)
