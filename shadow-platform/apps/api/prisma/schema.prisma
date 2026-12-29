@@ -117,6 +117,20 @@ enum TicketPriority {
   CRITICAL
 }
 
+enum ReleaseStatus {
+  DRAFT
+  STAGED
+  PUBLISHED
+  ARCHIVED
+}
+
+enum CrashStatus {
+  NEW
+  TRIAGED
+  RESOLVED
+  IGNORED
+}
+
 enum AlertChannelType {
   SLACK
   DISCORD
@@ -267,10 +281,19 @@ model AppRelease {
   autoHaltedAt             DateTime?
   scheduledPublishAt       DateTime?
   publishedAt              DateTime?
+  // Super Admin (2026-12-29, additive): lifecycle + build provenance.
+  // status derives from publishedAt for legacy rows (see migration backfill);
+  // rolloutPercentage above remains the single rollout field.
+  status                   ReleaseStatus @default(DRAFT)
+  minSdk                   Int           @default(26)
+  certFingerprint          String        @default("")
+  zipalignVerified         Boolean       @default(false)
+  githubTag                String?
   createdAt                DateTime       @default(now())
   updatedAt                DateTime       @updatedAt
 
   @@index([channel, publishedAt])
+  @@index([status, versionCode])
   @@map("app_releases")
 }
 
@@ -328,6 +351,9 @@ model Announcement {
   targetSurface AnnouncementSurface  @default(BOTH)
   startsAt      DateTime             @default(now())
   endsAt        DateTime?
+  // Super Admin: optional app versionCode window (null = unbounded).
+  targetMinVersionCode Int?
+  targetMaxVersionCode Int?
   isActive      Boolean              @default(true)
   createdAt     DateTime             @default(now())
   updatedAt     DateTime             @updatedAt
@@ -393,4 +419,66 @@ model AlertWebhook {
   updatedAt        DateTime         @updatedAt
 
   @@map("alert_webhooks")
+}
+
+// ---------- Super Admin (2026-12-29, additive) ----------
+
+/// Singleton remote config (id = "singleton") served signed to the app.
+model RemoteConfig {
+  id                    String   @id @default("singleton")
+  defaultModel          String   @default("")
+  duplexBeta            Boolean  @default(false)
+  wakeWordEnabled       Boolean  @default(false)
+  studyModeEnabled      Boolean  @default(false)
+  hudEnabled            Boolean  @default(false)
+  screenControlEnabled  Boolean  @default(false)
+  safetyEnabled         Boolean  @default(true)
+  maintenanceBanner     String   @default("")
+  // e.g. { "minSupportedVersionCode": 1, "forceUpdateBelowVersionCode": null,
+  //        "perVersion": { "25": { "duplexBeta": false } } }
+  versionRulesJson      Json     @default("{}")
+  updatedByAdminId      String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@map("remote_config")
+}
+
+/// Anonymous install heartbeat. installHash is a client-side SHA-256 of a
+/// random install id — no PII, no device identifiers stored.
+model InstallHeartbeat {
+  id              String   @id @default(cuid())
+  installHash     String   @unique
+  appVersionCode  Int
+  androidApi      Int
+  abi             String   @default("")
+  heartbeatCount  Int      @default(1)
+  firstSeenAt     DateTime @default(now())
+  lastSeenAt      DateTime @default(now())
+
+  @@index([lastSeenAt])
+  @@index([appVersionCode, lastSeenAt])
+  @@index([abi, lastSeenAt])
+  @@map("install_heartbeats")
+}
+
+/// Deduplicated crash reports: one row per fingerprint, occurrenceCount
+/// grows on repeat. summary is sanitized server-side before storage.
+model CrashReport {
+  id              String      @id @default(cuid())
+  fingerprint     String      @unique
+  appVersionCode  Int
+  androidApi      Int
+  abi             String      @default("")
+  summary         String
+  status          CrashStatus @default(NEW)
+  occurrenceCount Int         @default(1)
+  firstSeenAt     DateTime    @default(now())
+  lastSeenAt      DateTime    @default(now())
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  @@index([status, lastSeenAt])
+  @@index([appVersionCode, lastSeenAt])
+  @@map("crash_reports")
 }

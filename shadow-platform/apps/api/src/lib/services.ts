@@ -1,29 +1,51 @@
 import type { NextRequest } from "next/server";
 import { jsonSafe } from "@shadow/shared";
 import { db } from "./db";
-import { decryptWithKeystore, signPayload } from "./crypto";
+import { decryptWithKeystore, signPayload, verifyPayload } from "./crypto";
 import { log } from "./http";
+import { REMOTE_CONFIG_DEFAULTS } from "./super-admin";
 
-/** Sign a public sync payload with the ACTIVE key. Headers let Android
- *  verify against GET /api/v1/public/keys, including during rotation. */
-export async function signedJson(req: NextRequest, data: unknown) {
+export interface SignedPayload {
+  body: string;
+  timestamp: string | null;
+  kid: string | null;
+  signature: string | null;
+  /** Re-verified against the stored public key; false when unsigned. */
+  verified: boolean;
+}
+
+/** Build + sign a payload exactly as public sync serves it, and verify the
+ *  signature back against the public key (catalog inspector reuses this). */
+export async function buildSignedPayload(data: unknown): Promise<SignedPayload> {
   const body = JSON.stringify(jsonSafe(data));
   const key = await db.signingKey.findFirst({
     where: { status: "ACTIVE" }, orderBy: { createdAt: "desc" },
   });
+  if (!key) {
+    log("warn", "no ACTIVE signing key; serving unsigned payload");
+    return { body, timestamp: null, kid: null, signature: null, verified: false };
+  }
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const signature = signPayload(decryptWithKeystore(key.privateKeyEncrypted), timestamp, body);
+  return {
+    body, timestamp, kid: key.kid, signature,
+    verified: verifyPayload(key.publicKeyBase64, timestamp, body, signature),
+  };
+}
+
+/** Sign a public sync payload with the ACTIVE key. Headers let Android
+ *  verify against GET /api/v1/public/keys, including during rotation. */
+export async function signedJson(req: NextRequest, data: unknown) {
+  const signed = await buildSignedPayload(data);
+  const body = signed.body;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
   };
-  if (key) {
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    headers["X-Shadow-Timestamp"] = timestamp;
-    headers["X-Shadow-Key-Id"] = key.kid;
-    headers["X-Shadow-Signature"] = signPayload(
-      decryptWithKeystore(key.privateKeyEncrypted), timestamp, body,
-    );
-  } else {
-    log("warn", "no ACTIVE signing key; serving unsigned payload");
+  if (signed.kid && signed.timestamp && signed.signature) {
+    headers["X-Shadow-Timestamp"] = signed.timestamp;
+    headers["X-Shadow-Key-Id"] = signed.kid;
+    headers["X-Shadow-Signature"] = signed.signature;
   }
   const origin = req.headers.get("origin") ?? "";
   if (origin) headers["Access-Control-Allow-Origin"] = origin;
@@ -95,4 +117,12 @@ export async function recordIdempotency(key: string, adminId: string | null) {
   await db.auditLog.create({
     data: { adminId, action: "idempotency", entityType: "mutation", entityId: key },
   });
+}
+
+/** Remote config singleton; returns defaults (not a DB write) when unset. */
+export async function getRemoteConfig() {
+  const row = await db.remoteConfig.findUnique({ where: { id: "singleton" } });
+  if (!row) return { ...REMOTE_CONFIG_DEFAULTS, updatedAt: null as Date | null, isDefault: true };
+  const { id: _id, createdAt: _c, updatedByAdminId: _u, ...rest } = row;
+  return { ...rest, isDefault: false };
 }

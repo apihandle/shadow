@@ -11,6 +11,13 @@ const Patch = z.object({
   isKillSwitched: z.boolean().optional(),
   scheduledPublishAt: z.string().datetime().nullable().optional(),
   publishNow: z.boolean().optional(),
+  minSdk: z.number().int().min(1).max(100).optional(),
+  certFingerprint: z.string().max(200).optional(),
+  zipalignVerified: z.boolean().optional(),
+  githubTag: z.string().max(200).nullable().optional(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  apkUrl: z.string().url().optional(),
+  changelogMd: z.string().max(20000).optional(),
   reason: z.string().max(1000).default(""),
 });
 /** Rollout / schedule / kill-switch. Kill-switch and force-update are
@@ -36,7 +43,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       ...rest,
       ...(scheduledPublishAt !== undefined
         ? { scheduledPublishAt: scheduledPublishAt ? new Date(scheduledPublishAt) : null } : {}),
-      ...(publishNow ? { publishedAt: new Date() } : {}),
+      ...(publishNow ? { publishedAt: new Date(), status: "PUBLISHED" as const } : {}),
     },
   });
   await audit(req, auth.admin.sub, "AppRelease.update", "AppRelease", id, reason, before, row);

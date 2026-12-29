@@ -8,6 +8,7 @@ import {
 } from "@/lib/auth";
 import { evaluateLockout } from "@/lib/logic";
 import { randomToken } from "@/lib/crypto";
+import { loginLimiter } from "@/lib/guards";
 export const dynamic = "force-dynamic";
 
 /** Argon2id + mandatory TOTP (when enabled) + brute-force lockout
@@ -17,6 +18,15 @@ export async function POST(req: NextRequest) {
   const parsed = LoginSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return apiError(req, "VALIDATION_ERROR", "email and password required");
   const { email, password, totpCode } = parsed.data;
+  // Best-effort per-instance brake (10/15m per ip+email) in front of the
+  // DB-backed exponential lockout below.
+  const limit = loginLimiter.check(`${clientIp(req)}:${email.toLowerCase()}`);
+  if (!limit.allowed) {
+    const res = apiError(req, "RATE_LIMITED",
+      `too many login attempts; retry in ${limit.retryAfterSeconds}s`);
+    res.headers.set("Retry-After", String(limit.retryAfterSeconds));
+    return res;
+  }
   const admin = await db.adminUser.findUnique({ where: { email } });
 
   const failures = await db.auditLog.findMany({

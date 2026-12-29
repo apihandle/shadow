@@ -6,7 +6,7 @@ import { expect, test } from "@playwright/test";
  *  ADMIN_E2E_EMAIL / ADMIN_E2E_PASSWORD / ADMIN_E2E_TOTP set. */
 test("login page shows email, password and TOTP", async ({ page }) => {
   await page.goto("/login");
-  await expect(page.getByText("Shadow Admin")).toBeVisible();
+  await expect(page.getByText("Nova Admin")).toBeVisible();
   await expect(page.getByLabel(/Email/)).toBeVisible();
   await expect(page.getByLabel(/Password/)).toBeVisible();
   await expect(page.getByLabel(/TOTP/)).toBeVisible();

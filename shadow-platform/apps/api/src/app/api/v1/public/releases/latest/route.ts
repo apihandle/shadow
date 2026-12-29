@@ -9,7 +9,11 @@ export async function GET(req: NextRequest) {
     return apiError(req, "VALIDATION_ERROR", "channel must be STABLE|BETA|NIGHTLY");
   }
   const release = await db.appRelease.findFirst({
-    where: { channel: channel as never, publishedAt: { not: null, lte: new Date() } },
+    where: {
+      channel: channel as never,
+      status: { in: ["PUBLISHED", "STAGED"] },
+      publishedAt: { not: null, lte: new Date() },
+    },
     orderBy: { versionCode: "desc" },
   });
   if (!release) return apiError(req, "NOT_FOUND", "no published release");

@@ -10,7 +10,13 @@ const CreateAnnouncement = z.object({
   startsAt: z.string().datetime().optional(),
   endsAt: z.string().datetime().nullable().optional(),
   isActive: z.boolean().default(true),
-});
+  targetMinVersionCode: z.number().int().positive().nullable().optional(),
+  targetMaxVersionCode: z.number().int().positive().nullable().optional(),
+}).refine(
+  (d) => d.targetMinVersionCode == null || d.targetMaxVersionCode == null
+    || d.targetMinVersionCode <= d.targetMaxVersionCode,
+  { message: "targetMinVersionCode must be <= targetMaxVersionCode" },
+);
 export const GET = listHandler(db.announcement, "announcements:read");
 export const POST = createHandler(db.announcement, "announcements:write", "Announcement",
   CreateAnnouncement,

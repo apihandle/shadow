@@ -1,7 +1,7 @@
 import type { NextRequest } from "next/server";
 import { db } from "@/lib/db";
 import { apiError, json } from "@/lib/http";
-import { createSession, csrfCookie, issueAccessToken, refreshCookie } from "@/lib/auth";
+import { audit, createSession, csrfCookie, issueAccessToken, refreshCookie } from "@/lib/auth";
 import { randomToken, sha256Hex } from "@/lib/crypto";
 export const dynamic = "force-dynamic";
 /** Rotate the refresh token: old session revoked, new one issued. */
@@ -15,6 +15,7 @@ export async function POST(req: NextRequest) {
     return apiError(req, "UNAUTHORIZED", "session expired or revoked");
   }
   await db.adminSession.update({ where: { id: session.id }, data: { revokedAt: new Date() } });
+  await audit(req, session.admin.id, "auth.refresh", "AdminUser", session.admin.email);
   const accessToken = await issueAccessToken({
     sub: session.admin.id, email: session.admin.email, role: session.admin.role,
   });

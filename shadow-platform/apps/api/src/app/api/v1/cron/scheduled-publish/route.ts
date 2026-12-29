@@ -8,12 +8,13 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest) {
   if (!cronAuthorized(req)) return apiError(req, "UNAUTHORIZED", "bad cron secret");
   const due = await db.appRelease.findMany({
-    where: { scheduledPublishAt: { lte: new Date() }, publishedAt: null },
+    where: { scheduledPublishAt: { lte: new Date() }, publishedAt: null,
+      status: { in: ["DRAFT", "STAGED"] } },
   });
   for (const release of due) {
     await db.appRelease.update({
       where: { id: release.id },
-      data: { publishedAt: new Date(), scheduledPublishAt: null },
+      data: { publishedAt: new Date(), scheduledPublishAt: null, status: "PUBLISHED" },
     });
     await db.auditLog.create({
       data: {

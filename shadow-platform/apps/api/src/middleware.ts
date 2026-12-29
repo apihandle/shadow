@@ -1,14 +1,30 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { originAllowed, parseOrigins } from "./lib/guards";
 
-/** CORS preflight: Next.js auto-OPTIONS returns no CORS headers, which
- *  browsers block. Answer preflight here for configured origins. */
+/** CORS preflight + origin check.
+ *  - OPTIONS: answer preflight here (Next auto-OPTIONS has no CORS headers).
+ *  - Admin mutations (non-GET under /api/v1/admin/): a browser Origin that
+ *    is not in CORS_ORIGINS is rejected 403 before any handler runs.
+ *    No-Origin clients (native/curl bearer) pass; requireAdmin still
+ *    enforces auth + double-submit CSRF for cookie clients. */
 export function middleware(req: NextRequest) {
+  const allowed = parseOrigins(process.env.CORS_ORIGINS);
+  const origin = req.headers.get("origin");
+
+  if (
+    req.method !== "GET" && req.method !== "OPTIONS" && req.method !== "HEAD"
+    && req.nextUrl.pathname.startsWith("/api/v1/admin/")
+    && !originAllowed(origin, allowed)
+  ) {
+    return NextResponse.json(
+      { error: { code: "FORBIDDEN", message: "origin not allowed" } },
+      { status: 403 },
+    );
+  }
+
   if (req.method !== "OPTIONS") return NextResponse.next();
-  const origin = req.headers.get("origin") ?? "";
-  const allowed = (process.env.CORS_ORIGINS ?? "https://shadowx.vercel.app")
-    .split(",").map((s) => s.trim());
   const res = new NextResponse(null, { status: 204 });
-  if (allowed.includes(origin)) {
+  if (origin && allowed.includes(origin)) {
     res.headers.set("Access-Control-Allow-Origin", origin);
     res.headers.set("Access-Control-Allow-Credentials", "true");
     res.headers.set(
