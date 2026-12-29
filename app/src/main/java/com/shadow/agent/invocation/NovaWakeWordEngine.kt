@@ -749,6 +749,7 @@ class NovaWakeWordEngine(
     }
 
     companion object {
+        private const val TAG = "NovaWakeWordEngine"
         /**
          * Asset check: true only when the trained model file
          * actually ships in assets; otherwise the engine never
