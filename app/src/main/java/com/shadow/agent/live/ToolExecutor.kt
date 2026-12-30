@@ -5528,9 +5528,17 @@ class ToolExecutor(
                         )
                     com.shadow.agent.alarm.AlarmToggleDecision
                         .TAP_SWITCH -> {
+                        val alarmEntry = entry
+                            ?: return failedReceipt(
+                                call,
+                                "Alarm vanished before " +
+                                    "toggling.",
+                                "alarm_not_found"
+                            )
                         val snap = service.captureSnapshot()
-                        val switchId = entry?.switchNodeId
-                            ?: entry?.nodeId
+                        val switchId =
+                            alarmEntry.switchNodeId
+                                ?: alarmEntry.nodeId
                         val element = switchId?.let {
                             snap.elementById(it)
                         } ?: return failedReceipt(
@@ -5551,20 +5559,20 @@ class ToolExecutor(
                                     .map { it.toRawNode() }
                             )
                         val verdict = AlarmAndTimerController
-                            .verifyToggled(after, entry, desired)
+                            .verifyToggled(after, alarmEntry, desired)
                         receiptOutcome(
                             call, verdict,
                             if (verdict ==
                                 ReceiptStatus.VERIFIED_SUCCESS
                             ) {
                                 "Done: alarm " +
-                                    entry.formatTime() +
+                                    alarmEntry.formatTime() +
                                     " turned " +
                                     (if (desired) "ON" else "OFF") +
                                     " (verified in re-read list)."
                             } else {
                                 "Failed: alarm " +
-                                    entry.formatTime() +
+                                    alarmEntry.formatTime() +
                                     " state did not verify. " +
                                     "Do not claim it changed."
                             },
@@ -6019,8 +6027,7 @@ class ToolExecutor(
                         )
                     }
                     ContactsAndCommsEngine.saveContactIntent(
-                        name, phone,
-                        arg(call, "email").ifBlank { null }
+                        name, phone, arg(call, "email")
                     )
                 } else {
                     val contactId = arg(call, "contactId")
@@ -6033,13 +6040,19 @@ class ToolExecutor(
                         )
                     ContactsAndCommsEngine.editContactIntent(
                         contactId,
-                        newPhone = number.ifBlank { null },
+                        newPhone = number,
                         newName = arg(call, "name")
-                            .ifBlank { null }
                     )
                 }
+                val contactIntent = intent
+                    ?: return failedReceipt(
+                        call,
+                        "Contact name/number is not " +
+                            "valid; nothing was opened.",
+                        "invalid_contact_fields"
+                    )
                 launchIntentVerified(
-                    call, intentFromSpec(intent),
+                    call, intentFromSpec(contactIntent),
                     "Done: contacts editor opened with the " +
                         "fields filled (foreground " +
                         "verified). The user must tap Save " +
@@ -6066,7 +6079,10 @@ class ToolExecutor(
                             ContactsAndCommsEngine
                                 .formatCallLog(
                                     read.value, contacts, limit
-                                ),
+                                ).joinToString("\n")
+                                .ifEmpty {
+                                    "No call log entries."
+                                },
                             route = Route.INTENT
                         )
                     }
@@ -8248,13 +8264,13 @@ class ToolExecutor(
                     element.text
                 },
                 text = element.text,
-                isEditable = element.editable,
+                isEditable = element.isEditable,
                 isLongClickable = element.isLongClickable,
-                isClickable = element.clickable,
-                isCheckable = element.checkable,
-                isChecked = element.checked,
-                isPassword = element.password,
-                isSelectable = element.editable
+                isClickable = element.isClickable,
+                isCheckable = element.isCheckable,
+                isChecked = element.isChecked == true,
+                isPassword = element.isPassword,
+                isSelectable = element.isEditable
             )
         }
         val plan = when (action) {
@@ -8340,7 +8356,7 @@ class ToolExecutor(
         return when (action) {
             "multi_select" -> {
                 val checkedIds = after.elements
-                    .filter { it.checked }
+                    .filter { it.isChecked == true }
                     .map { it.id.toString() }
                 val verify = TextSelectionPlanner
                     .verifyMultiSelect(
@@ -8370,7 +8386,7 @@ class ToolExecutor(
             }
             "deselect_all" -> {
                 val stillChecked = after.elements
-                    .count { it.checked }
+                    .count { it.isChecked == true }
                 if (applied && stillChecked == 0) {
                     receiptOutcome(
                         call, ReceiptStatus.VERIFIED_SUCCESS,
