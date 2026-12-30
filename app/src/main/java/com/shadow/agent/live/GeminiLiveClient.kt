@@ -181,6 +181,16 @@ class GeminiLiveClient(
 
     /** Texts typed before setupComplete; flushed on setup. */
     private val pendingTexts = PendingTextQueue()
+
+    /**
+     * Trailing wake-word PCM (<= 3 s) waiting for setupComplete;
+     * flushed ahead of queued texts and live mic audio so a
+     * one-breath command is heard first. Capped + TTL'd; see
+     * [WakeAudioBuffer]. Survives transport failure/reconnect
+     * (that path never calls [disconnect]); manual disconnect
+     * discards it.
+     */
+    private val pendingWakeAudio = WakeAudioBuffer()
     private val lastActivityAtMs = AtomicLong(0L)
 
     /** Connects in the current mode (normal unless set otherwise). */
@@ -334,6 +344,7 @@ class GeminiLiveClient(
         audioRouter?.stop()
         userWantsSession = false
         awaitingNetwork = false
+        pendingWakeAudio.clear()
         reconnectJob?.cancel()
         reconnectJob = null
         networkMonitor?.stop()
@@ -370,6 +381,51 @@ class GeminiLiveClient(
             ConnectionState.CONNECTED -> flushPendingTexts()
             else -> retry() // DISCONNECTED / ERROR: reconnect + flush
         }
+    }
+
+    /**
+     * Queues trailing wake-word PCM (16 kHz PCM16 mono, the
+     * exact format [startMic] streams) into this session.
+     * Connected: sent immediately in 100 ms realtimeInput
+     * chunks via the same [LiveProtocol.buildAudioChunkJson]
+     * path as live mic frames. Not yet connected (connecting,
+     * error/reconnecting, disconnected): buffered with a hard
+     * 3 s cap and 15 s TTL, flushed on setupComplete. The
+     * caller (wake service/orb) drives connect/retry; this
+     * never connects on its own. Returns bytes accepted.
+     */
+    fun queueWakeAudio(pcmBytes: ByteArray): Int {
+        if (pcmBytes.isEmpty()) return 0
+        touchActivity()
+        val socket = webSocket
+        if (setupComplete && socket != null) {
+            val capped = WakeAudioBuffer.cap(pcmBytes)
+            WakeAudioBuffer.chunks(capped).forEach { chunk ->
+                socket.send(
+                    LiveProtocol.buildAudioChunkJson(
+                        chunk, chunk.size
+                    )
+                )
+            }
+            return capped.size
+        }
+        return pendingWakeAudio.offer(
+            pcmBytes, System.currentTimeMillis()
+        )
+    }
+
+    /** Flush buffered wake audio; setupComplete only. */
+    private fun flushPendingWakeAudio() {
+        val socket = webSocket ?: return
+        if (!setupComplete) return
+        pendingWakeAudio.drain(System.currentTimeMillis())
+            .forEach { chunk ->
+                socket.send(
+                    LiveProtocol.buildAudioChunkJson(
+                        chunk, chunk.size
+                    )
+                )
+            }
     }
 
     private fun flushPendingTexts() {
@@ -515,6 +571,9 @@ class GeminiLiveClient(
                         _errorMessage.value = null
                         transition(ConnectionEvent.SETUP_COMPLETE)
                         startIdleWatchdog()
+                        // Wake audio first: it was spoken before
+                        // any queued text / live mic audio.
+                        flushPendingWakeAudio()
                         flushPendingTexts()
                     }
                     is ServerEvent.AudioChunk -> {
@@ -860,5 +919,90 @@ class GeminiLiveClient(
                 "GenerativeService.BidiGenerateContent"
         private const val IDLE_TIMEOUT_MS = 120_000L
         private const val IDLE_CHECK_MS = 5_000L
+    }
+}
+
+/**
+ * Capped, expiring buffer for trailing wake-word PCM waiting
+ * for a Gemini Live setupComplete (v1.5.17). RAM only.
+ *
+ * Cap: at most [MAX_BYTES] (3 s of 16 kHz PCM16 mono) — older
+ * audio is dropped from the front, keeping the trailing
+ * command. TTL: audio older than [TTL_MS] at drain time is
+ * discarded, never replayed stale into a later session. A new
+ * wake replaces any previous buffered audio. Pure and
+ * unit-tested; chunking matches the 100 ms live mic frames.
+ */
+class WakeAudioBuffer(
+    private val capBytes: Int = MAX_BYTES,
+    private val ttlMs: Long = TTL_MS
+) {
+    private var heldChunks: List<ByteArray> = emptyList()
+    private var queuedAtMs: Long = 0L
+
+    val pendingBytes: Int get() = heldChunks.sumOf { it.size }
+
+    /** Buffers [pcmBytes] (trailing cap kept); returns bytes held. */
+    @Synchronized
+    fun offer(pcmBytes: ByteArray, nowMs: Long): Int {
+        val capped = cap(pcmBytes, capBytes)
+        heldChunks = chunks(capped)
+        queuedAtMs = nowMs
+        return pendingBytes
+    }
+
+    /**
+     * Returns buffered chunks oldest-first and clears, or an
+     * empty list when nothing is held or the TTL has expired.
+     */
+    @Synchronized
+    fun drain(nowMs: Long): List<ByteArray> {
+        val held = heldChunks
+        val expired = held.isNotEmpty() &&
+            nowMs - queuedAtMs > ttlMs
+        heldChunks = emptyList()
+        queuedAtMs = 0L
+        return if (expired) emptyList() else held
+    }
+
+    @Synchronized
+    fun clear() {
+        heldChunks = emptyList()
+        queuedAtMs = 0L
+    }
+
+    companion object {
+        const val MAX_BYTES = 96_000 // 3 s * 16 kHz * 2 bytes
+        const val TTL_MS = 15_000L
+        const val CHUNK_BYTES = AudioEngine.MIC_FRAME_BYTES
+
+        /** Trailing [capBytes] at most, whole PCM16 samples. */
+        fun cap(
+            pcmBytes: ByteArray,
+            capBytes: Int = MAX_BYTES
+        ): ByteArray {
+            var bytes = pcmBytes
+            if (bytes.size > capBytes) {
+                bytes = bytes.copyOfRange(
+                    bytes.size - capBytes, bytes.size
+                )
+            }
+            if (bytes.size % 2 != 0) {
+                bytes = bytes.copyOf(bytes.size - 1)
+            }
+            return bytes
+        }
+
+        fun chunks(bytes: ByteArray): List<ByteArray> {
+            if (bytes.isEmpty()) return emptyList()
+            val out = mutableListOf<ByteArray>()
+            var offset = 0
+            while (offset < bytes.size) {
+                val end = minOf(offset + CHUNK_BYTES, bytes.size)
+                out += bytes.copyOfRange(offset, end)
+                offset = end
+            }
+            return out
+        }
     }
 }

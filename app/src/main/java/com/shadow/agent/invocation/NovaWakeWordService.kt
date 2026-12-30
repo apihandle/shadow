@@ -38,8 +38,14 @@ import kotlinx.coroutines.launch
  * Zero-Harm guard before touching the mic; this service adds
  * the live environment (battery, saver, call, screen), pauses
  * on thermal pressure, and stops immediately on opt-out,
- * emergency stop, or the notification Stop action. Wake opens
- * the Mini Orb and starts the Gemini Live session.
+ * emergency stop, or the notification Stop action. Battery
+ * guard (v1.5.17): ACTION_BATTERY_CHANGED is registered only
+ * while this service lives (i.e. while listening is opted in)
+ * and every change re-checks the guards, so dropping to
+ * <= 15% pauses listening with the reason surfaced, and
+ * rising above 15% resumes it — no polling loop. Wake opens
+ * the Mini Orb, queues the trailing <= 3 s PCM into Gemini
+ * Live (see [onWake]) and starts the Live session.
  */
 class NovaWakeWordService : Service() {
 
@@ -48,6 +54,9 @@ class NovaWakeWordService : Service() {
     @Volatile private var optedIn = false
     @Volatile private var thermalPaused = false
     @Volatile private var threshold = WakeWordConstants.THRESHOLD
+    /** Level-publish throttle (100 ms frames, 250 ms UI). */
+    @Volatile private var lastLevelPublishMs = 0L
+    @Volatile private var lastGateOpen = false
 
     private val envReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -72,6 +81,9 @@ class NovaWakeWordService : Service() {
             addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             addAction(Intent.ACTION_BATTERY_LOW)
             addAction(Intent.ACTION_BATTERY_OKAY)
+            // Periodic battery guard while listening: fires on
+            // level changes, unregistered with the service.
+            addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
         }
@@ -156,14 +168,60 @@ class NovaWakeWordService : Service() {
             )
             return
         }
+        // Guards are re-checked on every refresh — including
+        // while the engine is already running — so a battery
+        // drop to <= 15% (or saver/call/screen-off) actually
+        // pauses listening instead of only gating the start.
+        val env = environment()
+        val decision = InvocationLogic.wakeDecision(
+            env.copy(userOptIn = true, modelBundled = true)
+        )
+        if (decision != InvocationLogic.WakeDecision.READY &&
+            decision !=
+                InvocationLogic.WakeDecision.MODEL_NOT_BUNDLED
+        ) {
+            engine?.stop()
+            WakeWordRuntime.publish(
+                WakeWordRuntime.Status(
+                    running = false, threshold = threshold,
+                    reason = WakeWordRuntime.reasonFor(
+                        NovaWakeWordEngine.StartResult.NOT_READY,
+                        decision
+                    )
+                )
+            )
+            return
+        }
         val current = engine ?: NovaWakeWordEngine(
             applicationContext,
-            onLevel = { rms, conf ->
-                WakeWordRuntime.update {
-                    it.copy(rms = rms, confidence = conf)
+            onLevel = { level ->
+                val now = System.currentTimeMillis()
+                val throttled = !level.triggered &&
+                    level.gateOpen == lastGateOpen &&
+                    now - lastLevelPublishMs < 250L
+                if (!throttled) {
+                    lastLevelPublishMs = now
+                    lastGateOpen = level.gateOpen
+                    WakeWordRuntime.update {
+                        it.copy(
+                            rms = level.rms,
+                            confidence = level.confidence,
+                            gateOpen = level.gateOpen,
+                            gateFrames = level.gateFrames,
+                            gateRequiredFrames =
+                                level.gateRequiredFrames,
+                            noiseFloor = level.noiseFloor,
+                            gateThreshold = level.gateThreshold,
+                            peakConfidence = maxOf(
+                                it.peakConfidence,
+                                level.confidence
+                            )
+                        )
+                    }
                 }
             }
-        ) { onWake() }.also { engine = it }
+        ) { trailingPcm -> onWake(trailingPcm) }
+            .also { engine = it }
         current.threshold = threshold
         if (current.isRunning) {
             WakeWordRuntime.update {
@@ -174,7 +232,7 @@ class NovaWakeWordService : Service() {
         }
         val result = current.start(
             listeningModeOn = true,
-            environment = environment()
+            environment = env
         )
         Log.i(TAG, "engine start result=$result " +
             "decision=${current.lastDecision} " +
@@ -204,7 +262,25 @@ class NovaWakeWordService : Service() {
         // and next app-open retry on change.
     }
 
-    private fun onWake() {
+    /**
+     * Wake handoff flow (one-breath command):
+     * 1. Engine already stopped (mic released) and hands over
+     *    the trailing <= 3 s RAM-only PCM: the wake phrase plus
+     *    any command words spoken during detection lag.
+     * 2. If an API key exists, the PCM is queued into Gemini
+     *    Live via queueWakeAudio BEFORE the orb activity opens:
+     *    sent immediately if the session is already connected,
+     *    otherwise buffered (capped, 15 s TTL) and flushed on
+     *    setupComplete through the same realtimeInput audio
+     *    path as live mic frames, ahead of the live mic audio
+     *    the orb starts once connected. In Error state the orb
+     *    retries the session (existing auto-reconnect), and the
+     *    buffered audio flushes on that new setup.
+     * 3. Honest limit: speech between engine stop and live-mic
+     *    start that was NOT already in the ring buffer is not
+     *    captured; the buffer covers what was already spoken.
+     */
+    private fun onWake(trailingPcm: ShortArray) {
         // Immediate feedback so the user knows it worked:
         // haptic (foreground view if Nova is on screen; the
         // orb activity also fires one), subtle chime, and an
@@ -218,6 +294,14 @@ class NovaWakeWordService : Service() {
             )
         }
         playWakeChime()
+        val container = (application as ShadowApplication).container
+        if (container.apiKeyStore.hasApiKey() &&
+            trailingPcm.isNotEmpty()
+        ) {
+            val bytes = WakePcm.toLittleEndianBytes(trailingPcm)
+            container.geminiLiveClient.queueWakeAudio(bytes)
+            Log.i(TAG, "queued ${bytes.size} wake PCM bytes")
+        }
         // Engine already stopped itself (mic handoff to Live).
         val intent = Intent(this, NovaAssistActivity::class.java)
             .addFlags(
@@ -262,7 +346,9 @@ class NovaWakeWordService : Service() {
         )
         val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        val percent = if (level >= 0 && scale > 0) level * 100 / scale else 100
+        val parsed = InvocationLogic.batteryPercent(level, scale)
+        // Unknown battery never pauses listening.
+        val percent = if (parsed >= 0) parsed else 100
         val status = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL

@@ -160,6 +160,11 @@ fun SettingsScreen(
     var wakeTestRunning by remember { mutableStateOf(false) }
     var wakeTestRms by remember { mutableStateOf(0f) }
     var wakeTestConf by remember { mutableStateOf(0f) }
+    var wakeTestPeak by remember { mutableStateOf(0f) }
+    var wakeGateOpen by remember { mutableStateOf(false) }
+    var wakeGateFrames by remember { mutableStateOf(0) }
+    var wakeGateRequired by remember { mutableStateOf(4) }
+    var wakeTriggered by remember { mutableStateOf(false) }
     var wakeTestMessage by remember { mutableStateOf<String?>(null) }
     val wakeTestEngine = remember {
         mutableStateOf<com.shadow.agent.invocation
@@ -168,6 +173,10 @@ fun SettingsScreen(
     fun stopWakeTest(resumeService: Boolean) {
         wakeTestEngine.value?.destroy()
         wakeTestEngine.value = null
+        wakeTestRms = 0f
+        wakeTestConf = 0f
+        wakeGateOpen = false
+        wakeGateFrames = 0
         if (wakeTestRunning) {
             wakeTestRunning = false
             com.shadow.agent.invocation.WakeWordRuntime.update {
@@ -1010,12 +1019,12 @@ fun SettingsScreen(
                 )
                 Text(
                     "Sensitivity threshold: " +
-                        String.format("%.2f", prefs?.wakeThreshold ?: 0.70f) +
+                        String.format("%.2f", prefs?.wakeThreshold ?: 0.72f) +
                         " (kam = zyada sensitive)",
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Slider(
-                    value = prefs?.wakeThreshold ?: 0.70f,
+                    value = prefs?.wakeThreshold ?: 0.72f,
                     onValueChange = { v ->
                         wakeTestEngine.value?.threshold = v
                         scope.launch {
@@ -1042,6 +1051,83 @@ fun SettingsScreen(
                     progress = { wakeTestConf.coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth()
                 )
+                Text(
+                    "Peak confidence: " +
+                        String.format("%.2f", wakeTestPeak),
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Energy-gate badge: inference runs only
+                    // while Open; X/4 = consecutive loud frames.
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (wakeGateOpen) {
+                                    ShadowOfflineGreen
+                                        .copy(alpha = 0.18f)
+                                } else {
+                                    ShadowSurfaceSoft
+                                }
+                            )
+                            .padding(
+                                horizontal = 10.dp,
+                                vertical = 4.dp
+                            )
+                    ) {
+                        Text(
+                            "Energy gate: " +
+                                (if (wakeGateOpen) "Open "
+                                 else "Closed ") +
+                                wakeGateFrames + "/" +
+                                wakeGateRequired,
+                            color = if (wakeGateOpen) {
+                                ShadowOfflineGreen
+                            } else {
+                                ShadowTextSecondary
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (wakeTriggered) {
+                                    ShadowAmber
+                                        .copy(alpha = 0.20f)
+                                } else {
+                                    ShadowSurfaceSoft
+                                }
+                            )
+                            .padding(
+                                horizontal = 10.dp,
+                                vertical = 4.dp
+                            )
+                    ) {
+                        Text(
+                            if (wakeTriggered) {
+                                "Trigger: Hey Nova!"
+                            } else {
+                                "Trigger: waiting"
+                            },
+                            color = if (wakeTriggered) {
+                                ShadowAmber
+                            } else {
+                                ShadowTextSecondary
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
                 if (wakeStatus.inferenceErrors > 0) {
                     Text(
                         "Inference errors: " +
@@ -1066,20 +1152,39 @@ fun SettingsScreen(
                     } else {
                         com.shadow.agent.invocation
                             .NovaWakeWordService.pauseForTest()
+                        wakeTestPeak = 0f
+                        wakeTriggered = false
                         val engine = com.shadow.agent.invocation
                             .NovaWakeWordEngine(
                                 context.applicationContext,
-                                forceInference = true,
-                                onLevel = { rms, conf ->
-                                    wakeTestRms = rms
-                                    wakeTestConf = conf
+                                onLevel = { level ->
+                                    wakeTestRms = level.rms
+                                    wakeTestConf =
+                                        level.confidence
+                                    if (level.confidence >
+                                        wakeTestPeak
+                                    ) {
+                                        wakeTestPeak =
+                                            level.confidence
+                                    }
+                                    wakeGateOpen = level.gateOpen
+                                    wakeGateFrames =
+                                        level.gateFrames
+                                    wakeGateRequired =
+                                        level.gateRequiredFrames
+                                    if (level.triggered) {
+                                        wakeTriggered = true
+                                    }
                                 }
                             ) {
+                                // Test meter only: trailing PCM
+                                // is discarded, never sent.
+                                wakeTriggered = true
                                 wakeTestMessage =
                                     "Wake word suna gaya!"
                             }
                         engine.threshold =
-                            prefs?.wakeThreshold ?: 0.70f
+                            prefs?.wakeThreshold ?: 0.72f
                         wakeTestEngine.value = engine
                         val result = engine.start(
                             listeningModeOn = true,

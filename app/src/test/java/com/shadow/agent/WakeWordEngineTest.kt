@@ -33,24 +33,24 @@ class WakeWordEngineTest {
     @Test
     fun ringBuffer_windowAndStep() {
         val ring = WakeRingBuffer(WakeWordConstants.WINDOW_SAMPLES)
-        // Six 0.25 s steps fill the 1.5 s window exactly.
-        repeat(5) { step ->
+        // Fifteen 100 ms steps fill the 1.5 s window exactly.
+        repeat(14) { step ->
             ring.write(FloatArray(WakeWordConstants.STEP_SAMPLES) {
                 step.toFloat()
             })
             assertFalse(ring.isFull)
         }
-        ring.write(FloatArray(WakeWordConstants.STEP_SAMPLES) { 5f })
+        ring.write(FloatArray(WakeWordConstants.STEP_SAMPLES) { 14f })
         assertTrue(ring.isFull)
         val first = ring.snapshot()
         assertEquals(24000, first.size)
         assertEquals(0f, first[0])
-        assertEquals(5f, first[23999])
-        // One more step slides the window by 0.25 s.
-        ring.write(FloatArray(WakeWordConstants.STEP_SAMPLES) { 6f })
+        assertEquals(14f, first[23999])
+        // One more step slides the window by 100 ms.
+        ring.write(FloatArray(WakeWordConstants.STEP_SAMPLES) { 15f })
         val slid = ring.snapshot()
         assertEquals(1f, slid[0])
-        assertEquals(6f, slid[23999])
+        assertEquals(15f, slid[23999])
         ring.reset()
         assertFalse(ring.isFull)
     }
@@ -58,12 +58,12 @@ class WakeWordEngineTest {
     @Test
     fun hitTracker_twoConsecutiveThenCooldown() {
         val tracker = WakeHitTracker()
-        // One strong hit (>= 0.85) triggers immediately.
+        // One strong hit (>= 0.88) triggers immediately.
         assertTrue(tracker.feed(0.90f, 0L))
         // Cooldown 2.5 s: hits inside it never trigger.
         assertFalse(tracker.feed(0.99f, 500L))
         assertFalse(tracker.feed(0.99f, 750L))
-        // After cooldown, two hits >= 0.70 trigger.
+        // After cooldown, two hits >= 0.72 trigger.
         assertFalse(tracker.feed(0.75f, 3000L))
         assertTrue(tracker.feed(0.72f, 3250L))
     }
@@ -74,7 +74,7 @@ class WakeWordEngineTest {
         assertFalse(tracker.feed(0.75f, 0L))
         assertFalse(tracker.feed(0.50f, 250L))
         assertFalse(tracker.feed(0.75f, 500L))
-        assertTrue(tracker.feed(0.71f, 750L))
+        assertTrue(tracker.feed(0.72f, 750L))
     }
 
     @Test
@@ -104,12 +104,12 @@ class WakeWordEngineTest {
         val config = WakeWordConfig()
         assertEquals(16000, config.sampleRate)
         assertEquals(24000, config.windowSamples)
-        assertEquals(4000, config.stepSamples)
+        assertEquals(1600, config.stepSamples)
         assertEquals(640, config.frameLength)
         assertEquals(320, config.frameStep)
         assertEquals(1024, config.fftLength)
         assertEquals(40, config.melBins)
-        assertEquals(0.70f, config.threshold)
+        assertEquals(0.72f, config.threshold)
         assertEquals(2, config.consecutiveHits)
         assertEquals(2500L, config.cooldownMs)
         assertEquals(74, config.melFrames)
@@ -119,11 +119,11 @@ class WakeWordEngineTest {
     fun configParse_readsBundledJsonShape() {
         val json = """{"model_file": "hey_nova_int8.tflite",
             "sample_rate": 16000, "window_samples": 24000,
-            "step_samples": 4000, "frame_length": 640,
+            "step_samples": 1600, "frame_length": 640,
             "frame_step": 320, "fft_length": 1024,
             "mel_bins": 40, "mel_lower_hz": 80.0,
             "mel_upper_hz": 7600.0, "log_epsilon": 1e-06,
-            "threshold": 0.70, "consecutive_hits": 2,
+            "threshold": 0.72, "consecutive_hits": 2,
             "cooldown_seconds": 2.5,
             "rms_gate_threshold": 0.008,
             "labels": ["background", "hey_nova"]}"""

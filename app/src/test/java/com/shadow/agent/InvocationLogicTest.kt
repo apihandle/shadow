@@ -92,12 +92,20 @@ class InvocationLogicTest {
             WakeDecision.LOW_BATTERY,
             InvocationLogic.wakeDecision(env(battery = 14))
         )
-        // Charging rescues low battery.
+        // v2 battery guard: at/below 15% pauses even charging.
         assertEquals(
-            WakeDecision.READY,
+            WakeDecision.LOW_BATTERY,
+            InvocationLogic.wakeDecision(env(battery = 15))
+        )
+        assertEquals(
+            WakeDecision.LOW_BATTERY,
             InvocationLogic.wakeDecision(
                 env(battery = 10, charging = true)
             )
+        )
+        assertEquals(
+            WakeDecision.READY,
+            InvocationLogic.wakeDecision(env(battery = 16))
         )
         assertEquals(
             WakeDecision.BATTERY_SAVER,

@@ -30,14 +30,19 @@ import android.util.Log
 /**
  * "Hey Nova" on-device wake-word engine.
  *
- * Signal flow: AudioRecord 16 kHz mono PCM16 -> RMS silence gate
- * (inference skipped in silence) -> 1.5 s sliding window
- * (24,000 samples, 0.25 s / 4,000-sample step, RAM-only ring
- * buffer) -> 40-bin log-mel spectrogram (frame 640, hop 320,
- * FFT 1024, Hann window) -> DS-CNN .tflite classifier
- * (0 = background, 1 = hey_nova) -> 2 consecutive hits at
- * confidence >= threshold (default 0.70;
- * one strong hit >= 0.85 also triggers) + 2.5 s cooldown -> [onWake].
+ * Signal flow (Wake Word v2, v1.5.17): AudioRecord 16 kHz mono
+ * PCM16 -> 100 ms frames (1,600-sample step) -> 4-frame energy
+ * gate with an adaptive noise floor (short spikes are flushed
+ * and never reach inference) -> 1.5 s sliding window (24,000
+ * samples, RAM-only ring buffer) -> 40-bin log-mel spectrogram
+ * (frame 640, hop 320, FFT 1024, Hann window) -> DS-CNN .tflite
+ * classifier (0 = background, 1 = hey_nova) -> one strong hit
+ * >= 0.88 OR 2 consecutive hits >= threshold (default 0.72),
+ * plus 2.5 s cooldown -> [onWake] with the trailing <= 3 s of
+ * RAM-only PCM (see [PcmRingBuffer]) so a one-breath command
+ * ("Hey Nova, kal alarm lagao") spoken during detection lag is
+ * handed to Gemini Live instead of being lost. Haptic + chime
+ * + orb pulse fire in the service on detection.
  *
  * The log-mel constants and math mirror the training notebook
  * (~/workspace/wake-word/Hey_Nova_Training.ipynb, Cell 4:
@@ -61,7 +66,10 @@ object WakeWordConstants {
     const val CONFIG_ASSET = "hey_nova_config.json"
     const val SAMPLE_RATE = 16000
     const val WINDOW_SAMPLES = 24000
-    const val STEP_SAMPLES = 4000
+    /** 100 ms step at 16 kHz (v2: 80-160 ms, was 250 ms). */
+    const val STEP_SAMPLES = 1600
+    const val MIN_STEP_SAMPLES = 1280 // 80 ms
+    const val MAX_STEP_SAMPLES = 2560 // 160 ms
     const val FRAME_LENGTH = 640
     const val FRAME_STEP = 320
     const val FFT_LENGTH = 1024
@@ -69,9 +77,15 @@ object WakeWordConstants {
     const val MEL_LOWER_HZ = 80.0
     const val MEL_UPPER_HZ = 7600.0
     const val LOG_EPSILON = 1e-6
-    const val THRESHOLD = 0.70f
+    const val THRESHOLD = 0.72f
     /** One hit at/above this triggers immediately. */
-    const val STRONG_HIT_THRESHOLD = 0.85f
+    const val STRONG_HIT_THRESHOLD = 0.88f
+    /** Consecutive above-gate frames before any inference. */
+    const val ENERGY_GATE_FRAMES = 4
+    /** Below-gate frames tolerated before an open gate closes. */
+    const val ENERGY_GATE_HANGOVER_FRAMES = 8
+    /** 3 s of 16 kHz PCM16 kept in RAM for the wake handoff. */
+    const val PCM_RING_SAMPLES = 3 * SAMPLE_RATE
     const val CONSECUTIVE_HITS = 2
     const val COOLDOWN_MS = 2500L
     const val RMS_GATE_THRESHOLD = 0.008
@@ -155,8 +169,15 @@ data class WakeWordConfig(
                     ?: d.sampleRate,
                 windowSamples = num("window_samples")?.toInt()
                     ?: d.windowSamples,
+                // v2 step is 80-160 ms; a stale config value
+                // outside that range (e.g. the old 4,000) falls
+                // back to the compiled 100 ms step instead of
+                // silently reverting the engine.
                 stepSamples = num("step_samples")?.toInt()
-                    ?: d.stepSamples,
+                    ?.takeIf {
+                        it in WakeWordConstants.MIN_STEP_SAMPLES..
+                            WakeWordConstants.MAX_STEP_SAMPLES
+                    } ?: d.stepSamples,
                 frameLength = num("frame_length")?.toInt()
                     ?: d.frameLength,
                 frameStep = num("frame_step")?.toInt()
@@ -168,6 +189,7 @@ data class WakeWordConfig(
                 melUpperHz = num("mel_upper_hz") ?: d.melUpperHz,
                 logEpsilon = num("log_epsilon") ?: d.logEpsilon,
                 threshold = num("threshold")?.toFloat()
+                    ?.let { WakeWordConstants.clampThreshold(it) }
                     ?: d.threshold,
                 consecutiveHits = num("consecutive_hits")?.toInt()
                     ?: d.consecutiveHits,
@@ -200,6 +222,225 @@ object RmsGate {
         samples: FloatArray,
         threshold: Double = WakeWordConstants.RMS_GATE_THRESHOLD
     ): Boolean = rms(samples) >= threshold
+}
+
+/**
+ * 4-frame energy gate with an adaptive noise floor (v2).
+ *
+ * Inference runs only while the gate is OPEN, and the gate
+ * opens only after [requiredFrames] CONSECUTIVE frames whose
+ * RMS clears max([minGateRms], noiseFloor x [floorFactor]).
+ * A shorter spike (door slam, tap, cough) is flushed: the
+ * count resets on the first below-gate frame and no inference
+ * ever runs for it. Once open, [hangoverFrames] below-gate
+ * frames are tolerated before closing, so the natural pause
+ * between "Hey" and "Nova" does not close the gate mid-phrase.
+ *
+ * The noise floor adapts asymmetrically: it falls quickly
+ * toward quieter frames, rises slowly toward steady room
+ * noise (fan/TV), and barely moves during loud speech, so it
+ * tracks the room without learning the user's voice as noise.
+ * It is capped so the gate threshold can never rise above
+ * [MAX_NOISE_FLOOR] x [floorFactor]. [noteBackground] lets the
+ * engine speed adaptation up when inference itself says the
+ * open-gate audio is background (confidence near zero).
+ * Pure and unit-tested; no Android dependencies.
+ */
+class EnergyGate(
+    val requiredFrames: Int =
+        WakeWordConstants.ENERGY_GATE_FRAMES,
+    private val minGateRms: Double =
+        WakeWordConstants.RMS_GATE_THRESHOLD,
+    private val hangoverFrames: Int =
+        WakeWordConstants.ENERGY_GATE_HANGOVER_FRAMES,
+    private val floorFactor: Double = 3.0
+) {
+    data class State(
+        val open: Boolean,
+        val framesAbove: Int,
+        val requiredFrames: Int,
+        val rms: Double,
+        val noiseFloor: Double,
+        val gateThreshold: Double
+    )
+
+    var noiseFloor: Double = INITIAL_NOISE_FLOOR
+        private set
+    var isOpen: Boolean = false
+        private set
+    var framesAbove: Int = 0
+        private set
+    private var belowRun = 0
+
+    fun gateThreshold(): Double =
+        max(minGateRms, noiseFloor * floorFactor)
+
+    /** Feed one frame RMS; returns the gate state after it. */
+    fun feed(rms: Double): State {
+        val threshold = gateThreshold()
+        if (rms >= threshold) {
+            framesAbove = min(requiredFrames, framesAbove + 1)
+            belowRun = 0
+            if (framesAbove >= requiredFrames) isOpen = true
+        } else {
+            belowRun++
+            if (isOpen) {
+                if (belowRun > hangoverFrames) {
+                    isOpen = false
+                    framesAbove = 0
+                    belowRun = 0
+                }
+            } else {
+                // Spike flushed: never reached inference.
+                framesAbove = 0
+            }
+        }
+        adapt(rms, threshold)
+        return State(
+            isOpen, framesAbove, requiredFrames,
+            rms, noiseFloor, gateThreshold()
+        )
+    }
+
+    /**
+     * Inference judged the open-gate audio background: let the
+     * floor rise toward it faster than speech adaptation, so
+     * steady room noise closes the gate instead of holding it
+     * open. Only call on near-zero confidence.
+     */
+    fun noteBackground(rms: Double) {
+        if (rms > noiseFloor) {
+            noiseFloor = (0.99 * noiseFloor + 0.01 * rms)
+                .coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
+        }
+    }
+
+    private fun adapt(rms: Double, threshold: Double) {
+        noiseFloor = when {
+            rms < noiseFloor -> 0.80 * noiseFloor + 0.20 * rms
+            rms < threshold -> 0.95 * noiseFloor + 0.05 * rms
+            // Loud frame (speech or spike): barely move.
+            else -> 0.998 * noiseFloor + 0.002 * rms
+        }.coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
+    }
+
+    fun reset() {
+        noiseFloor = INITIAL_NOISE_FLOOR
+        isOpen = false
+        framesAbove = 0
+        belowRun = 0
+    }
+
+    companion object {
+        const val INITIAL_NOISE_FLOOR = 0.002
+        const val MIN_NOISE_FLOOR = 0.0003
+        const val MAX_NOISE_FLOOR = 0.010
+    }
+}
+
+/** One capture-step level report for Settings/Home meters. */
+data class WakeLevel(
+    val rms: Float,
+    /** 0 while the energy gate is closed (no inference ran). */
+    val confidence: Float,
+    val gateOpen: Boolean,
+    val gateFrames: Int,
+    val gateRequiredFrames: Int,
+    val noiseFloor: Float,
+    val gateThreshold: Float,
+    /** True only on the exact triggering frame. */
+    val triggered: Boolean = false
+)
+
+/**
+ * Fixed-size RAM-only PCM16 ring buffer (3 s at 16 kHz).
+ * Holds the most recent audio so the wake handoff can stream
+ * the trailing command audio into Gemini Live. Never written
+ * to disk; cleared with the engine. Pure and unit-tested.
+ */
+class PcmRingBuffer(
+    private val capacitySamples: Int =
+        WakeWordConstants.PCM_RING_SAMPLES
+) {
+    private val buffer = ShortArray(capacitySamples)
+    private var writePos = 0
+    private var totalWritten = 0L
+
+    val size: Int
+        get() = min(totalWritten, capacitySamples.toLong()).toInt()
+
+    fun write(chunk: ShortArray, length: Int = chunk.size) {
+        val n = min(length, chunk.size)
+        for (i in 0 until n) {
+            buffer[writePos] = chunk[i]
+            writePos = (writePos + 1) % capacitySamples
+            totalWritten++
+        }
+    }
+
+    /** Most recent [maxSamples], oldest-to-newest. */
+    fun snapshot(
+        maxSamples: Int = capacitySamples
+    ): ShortArray {
+        val count = min(size, maxSamples)
+        val out = ShortArray(count)
+        if (count == 0) return out
+        var start = writePos - count
+        if (start < 0) start += capacitySamples
+        val firstPart = min(count, capacitySamples - start)
+        buffer.copyInto(out, 0, start, start + firstPart)
+        if (firstPart < count) {
+            buffer.copyInto(out, firstPart, 0, count - firstPart)
+        }
+        return out
+    }
+
+    fun clear() {
+        buffer.fill(0)
+        writePos = 0
+        totalWritten = 0
+    }
+}
+
+/** PCM16 conversion/chunking for the Gemini Live handoff. */
+object WakePcm {
+    /** Hard cap: 3 s of 16 kHz PCM16 mono. */
+    const val MAX_BYTES = WakeWordConstants.PCM_RING_SAMPLES * 2
+    /** 100 ms chunks, matching the live mic frame size. */
+    const val CHUNK_BYTES = 3200
+
+    /** Little-endian PCM16 bytes, trailing [MAX_BYTES] at most. */
+    fun toLittleEndianBytes(samples: ShortArray): ByteArray {
+        val capped = if (samples.size * 2 > MAX_BYTES) {
+            samples.copyOfRange(
+                samples.size - MAX_BYTES / 2, samples.size
+            )
+        } else {
+            samples
+        }
+        val out = ByteArray(capped.size * 2)
+        for (i in capped.indices) {
+            val v = capped[i].toInt()
+            out[i * 2] = (v and 0xFF).toByte()
+            out[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    fun chunks(
+        bytes: ByteArray,
+        chunkBytes: Int = CHUNK_BYTES
+    ): List<ByteArray> {
+        if (bytes.isEmpty()) return emptyList()
+        val out = mutableListOf<ByteArray>()
+        var offset = 0
+        while (offset < bytes.size) {
+            val end = min(offset + chunkBytes, bytes.size)
+            out += bytes.copyOfRange(offset, end)
+            offset = end
+        }
+        return out
+    }
 }
 
 /**
@@ -254,6 +495,9 @@ class WakeHitTracker(
 ) {
     private var run = 0
     private var cooldownUntilMs = Long.MIN_VALUE
+
+    /** Current consecutive-hit run (trigger badge/diagnostics). */
+    val consecutiveRun: Int get() = run
 
     /** Returns true exactly on the triggering hit. */
     fun feed(confidence: Float, nowMs: Long): Boolean {
@@ -423,6 +667,15 @@ object WakeWordRuntime {
         val testMode: Boolean = false,
         val inferenceErrors: Int = 0,
         val lastInferenceError: String? = null,
+        /** Energy-gate state for the Settings meter (v2). */
+        val gateOpen: Boolean = false,
+        val gateFrames: Int = 0,
+        val gateRequiredFrames: Int =
+            WakeWordConstants.ENERGY_GATE_FRAMES,
+        val noiseFloor: Float = 0f,
+        val gateThreshold: Float = 0f,
+        /** Highest confidence since listening (re)started. */
+        val peakConfidence: Float = 0f,
         /** System.currentTimeMillis of last wake (orb pulse). */
         val wakePulseAtMs: Long = 0L
     )
@@ -451,7 +704,7 @@ object WakeWordRuntime {
                 (detail ?: "dusra app mic use kar raha hoga")
         NovaWakeWordEngine.StartResult.NOT_READY -> when (decision) {
             InvocationLogic.WakeDecision.LOW_BATTERY ->
-                "Battery 15% se kam hai, wake word pause hai"
+                "Battery 15% ya usse kam hai, wake word pause hai"
             InvocationLogic.WakeDecision.BATTERY_SAVER ->
                 "Battery Saver on hai, wake word pause hai"
             InvocationLogic.WakeDecision.IN_CALL ->
@@ -470,9 +723,14 @@ object WakeWordRuntime {
 class NovaWakeWordEngine(
     private val context: Context,
     private val config: WakeWordConfig = WakeWordConfig.load(context),
-    private val forceInference: Boolean = false,
-    private val onLevel: ((rms: Float, confidence: Float) -> Unit)? = null,
-    private val onWake: () -> Unit
+    private val onLevel: ((WakeLevel) -> Unit)? = null,
+    /**
+     * Fired once on detection, after the mic is released,
+     * with the trailing <= 3 s of RAM-only PCM16 (wake phrase
+     * plus any one-breath command already spoken). The owner
+     * streams it into Gemini Live; see NovaWakeWordService.
+     */
+    private val onWake: (ShortArray) -> Unit
 ) {
     @Volatile var lastDecision: InvocationLogic.WakeDecision? = null
         private set
@@ -606,8 +864,29 @@ class NovaWakeWordEngine(
 
     private fun captureLoop(record: AudioRecord, model: Interpreter) {
         val ring = WakeRingBuffer(config.windowSamples)
+        val pcmRing = PcmRingBuffer()
+        val gate = EnergyGate(minGateRms = config.rmsGateThreshold)
         val step = ShortArray(config.stepSamples)
         val stepFloat = FloatArray(config.stepSamples)
+        fun report(
+            frameRms: Float,
+            confidence: Float,
+            state: EnergyGate.State,
+            triggered: Boolean = false
+        ) {
+            onLevel?.invoke(
+                WakeLevel(
+                    rms = frameRms,
+                    confidence = confidence,
+                    gateOpen = state.open,
+                    gateFrames = state.framesAbove,
+                    gateRequiredFrames = state.requiredFrames,
+                    noiseFloor = state.noiseFloor.toFloat(),
+                    gateThreshold = state.gateThreshold.toFloat(),
+                    triggered = triggered
+                )
+            )
+        }
         try {
             while (isRunning) {
                 var filled = 0
@@ -625,45 +904,62 @@ class NovaWakeWordEngine(
                     filled += read
                 }
                 if (!isRunning || filled == 0) break
+                // RAM-only trailing audio for the wake handoff;
+                // written for every frame, gate open or not, so
+                // a one-breath command is never clipped.
+                pcmRing.write(step, filled)
                 for (i in 0 until filled) {
                     stepFloat[i] = step[i] / 32768f
                 }
-                ring.write(
-                    if (filled == step.size) stepFloat
+                val frame = if (filled == step.size) stepFloat
                     else stepFloat.copyOf(filled)
-                )
-                if (!ring.isFull) continue
-                val window = ring.snapshot()
-                val rms = RmsGate.rms(window).toFloat()
-                // Silence gate: zero inference cost in silence
-                // (test meter forces inference for a live score).
-                if (!forceInference && !RmsGate.isAboveGate(
-                        window, config.rmsGateThreshold
-                    )
-                ) {
-                    onLevel?.invoke(rms, 0f)
-                    hitTracker.feed(0f, System.currentTimeMillis())
+                ring.write(frame)
+                val frameRms = RmsGate.rms(frame)
+                val gateState = gate.feed(frameRms)
+                if (!ring.isFull || !gateState.open) {
+                    // Gate closed: zero inference. Short spikes
+                    // are flushed inside the gate; a closed gate
+                    // also breaks any consecutive-hit run.
+                    if (!gateState.open) {
+                        hitTracker.feed(
+                            0f, System.currentTimeMillis()
+                        )
+                    }
+                    report(frameRms.toFloat(), 0f, gateState)
                     continue
                 }
+                val window = ring.snapshot()
+                val windowRms = RmsGate.rms(window)
                 val confidence = runInference(
                     model,
                     WakeWordConstants.normalizeWindow(
-                        window, rms.toDouble()
+                        window, windowRms
                     )
                 )
                 if (confidence == null) {
-                    onLevel?.invoke(rms, 0f)
+                    report(frameRms.toFloat(), 0f, gateState)
                     continue
                 }
-                onLevel?.invoke(rms, confidence)
-                if (hitTracker.feed(
-                        confidence, System.currentTimeMillis()
-                    )
-                ) {
+                if (confidence < BACKGROUND_CONFIDENCE) {
+                    gate.noteBackground(frameRms)
+                }
+                val triggered = hitTracker.feed(
+                    confidence, System.currentTimeMillis()
+                )
+                report(
+                    frameRms.toFloat(), confidence, gateState,
+                    triggered
+                )
+                if (triggered) {
+                    val trailingPcm = pcmRing.snapshot()
+                    pcmRing.clear()
                     // Hand the mic to Gemini Live: stop first so
-                    // the two never contend for AudioRecord.
+                    // the two never contend for AudioRecord. The
+                    // trailing PCM goes with the wake event; the
+                    // service queues it into the Live session
+                    // (buffered until setupComplete if needed).
                     stop()
-                    onWake()
+                    onWake(trailingPcm)
                     return
                 }
             }
@@ -673,6 +969,7 @@ class NovaWakeWordEngine(
             Log.e(TAG, "capture loop failed", e)
             WakeWordRuntime.update {
                 it.copy(running = false, rms = 0f, confidence = 0f,
+                    gateOpen = false, gateFrames = 0,
                     reason = "Mic band ho gaya: $lastFailureDetail")
             }
             stop()
@@ -818,6 +1115,8 @@ class NovaWakeWordEngine(
 
     companion object {
         private const val TAG = "NovaWakeWordEngine"
+        /** Below this, open-gate audio counts as background. */
+        private const val BACKGROUND_CONFIDENCE = 0.25f
         /**
          * Asset check: true only when the trained model file
          * actually ships in assets; otherwise the engine never

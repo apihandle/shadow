@@ -17,7 +17,19 @@ object InvocationLogic {
     /** True only when a real trained wake-word model ships. */
     const val MODEL_BUNDLED = true
 
+    /** Wake listening pauses at or below this percent (v2). */
     const val LOW_BATTERY_PERCENT = 15
+
+    /**
+     * Battery percent from a BATTERY_CHANGED intent's level/
+     * scale extras; -1 when unknown (never pauses on unknown).
+     */
+    fun batteryPercent(level: Int, scale: Int): Int =
+        if (level >= 0 && scale > 0) level * 100 / scale else -1
+
+    /** True at/below 15% (unknown -1 is not low). */
+    fun isLowBattery(percent: Int): Boolean =
+        percent in 0..LOW_BATTERY_PERCENT
 
     enum class TileLaunchMode { PENDING_INTENT, LEGACY_INTENT }
 
@@ -69,8 +81,9 @@ object InvocationLogic {
 
     /**
      * Zero-Harm wake-word guards, in priority order. Default mode
-     * is screen-ON or charging only; auto-pause below 15% battery
-     * unplugged, on Battery Saver, and during calls. With no model
+     * is screen-ON or charging only; auto-pause at/below 15%
+     * battery (charging or not, v2 battery guard), on Battery
+     * Saver, and during calls. With no model
      * bundled the answer is always MODEL_NOT_BUNDLED once the user
      * opts in, so no mic service starts without the model.
      */
@@ -79,7 +92,7 @@ object InvocationLogic {
         !env.modelBundled -> WakeDecision.MODEL_NOT_BUNDLED
         env.inCall -> WakeDecision.IN_CALL
         env.batterySaverOn -> WakeDecision.BATTERY_SAVER
-        env.batteryPercent < LOW_BATTERY_PERCENT && !env.charging ->
+        isLowBattery(env.batteryPercent) ->
             WakeDecision.LOW_BATTERY
         !env.screenOn && !env.charging ->
             WakeDecision.SCREEN_OFF_NOT_CHARGING
@@ -95,7 +108,7 @@ object InvocationLogic {
             "Hey Nova model abhi bundled nahi hai — wake word " +
                 "abhi kaam nahi karega, mic start nahi hoga."
         WakeDecision.LOW_BATTERY ->
-            "Battery 15% se kam hai, wake word pause rahega."
+            "Battery 15% ya usse kam hai, wake word pause rahega."
         WakeDecision.BATTERY_SAVER ->
             "Battery Saver on hai, wake word pause rahega."
         WakeDecision.IN_CALL ->

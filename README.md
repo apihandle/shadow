@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.15 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.17 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -290,3 +290,31 @@ SCREEN_CHANGED vs NO_EFFECT), verified text injection
 scroll_and_find duplicate-hash stop, 250ms tap indicator.
 SafetyGate hard blocks preserved and extended to blind
 coordinate taps.
+
+## v1.5.17 — Wake Word v2 (energy gate, one-breath handoff)
+
+100 ms capture step (1,600 samples, was 250 ms) behind a
+4-frame energy gate with an adaptive noise floor: short
+spikes are flushed and never reach inference, steady room
+noise raises the floor until the gate closes, and an 800 ms
+hangover keeps the gate open across the "Hey … Nova" pause.
+Trigger is one strong hit >= 0.88 or two consecutive hits
+>= threshold (default 0.72, slider 0.50-0.95; a stored user
+threshold is preserved), 2.5 s cooldown, haptic + chime +
+orb pulse on detection. A 3 s RAM-only PCM ring buffer keeps
+the trailing audio, so a one-breath command ("Hey Nova, kal
+alarm lagao") spoken during detection lag is streamed into
+Gemini Live through the same realtimeInput audio path as the
+live mic — immediately if connected, otherwise buffered
+(3 s cap, 15 s TTL) and flushed on setupComplete, including
+after the existing Error-state auto-reconnect; speech after
+engine stop that was never in the buffer is not captured.
+Battery guard: listening pauses at/below 15% (checked on
+start and on every ACTION_BATTERY_CHANGED while listening,
+no polling) with the reason shown, and resumes above 15%.
+Settings test meter (only while the screen is open) shows
+energy-gate Closed/Open X/4 and trigger badges, mic RMS,
+confidence with peak hold, and the threshold slider. Home
+Voice card reads Listening with a clean, unclipped Hey Nova
+tag. 46 tools unchanged; model asset untouched by this
+release's code changes.

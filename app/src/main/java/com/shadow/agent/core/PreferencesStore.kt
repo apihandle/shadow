@@ -29,8 +29,9 @@ data class ShadowPreferences(
     val appearanceMode: AppearanceMode = ThemeLogic.DEFAULT,
     /** Wake-word opt-in (v1.5.3). OFF by default; no model bundled yet. */
     val wakeWordOptIn: Boolean = false,
-    /** Wake sensitivity (v1.5.14): 0.60-0.95, default 0.85. */
-    val wakeThreshold: Float = 0.70f,
+    /** Wake sensitivity: 0.50-0.95, default 0.72 (v1.5.17).
+     * A value the user already stored is preserved as-is. */
+    val wakeThreshold: Float = 0.72f,
     /**
      * Biometric lock opt-in (v1.5.6): gates API-key view and Tier-2
      * confirmed actions. OFF by default; can only turn on when
@@ -89,7 +90,7 @@ class PreferencesStore(
                 stored[KEY_APPEARANCE_MODE]
             ),
             wakeWordOptIn = stored[KEY_WAKE_WORD_OPT_IN] ?: false,
-            wakeThreshold = (stored[KEY_WAKE_THRESHOLD] ?: 0.70f).coerceIn(0.50f, 0.95f),
+            wakeThreshold = (stored[KEY_WAKE_THRESHOLD] ?: 0.72f).coerceIn(0.50f, 0.95f),
             biometricLockEnabled =
                 stored[KEY_BIOMETRIC_LOCK] ?: false,
             novaLanguage = NovaLanguage.decode(

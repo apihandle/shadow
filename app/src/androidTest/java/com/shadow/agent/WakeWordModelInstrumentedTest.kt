@@ -100,12 +100,12 @@ class WakeWordModelInstrumentedTest {
                 interpreter, decodeSample(NEGATIVE_SAMPLE_B64)
             )
             assertTrue(
-                "negative score $neg >= 0.30", neg < 0.30f
+                "negative score $neg >= 0.25", neg < 0.25f
             )
             val silence = score(
                 interpreter, FloatArray(24000)
             )
-            assertTrue(silence < 0.30f)
+            assertTrue(silence < 0.25f)
         }
     }
 

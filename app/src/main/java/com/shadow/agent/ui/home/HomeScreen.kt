@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -799,21 +800,24 @@ private fun StatusCard(
             Spacer(Modifier.height(10.dp))
             Text(title, color = palette.textSecondary, fontSize = 12.sp)
             Spacer(Modifier.height(3.dp))
+            // Value/detail wrap or ellipsize cleanly — never
+            // hard-clipped mid-glyph ("Listening" / "Hey Nova"
+            // tag and long standby reasons stay readable).
             Text(
                 value,
                 color = palette.textPrimary,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
-                softWrap = false
+                overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.height(2.dp))
             Text(
                 detail,
                 color = palette.textSecondary,
                 fontSize = 12.sp,
-                maxLines = 1,
-                softWrap = false
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
