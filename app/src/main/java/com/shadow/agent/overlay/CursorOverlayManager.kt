@@ -26,6 +26,12 @@ import kotlin.math.roundToInt
  *
  * [removeAll] detaches every view and cancels every animation; the
  * accessibility service calls it from both `onUnbind()` and `onDestroy()`.
+ *
+ * v1.5.18: cursor and Stop pill hold single-instance locks in
+ * [OverlayVisibility] (never stacked, never re-shown in a
+ * loop) and publish visibility there so the wake word
+ * hard-pauses while an external overlay is on screen.
+ * Transient tap pulses are not registered.
  */
 class CursorOverlayManager(context: Context) {
 
@@ -61,6 +67,13 @@ class CursorOverlayManager(context: Context) {
             cursorView?.setTheme(theme)
             return
         }
+        if (!OverlayVisibility.acquire(
+                OverlayVisibility.TOKEN_CURSOR
+            )
+        ) {
+            // Another cursor instance already holds the lock.
+            return
+        }
         val sizePx = (CursorRendererView.WINDOW_SIZE_DP * density).roundToInt()
         val view = CursorRendererView(appContext).apply {
             setTheme(theme)
@@ -78,7 +91,16 @@ class CursorOverlayManager(context: Context) {
             x = currentX - tipInsetPx()
             y = currentY - tipInsetPx()
         }
-        windowManager.addView(view, params)
+        val added = runCatching {
+            windowManager.addView(view, params)
+            true
+        }.getOrDefault(false)
+        if (!added) {
+            OverlayVisibility.release(
+                OverlayVisibility.TOKEN_CURSOR
+            )
+            return
+        }
         cursorView = view
         cursorParams = params
     }
@@ -196,6 +218,12 @@ class CursorOverlayManager(context: Context) {
 
     fun showStopPill() {
         if (stopPillView != null) return
+        if (!OverlayVisibility.acquire(
+                OverlayVisibility.TOKEN_STOP_PILL
+            )
+        ) {
+            return
+        }
         val pill = TextView(appContext).apply {
             text = "Stop"
             setTextColor(0xFFFAFAFA.toInt())
@@ -219,14 +247,28 @@ class CursorOverlayManager(context: Context) {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = dp(48)
         }
-        windowManager.addView(pill, params)
+        val added = runCatching {
+            windowManager.addView(pill, params)
+            true
+        }.getOrDefault(false)
+        if (!added) {
+            OverlayVisibility.release(
+                OverlayVisibility.TOKEN_STOP_PILL
+            )
+            return
+        }
         stopPillView = pill
     }
 
     fun hideStopPill() {
-        val pill = stopPillView ?: return
+        val pill = stopPillView
         stopPillView = null
-        runCatching { windowManager.removeView(pill) }
+        if (pill != null) {
+            runCatching { windowManager.removeView(pill) }
+        }
+        OverlayVisibility.release(
+            OverlayVisibility.TOKEN_STOP_PILL
+        )
     }
 
     /** Detaches the cursor and Stop pill and cancels all animation. */
@@ -247,6 +289,9 @@ class CursorOverlayManager(context: Context) {
         if (view != null) {
             runCatching { windowManager.removeView(view) }
         }
+        OverlayVisibility.release(
+            OverlayVisibility.TOKEN_CURSOR
+        )
     }
 
     private fun tipInsetPx(): Int =

@@ -22,10 +22,13 @@ import android.content.pm.PackageManager
 import android.util.Log
 import com.shadow.agent.ShadowApplication
 import com.shadow.agent.core.ThermalLogic
+import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.overlay.OverlayVisibility
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -46,6 +49,16 @@ import kotlinx.coroutines.launch
  * rising above 15% resumes it — no polling loop. Wake opens
  * the Mini Orb, queues the trailing <= 3 s PCM into Gemini
  * Live (see [onWake]) and starts the Live session.
+ *
+ * Hard-pause (v1.5.18): the engine is stopped (mic released)
+ * whenever a Gemini Live session is active (CONNECTING or
+ * CONNECTED, via GeminiLiveClient.connectionState), Nova is
+ * speaking (AudioEngine.isSpeaking for Live playback OR
+ * NovaOfflineTtsEngine.isSpeaking for offline TTS — existing
+ * flows, read-only here), for 1200 ms after she stops (echo
+ * cooldown), or while an external overlay is visible
+ * ([OverlayVisibility.visible]). Collectors resume listening
+ * automatically when every pause reason clears.
  */
 class NovaWakeWordService : Service() {
 
@@ -54,6 +67,16 @@ class NovaWakeWordService : Service() {
     @Volatile private var optedIn = false
     @Volatile private var thermalPaused = false
     @Volatile private var threshold = WakeWordConstants.THRESHOLD
+    /** User's hardware AEC/NS preference, for the wake mic. */
+    @Volatile private var audioPreProcessingEnabled = true
+    // Hard-pause inputs (v1.5.18), fed by existing state flows.
+    @Volatile private var sessionActive = false
+    @Volatile private var liveSpeaking = false
+    @Volatile private var ttsSpeaking = false
+    @Volatile private var overlayVisible = false
+    @Volatile private var speechEndedAtMs: Long? = null
+    /** Invalidates stale echo-cooldown resume timers. */
+    @Volatile private var echoToken = 0
     /** Level-publish throttle (100 ms frames, 250 ms UI). */
     @Volatile private var lastLevelPublishMs = 0L
     @Volatile private var lastGateOpen = false
@@ -93,7 +116,11 @@ class NovaWakeWordService : Service() {
             app.container.preferencesStore.preferences.collect { prefs ->
                 optedIn = prefs.wakeWordOptIn
                 threshold = prefs.wakeThreshold
+                audioPreProcessingEnabled =
+                    prefs.audioPreProcessingEnabled
                 engine?.threshold = threshold
+                engine?.echoCancelerEnabled =
+                    audioPreProcessingEnabled
                 if (!optedIn) {
                     WakeWordRuntime.publish(
                         WakeWordRuntime.Status(
@@ -114,7 +141,92 @@ class NovaWakeWordService : Service() {
                 refreshEngine()
             }
         }
+        // Hard-pause wiring (v1.5.18) over EXISTING state
+        // flows — read-only, no Gemini/Live files edited:
+        // session = GeminiLiveClient.connectionState,
+        // speaking = AudioEngine.isSpeaking (Live playback)
+        // OR NovaOfflineTtsEngine.isSpeaking (offline TTS),
+        // overlay = OverlayVisibility.visible.
+        scope.launch {
+            app.container.geminiLiveClient.connectionState
+                .collect { state ->
+                    sessionActive =
+                        state == ConnectionState.CONNECTING ||
+                        state == ConnectionState.CONNECTED
+                    refreshEngine()
+                }
+        }
+        scope.launch {
+            app.container.audioEngine.isSpeaking.collect { speaking ->
+                val wasSpeaking = isSpeaking()
+                liveSpeaking = speaking
+                if (speaking) unstickLiveSpeaking(app)
+                onSpeakingChanged(wasSpeaking)
+            }
+        }
+        scope.launch {
+            app.container.offlineTts.isSpeaking.collect { speaking ->
+                val wasSpeaking = isSpeaking()
+                ttsSpeaking = speaking
+                onSpeakingChanged(wasSpeaking)
+            }
+        }
+        scope.launch {
+            OverlayVisibility.visible.collect { visible ->
+                overlayVisible = visible
+                refreshEngine()
+            }
+        }
     }
+
+    private fun isSpeaking(): Boolean = liveSpeaking || ttsSpeaking
+
+    /**
+     * AudioEngine.isSpeaking is cleared by
+     * refreshSpeakingState() (600 ms after the last playback
+     * chunk), which the UI calls periodically — with no UI in
+     * the foreground it could stick true and pause wake
+     * forever. While Live playback claims speaking, poll that
+     * existing public refresh until it clears.
+     */
+    private fun unstickLiveSpeaking(app: ShadowApplication) {
+        scope.launch {
+            while (app.container.audioEngine.isSpeaking.value) {
+                delay(300L)
+                app.container.audioEngine.refreshSpeakingState()
+            }
+        }
+    }
+
+    /**
+     * Speaking edge handling: start = hard-pause now; end =
+     * stamp the echo cooldown and schedule the resume check
+     * 1200 ms later (token-guarded against newer speech).
+     */
+    private fun onSpeakingChanged(wasSpeaking: Boolean) {
+        val nowSpeaking = isSpeaking()
+        if (!wasSpeaking && nowSpeaking) {
+            echoToken++
+            speechEndedAtMs = null
+        } else if (wasSpeaking && !nowSpeaking) {
+            speechEndedAtMs = System.currentTimeMillis()
+            val token = ++echoToken
+            scope.launch {
+                delay(WakeWordConstants.ECHO_COOLDOWN_MS + 50L)
+                if (token == echoToken) refreshEngine()
+            }
+        }
+        refreshEngine()
+    }
+
+    private fun pauseReason(): WakePauseLogic.Reason =
+        WakePauseLogic.reason(
+            sessionActive = sessionActive,
+            speaking = isSpeaking(),
+            overlayVisible = overlayVisible,
+            nowMs = System.currentTimeMillis(),
+            speechEndedAtMs = speechEndedAtMs
+        )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -168,6 +280,25 @@ class NovaWakeWordService : Service() {
             )
             return
         }
+        // Hard-pause (v1.5.18): live session / Nova speaking /
+        // 1200 ms echo tail / overlay visible. Engine stopped
+        // = mic released, so her own voice cannot re-trigger
+        // wake and the mic never contends with Live. The
+        // collectors above call refreshEngine() again the
+        // moment every reason clears.
+        val pause = pauseReason()
+        if (pause != WakePauseLogic.Reason.NONE) {
+            engine?.stop()
+            WakeWordRuntime.update {
+                it.copy(
+                    running = false, rms = 0f, confidence = 0f,
+                    gateOpen = false, gateFrames = 0,
+                    threshold = threshold,
+                    reason = WakePauseLogic.statusText(pause)
+                )
+            }
+            return
+        }
         // Guards are re-checked on every refresh — including
         // while the engine is already running — so a battery
         // drop to <= 15% (or saver/call/screen-off) actually
@@ -219,10 +350,14 @@ class NovaWakeWordService : Service() {
                         )
                     }
                 }
-            }
+            },
+            // Per-frame race guard inside the engine, on top
+            // of the hard stop above.
+            externalPauseCheck = { pauseReason() }
         ) { trailingPcm -> onWake(trailingPcm) }
             .also { engine = it }
         current.threshold = threshold
+        current.echoCancelerEnabled = audioPreProcessingEnabled
         if (current.isRunning) {
             WakeWordRuntime.update {
                 it.copy(running = true, threshold = threshold,
@@ -303,6 +438,13 @@ class NovaWakeWordService : Service() {
             Log.i(TAG, "queued ${bytes.size} wake PCM bytes")
         }
         // Engine already stopped itself (mic handoff to Live).
+        // v1.5.18: never pop the external orb sheet over Nova
+        // itself; in-app wake connects the session directly.
+        if (OverlayVisibility.mainActivityForeground.value) {
+            if (container.apiKeyStore.hasApiKey()) {
+                container.connectLive()
+            }
+        } else {
         val intent = Intent(this, NovaAssistActivity::class.java)
             .addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -310,6 +452,7 @@ class NovaWakeWordService : Service() {
             )
             .putExtra(EXTRA_WAKE, true)
         runCatching { startActivity(intent) }
+        }
         // Re-arm listening after the orb session; prefs/thermal
         // collectors also refresh, this covers the common path.
         scope.launch {

@@ -1293,7 +1293,14 @@ private fun ToolsContent(
         "set_study_dnd" to "Study Focus DND on/off (priority only)",
         "pomodoro_timer" to "Study Pomodoro focus timer (25/5, 50/10)",
         "type_and_submit" to "Type karke ek hi step me submit karo",
-        "open_app_and_wait" to "App kholo aur screen ready hone tak ruko"
+        "open_app_and_wait" to "App kholo aur screen ready hone tak ruko",
+        "global_action" to "Home/back/recents/notifications/lock screen",
+        "element_action" to "Double-tap, slider, expand/collapse, dismiss",
+        "gesture" to "Drag, swipe, pinch zoom gesture",
+        "device_control" to "Volume, brightness, auto-rotate, flashlight",
+        "toggle_connectivity" to "Wi-Fi/data/Bluetooth/hotspot/location toggle",
+        "prepare_email" to "Email draft banao (send nahi hota)",
+        "create_calendar_event" to "Calendar event draft kholo"
     )
     Column(
         modifier = Modifier

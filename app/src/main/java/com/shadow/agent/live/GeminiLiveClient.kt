@@ -1,8 +1,11 @@
 package com.shadow.agent.live
 
+import android.util.Log
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,6 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.shadow.agent.offline.BackoffPolicy
 import com.shadow.agent.offline.NetworkMonitor
 import com.shadow.agent.study.StudyProfile
@@ -45,6 +50,17 @@ data class ChatMessage(
  * calls are delegated to [toolExecutor] and answered by id. Idle
  * sessions auto-disconnect after 120 s. Every failure lands in
  * [errorMessage] as human-readable text — zero silent failures.
+ *
+ * v1.5.18 hardening: every socket carries a session generation and
+ * stale callbacks (rapid connect/disconnect/mode-switch) are
+ * dropped; lifecycle transitions are serialized; a failed
+ * WebSocket send is never reported as success (text/wake audio is
+ * re-queued, tool/setup failures surface); tool calls dispatch
+ * one at a time in arrival order; setup timeout and transport
+ * failure both enter the same jittered-backoff auto-reconnect,
+ * and a network return after backoff exhaustion retries afresh
+ * (Error-Retry auto recovery). Model/voice/thinking defaults and
+ * the tool dispatch contract are unchanged.
  */
 class GeminiLiveClient(
     private val scope: CoroutineScope,
@@ -101,6 +117,59 @@ class GeminiLiveClient(
     private val toolJobs = mutableSetOf<Job>()
     private var setupTimeoutJob: Job? = null
 
+    /**
+     * Serializes connect/disconnect/retry/mode-switch/mic toggles.
+     * Held only for short state transitions — never while awaiting
+     * a tool, a socket callback, or user input — so rapid commands
+     * queue briefly instead of deadlocking or double-opening.
+     * Java monitors are reentrant for the internal call chains
+     * (reconnectWithMode -> disconnect -> stopMic).
+     */
+    private val lifecycleLock = Any()
+
+    /**
+     * Bumped on every new socket and every disconnect. Listener,
+     * setup-timeout, idle-watchdog and mic-frame callbacks capture
+     * their generation and drop themselves when superseded, so a
+     * dying socket can never complete setup, play audio, run tools
+     * or kill the session that replaced it.
+     */
+    private val sessionGeneration = AtomicLong(0L)
+
+    /** Serializes tool dispatch: one device action at a time. */
+    private val toolMutex = Mutex()
+
+    /** True only while [socket]/[generation] is the live session. */
+    private fun isCurrent(socket: WebSocket, generation: Long): Boolean =
+        generation == sessionGeneration.get() && socket === webSocket
+
+    private fun logEvent(event: String, detail: String = "") {
+        Log.w(TAG, "event=$event" +
+            if (detail.isEmpty()) "" else " $detail")
+    }
+
+    /**
+     * Sends one payload, reporting the real result. OkHttp's
+     * send() returning false (closed/full queue) used to be
+     * ignored everywhere — typed text, wake audio and tool
+     * responses vanished while the UI claimed success.
+     */
+    private fun sendChecked(
+        socket: WebSocket,
+        payload: String,
+        label: String
+    ): Boolean {
+        val sent = try {
+            socket.send(payload)
+        } catch (error: Exception) {
+            logEvent("ws_send_failed",
+                "label=$label error=${error.javaClass.simpleName}")
+            return false
+        }
+        if (!sent) logEvent("ws_send_rejected", "label=$label")
+        return sent
+    }
+
     /** Last connect params, so Retry / queued text can reconnect. */
     @Volatile private var lastApiKey: String? = null
     @Volatile private var lastModel: String = LiveProtocol.DEFAULT_MODEL
@@ -126,18 +195,27 @@ class GeminiLiveClient(
     fun languageModeSync(
         language: com.shadow.agent.language.NovaLanguage
     ) {
-        if (language == languageMode) return
-        val state = _connectionState.value
-        if (state == ConnectionState.CONNECTED ||
-            state == ConnectionState.CONNECTING
-        ) {
-            setLanguageMode(language)
-        } else {
-            languageMode = language
+        synchronized(lifecycleLock) {
+            if (language == languageMode) return
+            val state = _connectionState.value
+            if (state == ConnectionState.CONNECTED ||
+                state == ConnectionState.CONNECTING
+            ) {
+                setLanguageModeLocked(language)
+            } else {
+                languageMode = language
+            }
         }
     }
 
     fun setLanguageMode(
+        language: com.shadow.agent.language.NovaLanguage
+    ) {
+        synchronized(lifecycleLock) { setLanguageModeLocked(language) }
+    }
+
+    /** Caller holds [lifecycleLock]. */
+    private fun setLanguageModeLocked(
         language: com.shadow.agent.language.NovaLanguage
     ) {
         if (language == languageMode) return
@@ -146,13 +224,21 @@ class GeminiLiveClient(
         if (state != ConnectionState.CONNECTED &&
             state != ConnectionState.CONNECTING
         ) return
-        if (lastApiKey.isNullOrBlank()) return
-        disconnect()
+        if (lastApiKey.isNullOrBlank()) {
+            // Live session but no key to reconnect with: say so
+            // instead of silently keeping the old instruction.
+            logEvent("language_switch_no_key")
+            _errorMessage.value =
+                "Language badalne ke liye dobara connect karo."
+            return
+        }
+        // Internal switch: one-breath wake audio survives.
+        disconnectLocked(reason = null, preserveWakeAudio = true)
         speechConfigFallbackTried = false
         userWantsSession = true
         reconnectAttempts = 0
         networkMonitor?.start()
-        openSocket(includeSpeechConfig = true)
+        openSocketLocked(includeSpeechConfig = true)
     }
 
     /** True while the Live session is (or will connect) in Study Mode. */
@@ -168,13 +254,44 @@ class GeminiLiveClient(
     private var reconnectJob: Job? = null
     @Volatile private var awaitingNetwork = false
 
+    /** Invalidates a pending reconnect job when superseded. */
+    private val reconnectToken = AtomicLong(0L)
+
     init {
         // Network back while a reconnect is paused offline: resume
-        // immediately instead of waiting out the backoff.
+        // immediately instead of waiting out the backoff. Also the
+        // Error-Retry recovery path: if backoff already exhausted
+        // and the session is sitting in ERROR with no job pending,
+        // a network return starts a fresh capped retry cycle
+        // instead of waiting forever for a manual Retry tap.
         networkMonitor?.addOnAvailable {
-            if (awaitingNetwork && userWantsSession) {
-                awaitingNetwork = false
-                scheduleReconnect(immediate = true)
+            synchronized(lifecycleLock) {
+                if (!userWantsSession) return@synchronized
+                val exhausted = _connectionState.value ==
+                    ConnectionState.ERROR &&
+                    reconnectJob?.isActive != true &&
+                    !BackoffPolicy.canRetry(reconnectAttempts)
+                if (awaitingNetwork || exhausted) {
+                    awaitingNetwork = false
+                    if (exhausted) reconnectAttempts = 0
+                    scheduleReconnectLocked(immediate = true)
+                }
+            }
+        }
+        // Mic/playback failures from AudioEngine (read error, dead
+        // track) must reach the UI: without this the mic pill kept
+        // claiming Listening after capture died (v1.5.18).
+        scope.launch {
+            audioEngine.micError.collect { error ->
+                if (error != null) {
+                    _micActive.value = false
+                    _errorMessage.value = error
+                }
+            }
+        }
+        scope.launch {
+            audioEngine.playbackError.collect { error ->
+                if (error != null) _errorMessage.value = error
             }
         }
     }
@@ -210,24 +327,27 @@ class GeminiLiveClient(
         studyMode: Boolean,
         profile: StudyProfile?
     ) {
-        if (_connectionState.value == ConnectionState.CONNECTED ||
-            _connectionState.value == ConnectionState.CONNECTING
-        ) return
-        if (apiKey.isBlank()) {
-            _errorMessage.value =
-                "Add your Gemini API key first (Settings), then connect."
-            return
+        synchronized(lifecycleLock) {
+            if (_connectionState.value == ConnectionState.CONNECTED ||
+                _connectionState.value == ConnectionState.CONNECTING
+            ) return
+            if (apiKey.isBlank()) {
+                _errorMessage.value =
+                    "Add your Gemini API key first (Settings), then connect."
+                return
+            }
+            cancelReconnectLocked()
+            lastApiKey = apiKey.trim()
+            lastModel = model
+            lastVoice = LiveProtocol.sanitizeVoice(voiceName)
+            this.studyMode = studyMode
+            studyProfile = profile
+            speechConfigFallbackTried = false
+            userWantsSession = true
+            reconnectAttempts = 0
+            networkMonitor?.start()
+            openSocketLocked(includeSpeechConfig = true)
         }
-        lastApiKey = apiKey.trim()
-        lastModel = model
-        lastVoice = LiveProtocol.sanitizeVoice(voiceName)
-        this.studyMode = studyMode
-        studyProfile = profile
-        speechConfigFallbackTried = false
-        userWantsSession = true
-        reconnectAttempts = 0
-        networkMonitor?.start()
-        openSocket(includeSpeechConfig = true)
     }
 
     /**
@@ -241,121 +361,244 @@ class GeminiLiveClient(
      * queued texts survive and flush after the new setup.
      */
     fun reconnectWithMode(studyMode: Boolean, profile: StudyProfile?) {
-        val unchanged = studyMode == this.studyMode &&
-            profile == studyProfile
-        this.studyMode = studyMode
-        studyProfile = profile
-        val state = _connectionState.value
-        if (state != ConnectionState.CONNECTED &&
-            state != ConnectionState.CONNECTING
-        ) return
-        if (unchanged || lastApiKey.isNullOrBlank()) return
-        disconnect()
-        speechConfigFallbackTried = false
-        userWantsSession = true
-        reconnectAttempts = 0
-        networkMonitor?.start()
-        openSocket(includeSpeechConfig = true)
+        synchronized(lifecycleLock) {
+            val unchanged = studyMode == this.studyMode &&
+                profile == studyProfile
+            this.studyMode = studyMode
+            studyProfile = profile
+            val state = _connectionState.value
+            if (state != ConnectionState.CONNECTED &&
+                state != ConnectionState.CONNECTING
+            ) return
+            if (unchanged) return
+            if (lastApiKey.isNullOrBlank()) {
+                logEvent("mode_switch_no_key")
+                _errorMessage.value =
+                    "Mode badalne ke liye dobara connect karo."
+                return
+            }
+            // Internal switch: queued texts and one-breath wake
+            // audio survive; only a manual disconnect discards.
+            disconnectLocked(reason = null, preserveWakeAudio = true)
+            speechConfigFallbackTried = false
+            userWantsSession = true
+            reconnectAttempts = 0
+            networkMonitor?.start()
+            openSocketLocked(includeSpeechConfig = true)
+        }
     }
 
     /** 1-tap Retry with the last connect params. */
     fun retry() {
-        val key = lastApiKey
-        if (key.isNullOrBlank()) {
-            _errorMessage.value =
-                "Add your Gemini API key first (Settings), then connect."
-            return
+        synchronized(lifecycleLock) {
+            val key = lastApiKey
+            if (key.isNullOrBlank()) {
+                _errorMessage.value =
+                    "Add your Gemini API key first (Settings), then connect."
+                return
+            }
+            if (_connectionState.value == ConnectionState.CONNECTING ||
+                _connectionState.value == ConnectionState.CONNECTED
+            ) return
+            cancelReconnectLocked()
+            speechConfigFallbackTried = false
+            userWantsSession = true
+            reconnectAttempts = 0
+            networkMonitor?.start()
+            openSocketLocked(includeSpeechConfig = true)
         }
-        if (_connectionState.value == ConnectionState.CONNECTING ||
-            _connectionState.value == ConnectionState.CONNECTED
-        ) return
-        speechConfigFallbackTried = false
-        userWantsSession = true
-        reconnectAttempts = 0
-        networkMonitor?.start()
-        openSocket(includeSpeechConfig = true)
     }
 
-    private fun openSocket(
+    /** Caller holds [lifecycleLock]. */
+    private fun cancelReconnectLocked() {
+        reconnectToken.incrementAndGet()
+        reconnectJob?.cancel()
+        reconnectJob = null
+        awaitingNetwork = false
+    }
+
+    /**
+     * Opens the one live socket. Caller holds [lifecycleLock].
+     * Refuses to open a second socket over a live one (the old
+     * code leaked the first and let both listeners drive state),
+     * and a throwing router/socket factory lands in ERROR with
+     * auto-reconnect instead of crashing the caller.
+     */
+    private fun openSocketLocked(
         includeSpeechConfig: Boolean,
         includeThinkingConfig: Boolean = true
-    ) {
+    ): Boolean {
+        if (webSocket != null) {
+            logEvent("open_socket_already_open",
+                "state=${_connectionState.value}")
+            return false
+        }
         // Route mic/TTS to connected earbuds for this session;
         // idempotent, phone fallback when unavailable (v1.5.5).
-        audioRouter?.start()
+        try {
+            audioRouter?.start()
+        } catch (error: Exception) {
+            logEvent("audio_router_start_failed",
+                "error=${error.javaClass.simpleName}")
+        }
         _errorMessage.value = null
         setupComplete = false
         transition(ConnectionEvent.CONNECT_REQUESTED)
-        val request = Request.Builder()
-            .url("$ENDPOINT?key=$lastApiKey")
-            .build()
-        webSocket = httpClient.newWebSocket(
-            request,
-            Listener(
-                lastModel, lastVoice, includeSpeechConfig,
-                studyMode, studyProfile, includeThinkingConfig
+        val generation = sessionGeneration.incrementAndGet()
+        val socket = try {
+            val request = Request.Builder()
+                .url("$ENDPOINT?key=$lastApiKey")
+                .build()
+            httpClient.newWebSocket(
+                request,
+                Listener(
+                    generation, lastModel, lastVoice,
+                    includeSpeechConfig, studyMode, studyProfile,
+                    includeThinkingConfig
+                )
             )
-        )
-        startSetupTimeout()
+        } catch (error: Exception) {
+            logEvent("open_socket_failed",
+                "error=${error.javaClass.simpleName}")
+            transition(ConnectionEvent.TRANSPORT_FAILURE)
+            _errorMessage.value = LiveProtocol.friendlyError(
+                null, error.message
+            )
+            try {
+                audioRouter?.stop()
+            } catch (stopError: Exception) {
+                logEvent("audio_router_stop_failed",
+                    "error=${stopError.javaClass.simpleName}")
+            }
+            scheduleReconnectLocked()
+            return false
+        }
+        webSocket = socket
+        startSetupTimeout(generation, socket)
+        return true
     }
 
     /**
      * Never stuck on Connecting...: if setupComplete does not arrive
-     * within 10 s, close the socket and surface a visible Error.
+     * within 10 s, close the socket, surface a visible Error and
+     * enter the same backoff auto-reconnect as a transport failure
+     * (v1.5.18 — before, this path stranded the session in ERROR
+     * with userWantsSession still true and no retry ever coming).
+     * Generation-checked so a stale timer cannot kill a new socket.
      */
-    private fun startSetupTimeout() {
+    private fun startSetupTimeout(generation: Long, socket: WebSocket) {
         setupTimeoutJob?.cancel()
         setupTimeoutJob = scope.launch(Dispatchers.Default) {
             delay(SETUP_TIMEOUT_MS)
-            if (!setupComplete &&
-                _connectionState.value == ConnectionState.CONNECTING
-            ) {
-                runCatching {
-                    webSocket?.close(1000, "setup timeout")
+            synchronized(lifecycleLock) {
+                if (generation != sessionGeneration.get() ||
+                    socket !== webSocket || setupComplete ||
+                    _connectionState.value !=
+                    ConnectionState.CONNECTING
+                ) {
+                    return@synchronized
                 }
+                logEvent("setup_timeout")
+                // Invalidate first: the close callback for this
+                // socket must not double-handle the failure.
+                sessionGeneration.incrementAndGet()
                 webSocket = null
-                stopMic()
-                audioRouter?.stop()
+                setupComplete = false
+                closeQuietly(socket, 1000, "setup timeout")
+                stopMicLocked()
+                stopRouterLogged()
                 transition(ConnectionEvent.SETUP_TIMEOUT)
-                _errorMessage.value = LiveProtocol.SETUP_TIMEOUT_MESSAGE
+                _errorMessage.value =
+                    LiveProtocol.SETUP_TIMEOUT_MESSAGE
+                scheduleReconnectLocked()
             }
+        }
+    }
+
+    private fun closeQuietly(
+        socket: WebSocket,
+        code: Int,
+        reason: String
+    ) {
+        try {
+            socket.close(code, reason)
+        } catch (error: Exception) {
+            logEvent("ws_close_failed",
+                "code=$code error=${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun stopRouterLogged() {
+        try {
+            audioRouter?.stop()
+        } catch (error: Exception) {
+            logEvent("audio_router_stop_failed",
+                "error=${error.javaClass.simpleName}")
         }
     }
 
     /** Streams one see_screen JPEG frame into the Live session. */
     fun sendScreenImage(jpegBytes: ByteArray): Boolean {
-        if (!setupComplete) return false
-        touchActivity()
-        return webSocket?.send(
-            LiveProtocol.buildImageJson(jpegBytes)
-        ) ?: false
+        val socket = webSocket
+        if (!setupComplete || socket == null) return false
+        val sent = sendChecked(
+            socket, LiveProtocol.buildImageJson(jpegBytes), "image"
+        )
+        if (sent) touchActivity()
+        return sent
     }
 
     /** Cancels queued/running tool actions (emergency stop). */
     fun cancelActiveTools() {
-        synchronized(toolJobs) {
-            toolJobs.forEach { it.cancel() }
+        val jobs = synchronized(toolJobs) {
+            val copy = toolJobs.toList()
             toolJobs.clear()
+            copy
         }
+        jobs.forEach { it.cancel() }
     }
 
     fun disconnect(reason: String? = null) {
+        synchronized(lifecycleLock) {
+            disconnectLocked(reason, preserveWakeAudio = false)
+        }
+    }
+
+    /**
+     * Caller holds [lifecycleLock]. Generation is bumped first so
+     * every in-flight callback/frame from the old socket drops
+     * itself; manual disconnect discards buffered wake audio,
+     * internal mode/language switches preserve it.
+     */
+    private fun disconnectLocked(
+        reason: String?,
+        preserveWakeAudio: Boolean
+    ) {
+        sessionGeneration.incrementAndGet()
         // Idempotent: clear BT route, MODE_NORMAL, abandon focus.
-        audioRouter?.stop()
+        stopRouterLogged()
         userWantsSession = false
-        awaitingNetwork = false
-        pendingWakeAudio.clear()
-        reconnectJob?.cancel()
-        reconnectJob = null
-        networkMonitor?.stop()
+        if (!preserveWakeAudio) pendingWakeAudio.clear()
+        cancelReconnectLocked()
+        try {
+            networkMonitor?.stop()
+        } catch (error: Exception) {
+            logEvent("network_monitor_stop_failed",
+                "error=${error.javaClass.simpleName}")
+        }
         cancelActiveTools()
-        stopMic()
+        stopMicLocked()
         audioEngine.flushPlayback()
-        runCatching { webSocket?.close(1000, "client disconnect") }
-        webSocket = null
+        val socket = webSocket
         setupComplete = false
+        webSocket = null
         idleJob?.cancel()
+        idleJob = null
         setupTimeoutJob?.cancel()
+        setupTimeoutJob = null
+        if (socket != null) {
+            closeQuietly(socket, 1000, "client disconnect")
+        }
         transition(ConnectionEvent.DISCONNECT_REQUESTED)
         if (reason != null) _errorMessage.value = reason
     }
@@ -363,24 +606,49 @@ class GeminiLiveClient(
     /**
      * Typed text: bubble renders immediately. Before setupComplete the
      * text is QUEUED (never dropped) and auto-connects with the last
-     * params; the queue flushes the moment setup completes.
+     * params; the queue flushes the moment setup completes. A send
+     * the socket rejects is re-queued and reconnected, never lost
+     * behind a success-looking bubble (v1.5.18).
      */
     fun sendText(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         finalizePartial(ChatRole.USER)
-        _messages.update { it + ChatMessage(role = ChatRole.USER, text = trimmed) }
+        appendMessage(ChatMessage(role = ChatRole.USER, text = trimmed))
         touchActivity()
-        if (setupComplete && webSocket != null) {
-            webSocket?.send(LiveProtocol.buildClientContentJson(trimmed))
+        val socket = webSocket
+        if (setupComplete && socket != null &&
+            sendChecked(
+                socket,
+                LiveProtocol.buildClientContentJson(trimmed),
+                "text"
+            )
+        ) {
             return
         }
-        pendingTexts.enqueue(trimmed)
+        if (!enqueuePendingText(trimmed)) return
         when (_connectionState.value) {
             ConnectionState.CONNECTING -> Unit // flush on setupComplete
             ConnectionState.CONNECTED -> flushPendingTexts()
             else -> retry() // DISCONNECTED / ERROR: reconnect + flush
         }
+    }
+
+    /**
+     * Bounded pending-text queue: rapid typing while offline must
+     * not grow RAM forever. Overflow is reported, not silent.
+     */
+    private fun enqueuePendingText(text: String): Boolean {
+        if (pendingTexts.size() >= MAX_PENDING_TEXTS) {
+            logEvent("pending_text_queue_full",
+                "size=${pendingTexts.size()}")
+            _errorMessage.value =
+                "Bahut saare message queue me hain. " +
+                    "Connect hone ke baad bhejo."
+            return false
+        }
+        pendingTexts.enqueue(text)
+        return true
     }
 
     /**
@@ -392,22 +660,48 @@ class GeminiLiveClient(
      * error/reconnecting, disconnected): buffered with a hard
      * 3 s cap and 15 s TTL, flushed on setupComplete. The
      * caller (wake service/orb) drives connect/retry; this
-     * never connects on its own. Returns bytes accepted.
+     * never connects on its own. Returns bytes accepted
+     * (sent now + buffered for later); a chunk the socket
+     * rejects is buffered, not counted as sent (v1.5.18).
      */
     fun queueWakeAudio(pcmBytes: ByteArray): Int {
         if (pcmBytes.isEmpty()) return 0
         touchActivity()
         val socket = webSocket
+        val generation = sessionGeneration.get()
         if (setupComplete && socket != null) {
             val capped = WakeAudioBuffer.cap(pcmBytes)
-            WakeAudioBuffer.chunks(capped).forEach { chunk ->
-                socket.send(
-                    LiveProtocol.buildAudioChunkJson(
-                        chunk, chunk.size
+            val chunks = WakeAudioBuffer.chunks(capped)
+            var sentBytes = 0
+            for ((index, chunk) in chunks.withIndex()) {
+                if (generation != sessionGeneration.get()) {
+                    logEvent("wake_audio_stale_dropped",
+                        "sent=$sentBytes")
+                    return sentBytes
+                }
+                if (!sendChecked(
+                        socket,
+                        LiveProtocol.buildAudioChunkJson(
+                            chunk, chunk.size
+                        ),
+                        "wake_audio"
                     )
-                )
+                ) {
+                    // Buffer the unsent remainder for the next
+                    // setupComplete instead of dropping the
+                    // one-breath command on the floor.
+                    val rest = chunks.drop(index)
+                        .fold(ByteArray(0)) { acc, part -> acc + part }
+                    val buffered = pendingWakeAudio.offer(
+                        rest, System.currentTimeMillis()
+                    )
+                    logEvent("wake_audio_rebuffered",
+                        "sent=$sentBytes buffered=$buffered")
+                    return sentBytes + buffered
+                }
+                sentBytes += chunk.size
             }
-            return capped.size
+            return sentBytes
         }
         return pendingWakeAudio.offer(
             pcmBytes, System.currentTimeMillis()
@@ -418,46 +712,129 @@ class GeminiLiveClient(
     private fun flushPendingWakeAudio() {
         val socket = webSocket ?: return
         if (!setupComplete) return
-        pendingWakeAudio.drain(System.currentTimeMillis())
-            .forEach { chunk ->
-                socket.send(
+        val generation = sessionGeneration.get()
+        val chunks = pendingWakeAudio.drain(
+            System.currentTimeMillis()
+        )
+        for ((index, chunk) in chunks.withIndex()) {
+            if (generation != sessionGeneration.get()) {
+                // Superseded/manual disconnect: never resurrect
+                // a discarded one-breath command into a later
+                // session.
+                logEvent("wake_audio_flush_stale_dropped",
+                    "chunks=${chunks.size - index}")
+                return
+            }
+            if (!sendChecked(
+                    socket,
                     LiveProtocol.buildAudioChunkJson(
                         chunk, chunk.size
-                    )
+                    ),
+                    "wake_audio_flush"
                 )
+            ) {
+                val rest = chunks.drop(index)
+                    .fold(ByteArray(0)) { acc, part -> acc + part }
+                pendingWakeAudio.offer(
+                    rest, System.currentTimeMillis()
+                )
+                logEvent("wake_audio_flush_rebuffered",
+                    "chunks=${chunks.size - index}")
+                return
             }
+        }
     }
 
     private fun flushPendingTexts() {
         val socket = webSocket ?: return
         if (!setupComplete) return
-        pendingTexts.drain().forEach { text ->
-            socket.send(LiveProtocol.buildClientContentJson(text))
+        val generation = sessionGeneration.get()
+        val texts = pendingTexts.drain()
+        for ((index, text) in texts.withIndex()) {
+            if (!isCurrent(socket, generation) ||
+                !sendChecked(
+                    socket,
+                    LiveProtocol.buildClientContentJson(text),
+                    "text_flush"
+                )
+            ) {
+                // Re-queue the failed text and everything after
+                // it, in order, for the next setupComplete.
+                texts.drop(index).forEach { pendingTexts.enqueue(it) }
+                logEvent("text_flush_requeued",
+                    "count=${texts.size - index}")
+                return
+            }
         }
     }
 
     /** Starts mic streaming. Caller ensures RECORD_AUDIO is granted. */
     fun startMic(): Boolean {
-        if (!setupComplete) {
-            _errorMessage.value = "Connect first, then tap the mic."
-            return false
+        synchronized(lifecycleLock) {
+            if (!setupComplete || webSocket == null) {
+                _errorMessage.value = "Connect first, then tap the mic."
+                _micActive.value = false
+                return false
+            }
+            val generation = sessionGeneration.get()
+            val started = try {
+                audioEngine.startMic { frame ->
+                    // Frames from a superseded session (rapid
+                    // disconnect/reconnect) never enter the new
+                    // session's socket.
+                    if (generation != sessionGeneration.get() ||
+                        !setupComplete
+                    ) {
+                        return@startMic
+                    }
+                    val socket = webSocket ?: return@startMic
+                    touchActivity()
+                    sendChecked(
+                        socket,
+                        LiveProtocol.buildAudioChunkJson(
+                            frame, frame.size
+                        ),
+                        "mic_frame"
+                    )
+                }
+            } catch (error: Exception) {
+                logEvent("mic_start_failed",
+                    "error=${error.javaClass.simpleName}")
+                false
+            }
+            if (!started) {
+                _errorMessage.value =
+                    "Microphone could not start. Check mic permission and retry."
+                _micActive.value = false
+                return false
+            }
+            // Disconnect may have raced the engine start on
+            // another thread; never claim Listening for a dead
+            // session or leave the mic running into nothing.
+            if (generation != sessionGeneration.get() ||
+                !setupComplete
+            ) {
+                audioEngine.stopMic()
+                _micActive.value = false
+                return false
+            }
+            _micActive.value = true
+            return true
         }
-        val started = audioEngine.startMic { frame ->
-            touchActivity()
-            webSocket?.send(
-                LiveProtocol.buildAudioChunkJson(frame, frame.size)
-            )
-        }
-        if (!started) {
-            _errorMessage.value =
-                "Microphone could not start. Check mic permission and retry."
-        }
-        _micActive.value = started
-        return started
     }
 
     fun stopMic() {
-        audioEngine.stopMic()
+        synchronized(lifecycleLock) { stopMicLocked() }
+    }
+
+    /** Caller holds [lifecycleLock]. */
+    private fun stopMicLocked() {
+        try {
+            audioEngine.stopMic()
+        } catch (error: Exception) {
+            logEvent("mic_stop_failed",
+                "error=${error.javaClass.simpleName}")
+        }
         _micActive.value = false
         finalizePartial(ChatRole.USER)
     }
@@ -475,8 +852,12 @@ class GeminiLiveClient(
     fun showConfirmation(text: String) { _confirmationNeeded.value = text }
 
     private fun transition(event: ConnectionEvent) {
-        _connectionState.value =
-            nextConnectionState(_connectionState.value, event)
+        // Atomic read-modify-write: callbacks on OkHttp threads
+        // race UI-thread connect/disconnect, and a plain
+        // value=next(value) pair could lose a transition.
+        _connectionState.update { current ->
+            nextConnectionState(current, event)
+        }
     }
 
     private fun touchActivity() {
@@ -484,11 +865,15 @@ class GeminiLiveClient(
     }
 
     private fun startIdleWatchdog() {
+        val generation = sessionGeneration.get()
         idleJob?.cancel()
         touchActivity()
         idleJob = scope.launch(Dispatchers.Default) {
             while (isActive) {
                 delay(IDLE_CHECK_MS)
+                // A watchdog from a replaced session must never
+                // disconnect its successor.
+                if (generation != sessionGeneration.get()) break
                 val idleFor = System.currentTimeMillis() - lastActivityAtMs.get()
                 if (idleFor >= IDLE_TIMEOUT_MS &&
                     _connectionState.value == ConnectionState.CONNECTED
@@ -502,13 +887,40 @@ class GeminiLiveClient(
         }
     }
 
+    /**
+     * Appends one bubble with a hard cap: a long session (or a
+     * runaway transcript stream) must not grow the list — and
+     * every O(n) transcript update over it — without bound.
+     * Oldest bubbles drop first; the live partial is last and
+     * therefore always kept.
+     */
+    private fun appendMessage(message: ChatMessage) {
+        _messages.update { list ->
+            val next = list + message
+            if (next.size > MAX_MESSAGES) {
+                next.takeLast(MAX_MESSAGES)
+            } else {
+                next
+            }
+        }
+    }
+
     private fun appendTranscript(role: ChatRole, chunk: String) {
         _messages.update { list ->
             val last = list.lastOrNull()
-            if (last != null && last.role == role && last.partial) {
+            val next = if (last != null && last.role == role &&
+                last.partial
+            ) {
                 list.dropLast(1) + last.copy(text = last.text + chunk)
             } else {
-                list + ChatMessage(role = role, text = chunk, partial = true)
+                list + ChatMessage(
+                    role = role, text = chunk, partial = true
+                )
+            }
+            if (next.size > MAX_MESSAGES) {
+                next.takeLast(MAX_MESSAGES)
+            } else {
+                next
             }
         }
     }
@@ -523,6 +935,7 @@ class GeminiLiveClient(
     }
 
     private inner class Listener(
+        private val generation: Long,
         private val model: String,
         private val voiceName: String,
         private val includeSpeechConfig: Boolean,
@@ -532,7 +945,12 @@ class GeminiLiveClient(
     ) : WebSocketListener() {
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            webSocket.send(
+            if (!isCurrent(webSocket, generation)) {
+                logEvent("ws_open_stale_dropped")
+                closeQuietly(webSocket, 1000, "stale session")
+                return
+            }
+            val setup = try {
                 LiveProtocol.buildSetupJson(
                     model, voiceName, includeSpeechConfig,
                     studyMode = listenerStudyMode,
@@ -540,7 +958,24 @@ class GeminiLiveClient(
                     profile = listenerProfile,
                     language = languageMode
                 )
-            )
+            } catch (error: Exception) {
+                logEvent("setup_build_failed",
+                    "error=${error.javaClass.simpleName}")
+                handleTransportFailure(
+                    webSocket,
+                    LiveProtocol.friendlyError(null, error.message)
+                )
+                closeQuietly(webSocket, 1000, "setup build failed")
+                return
+            }
+            if (!sendChecked(webSocket, setup, "setup")) {
+                handleTransportFailure(
+                    webSocket,
+                    "Connection setup bhej nahi paya. " +
+                        "Dobara connect kar raha hai."
+                )
+                closeQuietly(webSocket, 1000, "setup send failed")
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -554,108 +989,220 @@ class GeminiLiveClient(
          * Connecting... forever.
          */
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-            handleServerText(
-                webSocket,
+            val text = try {
                 LiveProtocol.decodeBinaryFrame(bytes.toByteArray())
-            )
+            } catch (error: Exception) {
+                logEvent("ws_binary_decode_failed",
+                    "error=${error.javaClass.simpleName}")
+                return
+            }
+            handleServerText(webSocket, text)
         }
 
         private fun handleServerText(webSocket: WebSocket, text: String) {
-            LiveProtocol.parseServerMessage(text).forEach { event ->
-                when (event) {
-                    ServerEvent.SetupComplete -> {
-                        setupComplete = true
-                        reconnectAttempts = 0
-                        awaitingNetwork = false
-                        setupTimeoutJob?.cancel()
-                        _errorMessage.value = null
-                        transition(ConnectionEvent.SETUP_COMPLETE)
-                        startIdleWatchdog()
-                        // Wake audio first: it was spoken before
-                        // any queued text / live mic audio.
-                        flushPendingWakeAudio()
-                        flushPendingTexts()
-                    }
-                    is ServerEvent.AudioChunk -> {
-                        touchActivity()
-                        audioEngine.playBase64Pcm(event.base64Pcm)
-                    }
-                    is ServerEvent.InputTranscript -> {
-                        touchActivity()
-                        appendTranscript(ChatRole.USER, event.text)
-                    }
-                    is ServerEvent.OutputTranscript -> {
-                        touchActivity()
-                        appendTranscript(ChatRole.SHADOW, event.text)
-                    }
-                    ServerEvent.Interrupted -> {
-                        // Barge-in: user spoke over Nova. If tools
-                        // were running this is an emergency stop:
-                        // cancel queued actions/settle waits and
-                        // confirm visibly.
-                        val hadActiveTools = synchronized(toolJobs) {
-                            toolJobs.any { it.isActive }
-                        }
-                        if (hadActiveTools) {
-                            cancelActiveTools()
-                            onEmergencyStop()
-                            _messages.update { list ->
-                                list + ChatMessage(
-                                    role = ChatRole.SHADOW,
-                                    text = "Theek hai, ruk gaya. " +
-                                        "Batao ab kya karna hai?"
-                                )
-                            }
-                        }
-                        audioEngine.flushPlayback()
-                        // Offline TTS must not talk over the user.
-                        onBargeIn()
-                        finalizePartial(ChatRole.SHADOW)
-                    }
-                    ServerEvent.TurnComplete -> {
-                        finalizePartial(ChatRole.USER)
-                        finalizePartial(ChatRole.SHADOW)
-                    }
-                    is ServerEvent.ToolCalls -> {
-                        touchActivity()
-                        event.calls.forEach { call ->
-                            val job = scope.launch(
-                                Dispatchers.Default
-                            ) {
-                                val outcome = runCatching {
-                                    toolExecutor(call)
-                                }.getOrElse { error ->
-                                    if (error is
-                                        kotlinx.coroutines
-                                            .CancellationException
-                                    ) {
-                                        throw error
-                                    }
-                                    ToolOutcome(
-                                        ToolDecision.EXECUTE,
-                                        "Tool failed: ${error.message}"
-                                    )
-                                }
-                                webSocket.send(
-                                    LiveProtocol.buildToolResponseJson(
-                                        call, outcome
-                                    )
-                                )
-                            }
-                            synchronized(toolJobs) { toolJobs += job }
-                            job.invokeOnCompletion {
-                                synchronized(toolJobs) {
-                                    toolJobs -= job
-                                }
-                            }
-                        }
-                    }
-                    is ServerEvent.ServerError -> {
-                        _errorMessage.value = event.message
-                    }
-                    ServerEvent.Ignored -> Unit
+            if (!isCurrent(webSocket, generation)) {
+                logEvent("ws_message_stale_dropped")
+                return
+            }
+            val events = try {
+                LiveProtocol.parseServerMessage(text)
+            } catch (error: Exception) {
+                logEvent("ws_message_parse_failed",
+                    "error=${error.javaClass.simpleName}")
+                return
+            }
+            events.forEach { event ->
+                // One bad event (or a throwing UI callback) must
+                // not kill the OkHttp thread or eat later events.
+                try {
+                    handleEvent(webSocket, event)
+                } catch (error: Exception) {
+                    logEvent("ws_event_handle_failed",
+                        "event=${event.javaClass.simpleName} " +
+                            "error=${error.javaClass.simpleName}")
                 }
             }
+        }
+
+        private fun handleEvent(webSocket: WebSocket, event: ServerEvent) {
+            when (event) {
+                ServerEvent.SetupComplete -> synchronized(
+                    lifecycleLock
+                ) {
+                    if (!isCurrent(webSocket, generation)) {
+                        logEvent("setup_complete_stale_dropped")
+                        return@synchronized
+                    }
+                    if (setupComplete) {
+                        logEvent("setup_complete_duplicate")
+                        return@synchronized
+                    }
+                    setupComplete = true
+                    reconnectAttempts = 0
+                    awaitingNetwork = false
+                    setupTimeoutJob?.cancel()
+                    _errorMessage.value = null
+                    transition(ConnectionEvent.SETUP_COMPLETE)
+                    startIdleWatchdog()
+                    // Wake audio first: it was spoken before
+                    // any queued text / live mic audio.
+                    flushPendingWakeAudio()
+                    flushPendingTexts()
+                }
+                is ServerEvent.AudioChunk -> {
+                    touchActivity()
+                    audioEngine.playBase64Pcm(event.base64Pcm)
+                }
+                is ServerEvent.InputTranscript -> {
+                    touchActivity()
+                    appendTranscript(ChatRole.USER, event.text)
+                }
+                is ServerEvent.OutputTranscript -> {
+                    touchActivity()
+                    appendTranscript(ChatRole.SHADOW, event.text)
+                }
+                ServerEvent.Interrupted -> {
+                    // Barge-in: user spoke over Nova. If tools
+                    // were running this is an emergency stop:
+                    // cancel queued actions/settle waits and
+                    // confirm visibly.
+                    val hadActiveTools = synchronized(toolJobs) {
+                        toolJobs.any { it.isActive }
+                    }
+                    if (hadActiveTools) {
+                        cancelActiveTools()
+                        try {
+                            onEmergencyStop()
+                        } catch (error: Exception) {
+                            logEvent("emergency_stop_callback_failed",
+                                "error=${error.javaClass.simpleName}")
+                        }
+                        appendMessage(
+                            ChatMessage(
+                                role = ChatRole.SHADOW,
+                                text = "Theek hai, ruk gaya. " +
+                                    "Batao ab kya karna hai?"
+                            )
+                        )
+                    }
+                    audioEngine.flushPlayback()
+                    // Offline TTS must not talk over the user.
+                    try {
+                        onBargeIn()
+                    } catch (error: Exception) {
+                        logEvent("barge_in_callback_failed",
+                            "error=${error.javaClass.simpleName}")
+                    }
+                    finalizePartial(ChatRole.SHADOW)
+                }
+                ServerEvent.TurnComplete -> {
+                    finalizePartial(ChatRole.USER)
+                    finalizePartial(ChatRole.SHADOW)
+                }
+                is ServerEvent.ToolCalls -> {
+                    if (!isCurrent(webSocket, generation)) {
+                        logEvent("tool_calls_stale_dropped",
+                            "count=${event.calls.size}")
+                        return
+                    }
+                    touchActivity()
+                    event.calls.forEach { call ->
+                        dispatchToolCall(webSocket, call)
+                    }
+                }
+                is ServerEvent.ServerError -> {
+                    // Surface exactly; the socket close/timeout
+                    // path owns reconnect so a non-fatal server
+                    // error does not tear down a working session.
+                    logEvent("server_error",
+                        "setupComplete=$setupComplete")
+                    _errorMessage.value = event.message
+                }
+                ServerEvent.Ignored -> Unit
+            }
+        }
+
+        /**
+         * One tool call, dispatched generically through
+         * [toolExecutor] (result format is the executor's
+         * contract, untouched here). Calls run one at a time in
+         * arrival order behind [toolMutex] so rapid commands
+         * cannot race each other on the device; the job is
+         * registered before it starts so an emergency stop can
+         * never miss it; a response that cannot be sent is
+         * reported, never claimed delivered.
+         */
+        private fun dispatchToolCall(
+            socket: WebSocket,
+            call: ToolCall
+        ) {
+            val queued = synchronized(toolJobs) { toolJobs.size }
+            if (queued >= MAX_TOOL_JOBS) {
+                logEvent("tool_queue_full", "queued=$queued")
+                _errorMessage.value =
+                    "Bahut saare kaam ek saath aa gaye. " +
+                        "Ek-ek karke bolo."
+                sendChecked(
+                    socket,
+                    LiveProtocol.buildToolResponseJson(
+                        call,
+                        ToolOutcome(
+                            ToolDecision.EXECUTE,
+                            "Tool queue full; try again."
+                        )
+                    ),
+                    "tool_response_queue_full"
+                )
+                return
+            }
+            val job = scope.launch(
+                Dispatchers.Default,
+                start = kotlinx.coroutines.CoroutineStart.LAZY
+            ) {
+                val outcome = try {
+                    toolMutex.withLock { toolExecutor(call) }
+                } catch (error: kotlinx.coroutines
+                    .CancellationException
+                ) {
+                    logEvent("tool_cancelled", "tool=${call.name}")
+                    throw error
+                } catch (error: Exception) {
+                    logEvent("tool_failed",
+                        "tool=${call.name} " +
+                            "error=${error.javaClass.simpleName}")
+                    ToolOutcome(
+                        ToolDecision.EXECUTE,
+                        "Tool failed: " +
+                            (error.message ?: "unknown error")
+                    )
+                }
+                if (!isCurrent(socket, generation)) {
+                    // Session replaced while the tool ran: the new
+                    // session never issued this call id, so the
+                    // result is reported locally, not injected.
+                    logEvent("tool_response_stale_session",
+                        "tool=${call.name}")
+                    _errorMessage.value =
+                        "Connection badal gaya, isliye pichhle " +
+                            "kaam ka result nahi bheja gaya."
+                    return@launch
+                }
+                val sent = sendChecked(
+                    socket,
+                    LiveProtocol.buildToolResponseJson(call, outcome),
+                    "tool_response"
+                )
+                if (!sent) {
+                    _errorMessage.value =
+                        "Kaam ho gaya par result Gemini ko nahi " +
+                            "bheja gaya. Connection check karo."
+                }
+            }
+            synchronized(toolJobs) { toolJobs += job }
+            job.invokeOnCompletion {
+                synchronized(toolJobs) { toolJobs -= job }
+            }
+            job.start()
         }
 
         override fun onFailure(
@@ -663,18 +1210,26 @@ class GeminiLiveClient(
             t: Throwable,
             response: Response?
         ) {
-            if (webSocket !== this@GeminiLiveClient.webSocket) return
-            val wasSetup = setupComplete
-            setupComplete = false
-            setupTimeoutJob?.cancel()
-            stopMic()
-            audioRouter?.stop()
-            if (!wasSetup && trySpeechConfigFallback()) return
-            transition(ConnectionEvent.TRANSPORT_FAILURE)
-            _errorMessage.value = LiveProtocol.friendlyError(
-                response?.code, t.message
-            )
-            scheduleReconnect()
+            synchronized(lifecycleLock) {
+                if (!isCurrent(webSocket, generation)) return
+                val wasSetup = setupComplete
+                clearSocketLocked()
+                logEvent("ws_failure",
+                    "http=${response?.code} setupComplete=$wasSetup " +
+                        "error=${t.javaClass.simpleName}")
+                // Bare-setup fallback only for a real HTTP setup
+                // rejection. A plain transport drop (no response)
+                // goes straight to backoff instead of burning an
+                // immediate extra socket on a dead network.
+                if (!wasSetup && response != null &&
+                    trySpeechConfigFallbackLocked()
+                ) return
+                transition(ConnectionEvent.TRANSPORT_FAILURE)
+                _errorMessage.value = LiveProtocol.friendlyError(
+                    response?.code, t.message
+                )
+                scheduleReconnectLocked()
+            }
         }
 
         override fun onClosing(
@@ -683,48 +1238,89 @@ class GeminiLiveClient(
             reason: String
         ) {
             // Acknowledge so onClosed fires promptly with the code.
-            runCatching { webSocket.close(code, reason) }
+            closeQuietly(webSocket, code, reason)
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (webSocket !== this@GeminiLiveClient.webSocket) return
-            val wasSetup = setupComplete
-            setupComplete = false
-            setupTimeoutJob?.cancel()
-            stopMic()
-            audioRouter?.stop()
-            if (code == 1000) {
-                if (_connectionState.value == ConnectionState.CONNECTED ||
-                    _connectionState.value == ConnectionState.CONNECTING
-                ) {
+            synchronized(lifecycleLock) {
+                if (!isCurrent(webSocket, generation)) return
+                val wasSetup = setupComplete
+                clearSocketLocked()
+                logEvent("ws_closed",
+                    "code=$code setupComplete=$wasSetup " +
+                        "userWantsSession=$userWantsSession")
+                if (code == 1000 && !userWantsSession) {
                     transition(ConnectionEvent.DISCONNECT_REQUESTED)
+                    return
                 }
-                return
+                // Setup rejected (e.g. invalid voice/thinking
+                // level): one fallback retry without the optional
+                // speech and thinking configs before surfacing
+                // the exact error.
+                if (!wasSetup && (code == 1007 || code == 1008) &&
+                    trySpeechConfigFallbackLocked()
+                ) return
+                if (code == 1000) {
+                    // Server ended a wanted session (e.g. session
+                    // limit): auto-reconnect with backoff instead
+                    // of stranding the user on Disconnected.
+                    transition(ConnectionEvent.SOCKET_CLOSED)
+                    _errorMessage.value =
+                        "Session band ho gaya. Nova khud dobara " +
+                            "connect kar raha hai."
+                    scheduleReconnectLocked()
+                    return
+                }
+                transition(ConnectionEvent.SOCKET_CLOSED)
+                _errorMessage.value =
+                    LiveProtocol.closeErrorMessage(code, reason)
+                scheduleReconnectLocked()
             }
-            // Setup rejected (e.g. invalid voice/thinking level):
-            // one fallback retry without the optional speech and
-            // thinking configs before surfacing the exact error.
-            if (!wasSetup && (code == 1007 || code == 1008) &&
-                trySpeechConfigFallback()
-            ) return
-            transition(ConnectionEvent.SOCKET_CLOSED)
-            _errorMessage.value =
-                LiveProtocol.closeErrorMessage(code, reason)
-            scheduleReconnect()
         }
 
-        /** Returns true if a bare-setup retry was started. */
-        private fun trySpeechConfigFallback(): Boolean {
-            if (!includeSpeechConfig || speechConfigFallbackTried) {
+        /** Caller holds [lifecycleLock]; detaches this socket. */
+        private fun clearSocketLocked() {
+            setupComplete = false
+            setupTimeoutJob?.cancel()
+            setupTimeoutJob = null
+            idleJob?.cancel()
+            idleJob = null
+            this@GeminiLiveClient.webSocket = null
+            stopMicLocked()
+            stopRouterLogged()
+        }
+
+        /** Setup send/build failure: ERROR + backoff reconnect. */
+        private fun handleTransportFailure(
+            socket: WebSocket,
+            message: String
+        ) {
+            synchronized(lifecycleLock) {
+                if (!isCurrent(socket, generation)) return
+                clearSocketLocked()
+                transition(ConnectionEvent.TRANSPORT_FAILURE)
+                _errorMessage.value = message
+                scheduleReconnectLocked()
+            }
+        }
+
+        /**
+         * Returns true if a bare-setup retry was started.
+         * Caller holds [lifecycleLock] and has detached the old
+         * socket. Never resurrects a session the user ended.
+         */
+        private fun trySpeechConfigFallbackLocked(): Boolean {
+            if (!includeSpeechConfig || speechConfigFallbackTried ||
+                !userWantsSession
+            ) {
                 return false
             }
             speechConfigFallbackTried = true
-            this@GeminiLiveClient.webSocket = null
-            openSocket(
+            logEvent("speech_config_fallback")
+            return openSocketLocked(
                 includeSpeechConfig = false,
                 includeThinkingConfig = false
             )
-            return true
         }
     }
 
@@ -734,44 +1330,99 @@ class GeminiLiveClient(
      * it the moment a network returns). Stale pre-drop TTS audio is
      * flushed before every attempt so Nova never replays garbled
      * speech. Manual disconnect cancels everything.
+     *
+     * v1.5.18: caller holds [lifecycleLock]; each schedule takes a
+     * token so a superseded job can never open a second socket
+     * over a session the user already reconnected manually, the
+     * offline branch cancels any pending job, and exhaustion
+     * leaves the session in ERROR where a network return (or
+     * Retry / typed text / wake) starts a fresh capped cycle.
      */
-    private fun scheduleReconnect(immediate: Boolean = false) {
+    private fun scheduleReconnectLocked(immediate: Boolean = false) {
         if (!userWantsSession || lastApiKey.isNullOrBlank()) return
+        if (_connectionState.value == ConnectionState.CONNECTED ||
+            _connectionState.value == ConnectionState.CONNECTING
+        ) {
+            return
+        }
         if (!BackoffPolicy.canRetry(reconnectAttempts)) {
+            logEvent("reconnect_exhausted",
+                "attempts=$reconnectAttempts")
             _errorMessage.value =
                 "Connection baar-baar toot raha hai. Internet " +
                     "check karke Retry dabao."
             return
         }
-        val online = networkMonitor?.isOnline() ?: true
+        val online = try {
+            networkMonitor?.isOnline() ?: true
+        } catch (error: Exception) {
+            logEvent("network_check_failed",
+                "error=${error.javaClass.simpleName}")
+            true
+        }
         if (!online && !immediate) {
             // Pause offline: zero radio/battery burn, attempts kept.
+            cancelReconnectLocked()
             awaitingNetwork = true
-            networkMonitor?.start()
+            try {
+                networkMonitor?.start()
+            } catch (error: Exception) {
+                logEvent("network_monitor_start_failed",
+                    "error=${error.javaClass.simpleName}")
+            }
             _errorMessage.value =
                 "Internet gaya hai. Wapas aate hi Nova khud " +
                     "connect ho jayega."
             return
         }
-        reconnectJob?.cancel()
         val attempt = reconnectAttempts + 1
         val jitter = (kotlin.random.Random.nextDouble() * 2.0) - 1.0
         val delayMs = if (immediate) {
             0L
         } else {
-            BackoffPolicy.delayMs(attempt, jitter) ?: return
+            BackoffPolicy.delayMs(attempt, jitter) ?: run {
+                logEvent("reconnect_no_delay", "attempt=$attempt")
+                return
+            }
         }
+        val token = reconnectToken.incrementAndGet()
+        reconnectJob?.cancel()
+        logEvent("reconnect_scheduled",
+            "attempt=$attempt delayMs=$delayMs")
         reconnectJob = scope.launch(Dispatchers.Default) {
             if (delayMs > 0) delay(delayMs)
-            if (!userWantsSession) return@launch
-            if (networkMonitor?.isOnline() == false) {
-                awaitingNetwork = true
-                return@launch
+            synchronized(lifecycleLock) {
+                if (token != reconnectToken.get() ||
+                    !userWantsSession
+                ) {
+                    return@synchronized
+                }
+                if (_connectionState.value ==
+                    ConnectionState.CONNECTED ||
+                    _connectionState.value ==
+                    ConnectionState.CONNECTING
+                ) {
+                    return@synchronized
+                }
+                val stillOnline = try {
+                    networkMonitor?.isOnline() ?: true
+                } catch (error: Exception) {
+                    logEvent("network_check_failed",
+                        "error=${error.javaClass.simpleName}")
+                    true
+                }
+                if (!stillOnline) {
+                    awaitingNetwork = true
+                    _errorMessage.value =
+                        "Internet gaya hai. Wapas aate hi Nova " +
+                            "khud connect ho jayega."
+                    return@synchronized
+                }
+                reconnectAttempts = attempt
+                audioEngine.flushPlayback() // discard stale PCM
+                speechConfigFallbackTried = false
+                openSocketLocked(includeSpeechConfig = true)
             }
-            reconnectAttempts = attempt
-            audioEngine.flushPlayback() // discard stale PCM
-            speechConfigFallbackTried = false
-            openSocket(includeSpeechConfig = true)
         }
     }
 
@@ -783,10 +1434,8 @@ class GeminiLiveClient(
     fun appendLocalExchange(userText: String, reply: String) {
         finalizePartial(ChatRole.USER)
         finalizePartial(ChatRole.SHADOW)
-        _messages.update { list ->
-            list + ChatMessage(role = ChatRole.USER, text = userText) +
-                ChatMessage(role = ChatRole.SHADOW, text = reply)
-        }
+        appendMessage(ChatMessage(role = ChatRole.USER, text = userText))
+        appendMessage(ChatMessage(role = ChatRole.SHADOW, text = reply))
         touchActivity()
     }
 
@@ -808,36 +1457,121 @@ class GeminiLiveClient(
         val startedAt = System.currentTimeMillis()
         val result = withTimeoutOrNull(SETUP_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
-                val request = Request.Builder()
-                    .url("$ENDPOINT?key=${apiKey.trim()}")
-                    .build()
-                lateinit var socket: WebSocket
-                socket = httpClient.newWebSocket(
-                    request,
-                    object : WebSocketListener() {
-                        override fun onOpen(
-                            webSocket: WebSocket,
-                            response: Response
-                        ) {
-                            webSocket.send(
-                                LiveProtocol.buildSetupJson(
-                                    model,
-                                    LiveProtocol.sanitizeVoice(voiceName)
+                // Exactly one terminal result wins; every path
+                // closes the test socket (v1.5.18: a server error
+                // or a normal close before setupComplete used to
+                // hang until timeout, and resume raced it).
+                val resumed = AtomicBoolean(false)
+                val socketRef = AtomicReference<WebSocket?>(null)
+                fun finish(outcome: Result<String>) {
+                    if (!resumed.compareAndSet(false, true)) return
+                    socketRef.get()?.let { socket ->
+                        closeQuietly(socket, 1000, "test done")
+                    }
+                    if (cont.isActive) cont.resume(outcome)
+                }
+                val request = try {
+                    Request.Builder()
+                        .url("$ENDPOINT?key=${apiKey.trim()}")
+                        .build()
+                } catch (error: Exception) {
+                    logEvent("test_connection_request_failed",
+                        "error=${error.javaClass.simpleName}")
+                    finish(
+                        Result.failure(
+                            IllegalStateException(
+                                LiveProtocol.friendlyError(
+                                    null, error.message
                                 )
                             )
-                        }
-
-                        private fun onText(text: String) {
-                            val events =
-                                LiveProtocol.parseServerMessage(text)
-                            if (events.contains(
-                                    ServerEvent.SetupComplete
-                                )
+                        )
+                    )
+                    return@suspendCancellableCoroutine
+                }
+                val socket = try {
+                    httpClient.newWebSocket(
+                        request,
+                        object : WebSocketListener() {
+                            override fun onOpen(
+                                webSocket: WebSocket,
+                                response: Response
                             ) {
-                                val ms = System.currentTimeMillis() -
-                                    startedAt
-                                if (cont.isActive) {
-                                    cont.resume(
+                                val setup = try {
+                                    LiveProtocol.buildSetupJson(
+                                        model,
+                                        LiveProtocol.sanitizeVoice(
+                                            voiceName
+                                        )
+                                    )
+                                } catch (error: Exception) {
+                                    logEvent(
+                                        "test_setup_build_failed",
+                                        "error=" +
+                                            error.javaClass.simpleName
+                                    )
+                                    finish(
+                                        Result.failure(
+                                            IllegalStateException(
+                                                LiveProtocol
+                                                    .friendlyError(
+                                                        null,
+                                                        error.message
+                                                    )
+                                            )
+                                        )
+                                    )
+                                    return
+                                }
+                                if (!sendChecked(
+                                        webSocket, setup, "test_setup"
+                                    )
+                                ) {
+                                    finish(
+                                        Result.failure(
+                                            IllegalStateException(
+                                                "Connection setup " +
+                                                    "bhej nahi paya."
+                                            )
+                                        )
+                                    )
+                                }
+                            }
+
+                            private fun onText(text: String) {
+                                val events = try {
+                                    LiveProtocol.parseServerMessage(
+                                        text
+                                    )
+                                } catch (error: Exception) {
+                                    logEvent(
+                                        "test_message_parse_failed",
+                                        "error=" +
+                                            error.javaClass.simpleName
+                                    )
+                                    return
+                                }
+                                val serverError = events
+                                    .filterIsInstance<
+                                        ServerEvent.ServerError>()
+                                    .firstOrNull()
+                                if (serverError != null) {
+                                    finish(
+                                        Result.failure(
+                                            IllegalStateException(
+                                                serverError.message
+                                            )
+                                        )
+                                    )
+                                    return
+                                }
+                                if (events.contains(
+                                        ServerEvent.SetupComplete
+                                    )
+                                ) {
+                                    val ms =
+                                        System.currentTimeMillis() -
+                                            startedAt
+                                    finish(
                                         Result.success(
                                             "Connected ✓ " +
                                                 "(setupComplete in " +
@@ -845,31 +1579,49 @@ class GeminiLiveClient(
                                         )
                                     )
                                 }
-                                socket.close(1000, "test done")
                             }
-                        }
 
-                        override fun onMessage(
-                            webSocket: WebSocket,
-                            text: String
-                        ) = onText(text)
+                            override fun onMessage(
+                                webSocket: WebSocket,
+                                text: String
+                            ) = onText(text)
 
-                        override fun onMessage(
-                            webSocket: WebSocket,
-                            bytes: ByteString
-                        ) = onText(
-                            LiveProtocol.decodeBinaryFrame(
-                                bytes.toByteArray()
-                            )
-                        )
+                            override fun onMessage(
+                                webSocket: WebSocket,
+                                bytes: ByteString
+                            ) {
+                                val text = try {
+                                    LiveProtocol.decodeBinaryFrame(
+                                        bytes.toByteArray()
+                                    )
+                                } catch (error: Exception) {
+                                    logEvent(
+                                        "test_binary_decode_failed",
+                                        "error=" +
+                                            error.javaClass.simpleName
+                                    )
+                                    return
+                                }
+                                onText(text)
+                            }
 
-                        override fun onClosed(
-                            webSocket: WebSocket,
-                            code: Int,
-                            reason: String
-                        ) {
-                            if (code != 1000 && cont.isActive) {
-                                cont.resume(
+                            override fun onClosing(
+                                webSocket: WebSocket,
+                                code: Int,
+                                reason: String
+                            ) {
+                                closeQuietly(webSocket, code, reason)
+                            }
+
+                            override fun onClosed(
+                                webSocket: WebSocket,
+                                code: Int,
+                                reason: String
+                            ) {
+                                // Any close before setupComplete is
+                                // the result, including a normal
+                                // 1000 (no timeout hang).
+                                finish(
                                     Result.failure(
                                         IllegalStateException(
                                             LiveProtocol
@@ -880,15 +1632,13 @@ class GeminiLiveClient(
                                     )
                                 )
                             }
-                        }
 
-                        override fun onFailure(
-                            webSocket: WebSocket,
-                            t: Throwable,
-                            response: Response?
-                        ) {
-                            if (cont.isActive) {
-                                cont.resume(
+                            override fun onFailure(
+                                webSocket: WebSocket,
+                                t: Throwable,
+                                response: Response?
+                            ) {
+                                finish(
                                     Result.failure(
                                         IllegalStateException(
                                             LiveProtocol.friendlyError(
@@ -899,12 +1649,40 @@ class GeminiLiveClient(
                                 )
                             }
                         }
-                    }
-                )
+                    )
+                } catch (error: Exception) {
+                    logEvent("test_connection_open_failed",
+                        "error=${error.javaClass.simpleName}")
+                    finish(
+                        Result.failure(
+                            IllegalStateException(
+                                LiveProtocol.friendlyError(
+                                    null, error.message
+                                )
+                            )
+                        )
+                    )
+                    return@suspendCancellableCoroutine
+                }
+                socketRef.set(socket)
+                // A callback may have finished before the socket
+                // reference landed; close it here in that case.
+                if (resumed.get()) {
+                    closeQuietly(socket, 1000, "test done")
+                }
                 cont.invokeOnCancellation {
-                    runCatching { socket.cancel() }
+                    resumed.set(true)
+                    try {
+                        socket.cancel()
+                    } catch (error: Exception) {
+                        logEvent("test_socket_cancel_failed",
+                            "error=${error.javaClass.simpleName}")
+                    }
                 }
             }
+        }
+        if (result == null) {
+            logEvent("test_connection_timeout")
         }
         return result ?: Result.failure(
             IllegalStateException(LiveProtocol.SETUP_TIMEOUT_MESSAGE)
@@ -912,6 +1690,10 @@ class GeminiLiveClient(
     }
 
     companion object {
+        private const val TAG = "NovaGeminiLive"
+        private const val MAX_MESSAGES = 200
+        private const val MAX_PENDING_TEXTS = 50
+        private const val MAX_TOOL_JOBS = 16
         private const val SETUP_TIMEOUT_MS = 10_000L
         private const val ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/" +
@@ -940,7 +1722,8 @@ class WakeAudioBuffer(
     private var heldChunks: List<ByteArray> = emptyList()
     private var queuedAtMs: Long = 0L
 
-    val pendingBytes: Int get() = heldChunks.sumOf { it.size }
+    val pendingBytes: Int
+        @Synchronized get() = heldChunks.sumOf { it.size }
 
     /** Buffers [pcmBytes] (trailing cap kept); returns bytes held. */
     @Synchronized
@@ -981,10 +1764,11 @@ class WakeAudioBuffer(
             pcmBytes: ByteArray,
             capBytes: Int = MAX_BYTES
         ): ByteArray {
+            val safeCap = capBytes.coerceAtLeast(0)
             var bytes = pcmBytes
-            if (bytes.size > capBytes) {
+            if (bytes.size > safeCap) {
                 bytes = bytes.copyOfRange(
-                    bytes.size - capBytes, bytes.size
+                    bytes.size - safeCap, bytes.size
                 )
             }
             if (bytes.size % 2 != 0) {

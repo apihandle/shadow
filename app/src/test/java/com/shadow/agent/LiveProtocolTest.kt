@@ -80,10 +80,15 @@ class LiveProtocolTest {
                 "extract_text_from_image",
                 "scan_qr_code", "set_nova_language",
                 "set_study_dnd", "pomodoro_timer",
-                "get_focus_stats"
+                "get_focus_stats",
+                // v1.5.18 PART4 additions (46 -> 53).
+                "global_action", "element_action", "gesture",
+                "device_control", "toggle_connectivity",
+                "prepare_email", "create_calendar_event"
             ),
             names
         )
+        assertEquals(53, names.size)
     }
 
     @Test

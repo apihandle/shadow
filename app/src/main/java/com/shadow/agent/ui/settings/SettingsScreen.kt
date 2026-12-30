@@ -1019,12 +1019,12 @@ fun SettingsScreen(
                 )
                 Text(
                     "Sensitivity threshold: " +
-                        String.format("%.2f", prefs?.wakeThreshold ?: 0.72f) +
-                        " (kam = zyada sensitive)",
+                        String.format("%.2f", prefs?.wakeThreshold ?: 0.80f) +
+                        " (kam = zyada sensitive; trigger ke liye 2 lagatar hit)",
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Slider(
-                    value = prefs?.wakeThreshold ?: 0.72f,
+                    value = prefs?.wakeThreshold ?: 0.80f,
                     onValueChange = { v ->
                         wakeTestEngine.value?.threshold = v
                         scope.launch {
@@ -1032,7 +1032,7 @@ fun SettingsScreen(
                                 .setWakeThreshold(v)
                         }
                     },
-                    valueRange = 0.50f..0.95f
+                    valueRange = 0.55f..0.95f
                 )
                 Text(
                     "Mic RMS: " + String.format("%.3f", wakeTestRms),
@@ -1184,7 +1184,7 @@ fun SettingsScreen(
                                     "Wake word suna gaya!"
                             }
                         engine.threshold =
-                            prefs?.wakeThreshold ?: 0.72f
+                            prefs?.wakeThreshold ?: 0.80f
                         wakeTestEngine.value = engine
                         val result = engine.start(
                             listeningModeOn = true,

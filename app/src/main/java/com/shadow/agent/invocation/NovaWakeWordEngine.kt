@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import androidx.core.content.ContextCompat
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
@@ -30,15 +31,19 @@ import android.util.Log
 /**
  * "Hey Nova" on-device wake-word engine.
  *
- * Signal flow (Wake Word v2, v1.5.17): AudioRecord 16 kHz mono
- * PCM16 -> 100 ms frames (1,600-sample step) -> 4-frame energy
- * gate with an adaptive noise floor (short spikes are flushed
- * and never reach inference) -> 1.5 s sliding window (24,000
- * samples, RAM-only ring buffer) -> 40-bin log-mel spectrogram
- * (frame 640, hop 320, FFT 1024, Hann window) -> DS-CNN .tflite
- * classifier (0 = background, 1 = hey_nova) -> one strong hit
- * >= 0.88 OR 2 consecutive hits >= threshold (default 0.72),
- * plus 2.5 s cooldown -> [onWake] with the trailing <= 3 s of
+ * Signal flow (Wake Word v2, v1.5.18): AudioRecord 16 kHz mono
+ * PCM16 (hardware AcousticEchoCanceler attached to the record
+ * session when the OEM offers it) -> 100 ms frames (1,600-sample
+ * step) -> 4-frame energy gate with a smoothly adapting noise
+ * floor (short spikes are flushed and never reach inference;
+ * constant fan/TV is learned as floor and cannot hold the gate
+ * open) -> 1.5 s sliding window (24,000 samples, RAM-only ring
+ * buffer) -> 40-bin log-mel spectrogram (frame 640, hop 320,
+ * FFT 1024, Hann window) -> DS-CNN .tflite classifier
+ * (0 = background, 1 = hey_nova) -> 2 consecutive hits
+ * >= threshold (default 0.80; NO single-hit trigger at any
+ * confidence), plus 3.5 s cooldown -> [onWake] with the
+ * trailing <= 3 s of
  * RAM-only PCM (see [PcmRingBuffer]) so a one-breath command
  * ("Hey Nova, kal alarm lagao") spoken during detection lag is
  * handed to Gemini Live instead of being lost. Haptic + chime
@@ -77,19 +82,26 @@ object WakeWordConstants {
     const val MEL_LOWER_HZ = 80.0
     const val MEL_UPPER_HZ = 7600.0
     const val LOG_EPSILON = 1e-6
-    const val THRESHOLD = 0.72f
-    /** One hit at/above this triggers immediately. */
-    const val STRONG_HIT_THRESHOLD = 0.88f
+    /** Default sensitivity (v1.5.18: was 0.72). */
+    const val THRESHOLD = 0.80f
     /** Consecutive above-gate frames before any inference. */
     const val ENERGY_GATE_FRAMES = 4
     /** Below-gate frames tolerated before an open gate closes. */
     const val ENERGY_GATE_HANGOVER_FRAMES = 8
     /** 3 s of 16 kHz PCM16 kept in RAM for the wake handoff. */
     const val PCM_RING_SAMPLES = 3 * SAMPLE_RATE
+    /** Always at least 2: a single hit never triggers. */
     const val CONSECUTIVE_HITS = 2
-    const val COOLDOWN_MS = 2500L
+    /** Post-trigger cooldown (v1.5.18: was 2.5 s). */
+    const val COOLDOWN_MS = 3500L
+    /**
+     * Hard-pause tail after Nova stops speaking, so the echo /
+     * reverb of her own voice cannot re-trigger the wake word.
+     */
+    const val ECHO_COOLDOWN_MS = 1200L
     const val RMS_GATE_THRESHOLD = 0.008
-    const val MIN_THRESHOLD = 0.50f
+    /** Settings slider range (v1.5.18: was 0.50-0.95). */
+    const val MIN_THRESHOLD = 0.55f
     const val MAX_THRESHOLD = 0.95f
     fun clampThreshold(v: Float): Float =
         v.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
@@ -188,13 +200,23 @@ data class WakeWordConfig(
                 melLowerHz = num("mel_lower_hz") ?: d.melLowerHz,
                 melUpperHz = num("mel_upper_hz") ?: d.melUpperHz,
                 logEpsilon = num("log_epsilon") ?: d.logEpsilon,
+                // v1.5.18 policy floor: a stale bundled config
+                // (threshold 0.72 / cooldown 2.5 s / 1 hit) must
+                // never weaken the trigger. Config may only make
+                // it stricter; the user's slider preference is
+                // applied over this by the service / test meter.
                 threshold = num("threshold")?.toFloat()
                     ?.let { WakeWordConstants.clampThreshold(it) }
+                    ?.takeIf { it >= WakeWordConstants.THRESHOLD }
                     ?: d.threshold,
                 consecutiveHits = num("consecutive_hits")?.toInt()
-                    ?: d.consecutiveHits,
+                    ?.coerceAtLeast(
+                        WakeWordConstants.CONSECUTIVE_HITS
+                    ) ?: d.consecutiveHits,
                 cooldownMs = num("cooldown_seconds")
-                    ?.let { (it * 1000).toLong() } ?: d.cooldownMs,
+                    ?.let { (it * 1000).toLong() }
+                    ?.coerceAtLeast(WakeWordConstants.COOLDOWN_MS)
+                    ?: d.cooldownMs,
                 rmsGateThreshold = num("rms_gate_threshold")
                     ?: d.rmsGateThreshold
             )
@@ -236,11 +258,17 @@ object RmsGate {
  * frames are tolerated before closing, so the natural pause
  * between "Hey" and "Nova" does not close the gate mid-phrase.
  *
- * The noise floor adapts asymmetrically: it falls quickly
- * toward quieter frames, rises slowly toward steady room
- * noise (fan/TV), and barely moves during loud speech, so it
- * tracks the room without learning the user's voice as noise.
- * It is capped so the gate threshold can never rise above
+ * The noise floor adapts asymmetrically and smoothly (EMA, no
+ * jumps): it falls quickly toward quieter frames, rises toward
+ * steady room noise (fan/TV), and barely moves during varying
+ * loud speech, so it tracks the room without learning the
+ * user's voice as noise. Constant-level sound is the tell: a
+ * frame RMS within [STEADY_TOLERANCE] of the previous frame for
+ * [STEADY_FRAMES] frames in a row (1.5 s) is a fan/TV/music
+ * bed, not a wake phrase, so the floor then rises toward it
+ * fast enough that the gate closes and stays closed — constant
+ * noise never holds the gate (and inference) open. It is
+ * capped so the gate threshold can never rise above
  * [MAX_NOISE_FLOOR] x [floorFactor]. [noteBackground] lets the
  * engine speed adaptation up when inference itself says the
  * open-gate audio is background (confidence near zero).
@@ -271,13 +299,44 @@ class EnergyGate(
     var framesAbove: Int = 0
         private set
     private var belowRun = 0
+    /** Consecutive near-identical-RMS frames (constant noise). */
+    private var steadyRun = 0
+    private var prevRms = -1.0
 
     fun gateThreshold(): Double =
         max(minGateRms, noiseFloor * floorFactor)
 
     /** Feed one frame RMS; returns the gate state after it. */
     fun feed(rms: Double): State {
+        // Constant-level detector: speech RMS jumps around
+        // frame to frame; a fan/TV bed barely moves.
+        steadyRun = if (prevRms > 0.0 && rms > 0.0 &&
+            kotlin.math.abs(rms - prevRms) <=
+            STEADY_TOLERANCE * max(rms, prevRms)
+        ) {
+            steadyRun + 1
+        } else {
+            0
+        }
+        prevRms = rms
         val threshold = gateThreshold()
+        if (steadyRun >= STEADY_FRAMES && rms >= threshold) {
+            // Constant-level bed (fan/TV/music) for 1.5 s+:
+            // force the gate closed even when the level is
+            // above the capped floor threshold, so constant
+            // noise never holds inference open. A real wake
+            // phrase varies frame to frame and resets the
+            // steady run; speech over the bed changes the
+            // level and re-opens the gate normally.
+            isOpen = false
+            framesAbove = 0
+            belowRun = 0
+            adapt(rms, threshold)
+            return State(
+                isOpen, framesAbove, requiredFrames,
+                rms, noiseFloor, gateThreshold()
+            )
+        }
         if (rms >= threshold) {
             framesAbove = min(requiredFrames, framesAbove + 1)
             belowRun = 0
@@ -310,7 +369,12 @@ class EnergyGate(
      */
     fun noteBackground(rms: Double) {
         if (rms > noiseFloor) {
-            noiseFloor = (0.99 * noiseFloor + 0.01 * rms)
+            // v1.5.18: 0.97/0.03 (was 0.99/0.01) — inference
+            // already judged this background, so steady TV /
+            // fan closes the gate in seconds, not a minute.
+            // The MAX cap still protects a following quiet
+            // wake phrase, and the floor decays fast in quiet.
+            noiseFloor = (0.97 * noiseFloor + 0.03 * rms)
                 .coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
         }
     }
@@ -318,23 +382,42 @@ class EnergyGate(
     private fun adapt(rms: Double, threshold: Double) {
         noiseFloor = when {
             rms < noiseFloor -> 0.80 * noiseFloor + 0.20 * rms
+            // Constant-level bed at/above the gate for 1.5 s+:
+            // learn it as floor so the gate closes and constant
+            // fan/TV never holds inference open.
+            steadyRun >= STEADY_FRAMES && rms >= threshold ->
+                0.95 * noiseFloor + 0.05 * rms
             rms < threshold -> 0.95 * noiseFloor + 0.05 * rms
-            // Loud frame (speech or spike): barely move.
+            // Loud, varying frame (speech or spike): barely move.
             else -> 0.998 * noiseFloor + 0.002 * rms
         }.coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
     }
 
-    fun reset() {
-        noiseFloor = INITIAL_NOISE_FLOOR
+    /**
+     * Close the gate without forgetting the learned room floor
+     * (hard-pause: live session / Nova speaking / overlay).
+     */
+    fun closeGate() {
         isOpen = false
         framesAbove = 0
         belowRun = 0
+        steadyRun = 0
+        prevRms = -1.0
+    }
+
+    fun reset() {
+        noiseFloor = INITIAL_NOISE_FLOOR
+        closeGate()
     }
 
     companion object {
         const val INITIAL_NOISE_FLOOR = 0.002
         const val MIN_NOISE_FLOOR = 0.0003
         const val MAX_NOISE_FLOOR = 0.010
+        /** RMS within 12% of previous frame counts as steady. */
+        const val STEADY_TOLERANCE = 0.12
+        /** 15 x 100 ms = 1.5 s of constant level = noise bed. */
+        const val STEADY_FRAMES = 15
     }
 }
 
@@ -484,33 +567,36 @@ class WakeRingBuffer(private val capacity: Int) {
 
 /**
  * 2-consecutive-hits + cooldown decision, pure and testable.
- * A sub-threshold score resets the run; after a trigger, hits
- * are ignored until the cooldown expires.
+ * v1.5.18: there is NO single-hit trigger — even 0.99 needs a
+ * second consecutive hit >= [threshold] (default 0.80). A
+ * sub-threshold score resets the run; after a trigger, hits
+ * are ignored for the 3.5 s cooldown.
  */
 class WakeHitTracker(
-    @Volatile var threshold: Float = WakeWordConstants.THRESHOLD,
-    private val requiredHits: Int =
-        WakeWordConstants.CONSECUTIVE_HITS,
+    threshold: Float = WakeWordConstants.THRESHOLD,
+    requiredHits: Int = WakeWordConstants.CONSECUTIVE_HITS,
     private val cooldownMs: Long = WakeWordConstants.COOLDOWN_MS
 ) {
+    @Volatile var threshold: Float =
+        WakeWordConstants.clampThreshold(threshold)
+        set(value) {
+            field = WakeWordConstants.clampThreshold(value)
+        }
+    /** Never below 2, whatever a stale config asked for. */
+    private val requiredHits: Int = requiredHits.coerceAtLeast(
+        WakeWordConstants.CONSECUTIVE_HITS
+    )
     private var run = 0
     private var cooldownUntilMs = Long.MIN_VALUE
 
     /** Current consecutive-hit run (trigger badge/diagnostics). */
     val consecutiveRun: Int get() = run
 
-    /** Returns true exactly on the triggering hit. */
+    /** Returns true exactly on the triggering (2nd+) hit. */
     fun feed(confidence: Float, nowMs: Long): Boolean {
         if (nowMs < cooldownUntilMs) {
             run = 0
             return false
-        }
-        if (confidence >=
-            WakeWordConstants.STRONG_HIT_THRESHOLD
-        ) {
-            run = 0
-            cooldownUntilMs = nowMs + cooldownMs
-            return true
         }
         if (confidence >= threshold) {
             run++
@@ -525,10 +611,84 @@ class WakeHitTracker(
         return false
     }
 
+    /** Break the run (gate closed / hard-pause), keep cooldown. */
+    fun resetRun() {
+        run = 0
+    }
+
     fun reset() {
         run = 0
         cooldownUntilMs = Long.MIN_VALUE
     }
+}
+
+/**
+ * Hard-pause decision (v1.5.18), pure and unit-tested. The
+ * wake engine must not listen — and must never trigger — while
+ * a Gemini Live session is active, while Nova herself is
+ * speaking (Live playback or offline TTS), during the 1200 ms
+ * echo tail after she stops, or while an external overlay
+ * (confirmation sheet / cursor / Stop pill) is visible. The
+ * service hard-stops the engine (mic released) on any reason
+ * other than [Reason.NONE]; the engine also checks this per
+ * frame as a race guard before inference/trigger.
+ */
+object WakePauseLogic {
+    enum class Reason {
+        NONE, LIVE_SESSION, SPEAKING, ECHO_COOLDOWN,
+        OVERLAY_VISIBLE
+    }
+
+    fun reason(
+        sessionActive: Boolean,
+        speaking: Boolean,
+        overlayVisible: Boolean,
+        nowMs: Long,
+        speechEndedAtMs: Long?
+    ): Reason = when {
+        speaking -> Reason.SPEAKING
+        speechEndedAtMs != null &&
+            nowMs - speechEndedAtMs in
+            0 until WakeWordConstants.ECHO_COOLDOWN_MS ->
+            Reason.ECHO_COOLDOWN
+        sessionActive -> Reason.LIVE_SESSION
+        overlayVisible -> Reason.OVERLAY_VISIBLE
+        else -> Reason.NONE
+    }
+
+    fun isPaused(
+        sessionActive: Boolean,
+        speaking: Boolean,
+        overlayVisible: Boolean,
+        nowMs: Long,
+        speechEndedAtMs: Long?
+    ): Boolean = reason(
+        sessionActive, speaking, overlayVisible,
+        nowMs, speechEndedAtMs
+    ) != Reason.NONE
+
+    /** Honest Settings/Home status line for a pause reason. */
+    fun statusText(reason: Reason): String = when (reason) {
+        Reason.NONE -> "Listening"
+        Reason.LIVE_SESSION ->
+            "Live session chal raha hai — wake word pause hai"
+        Reason.SPEAKING ->
+            "Nova bol rahi hai — wake word pause hai"
+        Reason.ECHO_COOLDOWN ->
+            "Nova ki awaaz ke baad echo cooldown — wake word pause hai"
+        Reason.OVERLAY_VISIBLE ->
+            "Overlay dikh raha hai — wake word pause hai"
+    }
+}
+
+/** Pure AEC attach decision for the wake mic session. */
+object WakeAecLogic {
+    fun shouldAttach(
+        userEnabled: Boolean,
+        echoCancelerAvailable: Boolean,
+        audioSessionId: Int
+    ): Boolean = userEnabled && echoCancelerAvailable &&
+        audioSessionId > 0
 }
 
 /**
@@ -725,6 +885,16 @@ class NovaWakeWordEngine(
     private val config: WakeWordConfig = WakeWordConfig.load(context),
     private val onLevel: ((WakeLevel) -> Unit)? = null,
     /**
+     * Race guard (v1.5.18): consulted every frame before
+     * inference. The service hard-stops this engine when
+     * [WakePauseLogic] says pause; this check covers the
+     * window before that stop lands, so Nova's own voice /
+     * a live session / an overlay can never trigger a wake.
+     * Null in the Settings test meter (badge only, no action).
+     */
+    private val externalPauseCheck:
+        (() -> WakePauseLogic.Reason)? = null,
+    /**
      * Fired once on detection, after the mic is released,
      * with the trailing <= 3 s of RAM-only PCM16 (wake phrase
      * plus any one-breath command already spoken). The owner
@@ -746,6 +916,15 @@ class NovaWakeWordEngine(
             hitTracker.threshold =
                 WakeWordConstants.clampThreshold(value)
         }
+    /**
+     * Hardware AEC on the wake mic session (v1.5.18), gated by
+     * the user's existing audio-preprocessing preference and
+     * OEM availability. Applied on the next [start].
+     */
+    @Volatile var echoCancelerEnabled: Boolean = true
+    /** True while an AEC handle is actually attached. */
+    @Volatile var echoCancelerAttached: Boolean = false
+        private set
     enum class StartResult {
         STARTED,
         ALREADY_RUNNING,
@@ -762,6 +941,7 @@ class NovaWakeWordEngine(
 
     private var interpreter: Interpreter? = null
     private var audioRecord: AudioRecord? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
     private var worker: Thread? = null
     private val extractor = LogMelExtractor(config)
     private val hitTracker = WakeHitTracker(
@@ -814,6 +994,7 @@ class NovaWakeWordEngine(
         }
         interpreter = model
         audioRecord = record
+        attachEchoCanceler(record)
         hitTracker.reset()
         val started = runCatching {
             record.startRecording()
@@ -824,6 +1005,7 @@ class NovaWakeWordEngine(
         }.getOrDefault(false)
         if (!started) {
             Log.e(TAG, "startRecording failed: $lastFailureDetail")
+            releaseEchoCanceler()
             runCatching { record.release() }
             runCatching { model.close() }
             interpreter = null; audioRecord = null
@@ -845,6 +1027,7 @@ class NovaWakeWordEngine(
     @Synchronized
     fun stop() {
         isRunning = false
+        releaseEchoCanceler()
         val record = audioRecord
         audioRecord = null
         runCatching { record?.stop() }
@@ -861,6 +1044,46 @@ class NovaWakeWordEngine(
 
     /** Same as [stop]; call from the owner's teardown. */
     fun destroy() = stop()
+
+    /**
+     * Attach hardware AEC to this AudioRecord session when the
+     * user left audio preprocessing on and the OEM HAL offers
+     * it, so Nova's speaker output is cancelled from the wake
+     * mic path. Any failure is a graceful no-op: capture
+     * continues on the plain mic, availability never faked.
+     */
+    private fun attachEchoCanceler(record: AudioRecord) {
+        releaseEchoCanceler()
+        val available = runCatching {
+            AcousticEchoCanceler.isAvailable()
+        }.getOrDefault(false)
+        if (!WakeAecLogic.shouldAttach(
+                echoCancelerEnabled, available,
+                record.audioSessionId
+            )
+        ) {
+            Log.i(TAG, "wake AEC not attached " +
+                "(enabled=$echoCancelerEnabled " +
+                "available=$available)")
+            return
+        }
+        echoCanceler = runCatching {
+            AcousticEchoCanceler.create(record.audioSessionId)
+                ?.also { it.enabled = true }
+        }.onFailure {
+            Log.w(TAG, "wake AEC create failed", it)
+        }.getOrNull()
+        echoCancelerAttached = echoCanceler != null
+        Log.i(TAG, "wake AEC attached=$echoCancelerAttached")
+    }
+
+    private fun releaseEchoCanceler() {
+        val fx = echoCanceler
+        echoCanceler = null
+        echoCancelerAttached = false
+        runCatching { fx?.enabled = false }
+        runCatching { fx?.release() }
+    }
 
     private fun captureLoop(record: AudioRecord, model: Interpreter) {
         val ring = WakeRingBuffer(config.windowSamples)
@@ -904,6 +1127,38 @@ class NovaWakeWordEngine(
                     filled += read
                 }
                 if (!isRunning || filled == 0) break
+                // Hard-pause race guard (v1.5.18): live session /
+                // Nova speaking / echo tail / overlay visible.
+                // No inference, no trigger, and the rings are
+                // flushed so her own voice never lingers in the
+                // analysis window or the one-breath handoff. The
+                // service also hard-stops the engine (mic off);
+                // this covers the frames before that lands.
+                val pauseReason = externalPauseCheck?.invoke()
+                    ?: WakePauseLogic.Reason.NONE
+                if (pauseReason != WakePauseLogic.Reason.NONE) {
+                    hitTracker.resetRun()
+                    gate.closeGate()
+                    ring.reset()
+                    pcmRing.clear()
+                    for (i in 0 until filled) {
+                        stepFloat[i] = step[i] / 32768f
+                    }
+                    val pausedFrame =
+                        if (filled == step.size) stepFloat
+                        else stepFloat.copyOf(filled)
+                    report(
+                        RmsGate.rms(pausedFrame).toFloat(), 0f,
+                        EnergyGate.State(
+                            open = false, framesAbove = 0,
+                            requiredFrames = gate.requiredFrames,
+                            rms = RmsGate.rms(pausedFrame),
+                            noiseFloor = gate.noiseFloor,
+                            gateThreshold = gate.gateThreshold()
+                        )
+                    )
+                    continue
+                }
                 // RAM-only trailing audio for the wake handoff;
                 // written for every frame, gate open or not, so
                 // a one-breath command is never clipped.
@@ -921,9 +1176,7 @@ class NovaWakeWordEngine(
                     // are flushed inside the gate; a closed gate
                     // also breaks any consecutive-hit run.
                     if (!gateState.open) {
-                        hitTracker.feed(
-                            0f, System.currentTimeMillis()
-                        )
+                        hitTracker.resetRun()
                     }
                     report(frameRms.toFloat(), 0f, gateState)
                     continue

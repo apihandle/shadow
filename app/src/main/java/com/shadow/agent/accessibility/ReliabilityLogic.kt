@@ -632,28 +632,46 @@ object ReliabilityLogic {
         "hotspot", "portable hotspot", "tethering", "wi-fi hotspot",
         "wifi hotspot"
     )
+    // v1.5.18 PART4: wifi / bluetooth / location QS tiles.
+    private val WIFI_LABELS = listOf("wi-fi", "wifi", "wlan")
+    private val BLUETOOTH_LABELS = listOf("bluetooth")
+    private val LOCATION_LABELS = listOf("location", "gps")
 
     /**
      * Finds the QS tile / settings switch for [kind]
-     * ("mobile_data" | "hotspot"). Prefers checkable switches,
-     * then exact labels, then contains. Wi-Fi tile never matches
-     * mobile data; the hotspot switch row beats its description.
+     * ("mobile_data" | "hotspot" | "wifi" | "bluetooth" |
+     * "location"). Prefers checkable switches, then exact labels,
+     * then contains. Wi-Fi tile never matches mobile data, the
+     * hotspot tile never matches wifi, and the hotspot switch
+     * row beats its description.
      */
     fun findTile(nodes: List<RawNode>, kind: String): RawNode? {
-        val labels = if (kind == "hotspot") {
-            HOTSPOT_LABELS
-        } else {
-            MOBILE_LABELS
+        val labels = when (kind) {
+            "hotspot" -> HOTSPOT_LABELS
+            "wifi" -> WIFI_LABELS
+            "bluetooth" -> BLUETOOTH_LABELS
+            "location" -> LOCATION_LABELS
+            else -> MOBILE_LABELS
         }
         val candidates = nodes.filter { node ->
             !node.occludedByKeyboard && node.isEnabled &&
                 (node.isClickable || node.isCheckable)
         }.filterNot { node ->
-            kind != "hotspot" && listOf(
-                node.text, node.contentDescription
-            ).any {
-                val l = it.lowercase().trim()
-                l == "wi-fi" || l == "wifi" || l == "wlan"
+            val fields = listOf(node.text, node.contentDescription)
+                .map { it.lowercase().trim() }
+            when (kind) {
+                // "Wi-Fi hotspot" contains wifi but is hotspot.
+                "wifi" -> fields.any {
+                    it.contains("hotspot") || it.contains("tether")
+                }
+                "mobile_data" -> fields.any {
+                    it == "wi-fi" || it == "wifi" || it == "wlan" ||
+                        it.contains("hotspot")
+                }
+                "bluetooth", "location" -> fields.any {
+                    it.contains("hotspot")
+                }
+                else -> false
             }
         }
         fun matches(node: RawNode, exact: Boolean): Boolean =
@@ -802,6 +820,13 @@ object ReliabilityLogic {
             )
             "battery" -> IntentSpec(
                 action = "android.settings.BATTERY_SAVER_SETTINGS"
+            )
+            "location", "gps" -> IntentSpec(
+                action =
+                    "android.settings.LOCATION_SOURCE_SETTINGS"
+            )
+            "nfc" -> IntentSpec(
+                action = "android.settings.NFC_SETTINGS"
             )
             else -> null
         }
@@ -1063,3 +1088,390 @@ class GestureSerializer {
 
     fun isLocked(): Boolean = mutex.isLocked
 }
+
+
+/**
+ * v1.5.18 PART2 verified-result contract (pure, JVM-tested).
+ *
+ * Every action tool result sent to the model is ONE JSON object:
+ * {status, activePackage, activeWindowTitle,
+ * verifiedScreenSnippet, errorReason, result, detail, decision,
+ * tool, screenChanged?, confirmationRequired?,
+ * permissionSettingsAction?}. [status] is exactly one of
+ * VERIFIED_SUCCESS / FAILED_NO_EFFECT / PERMISSION_MISSING /
+ * BLOCKED_BY_SAFETY_GATE. `result`/`detail` keep the legacy
+ * human text (snapshot bodies, contentChanged=, delta payloads)
+ * so existing model behaviour keeps working; the model must
+ * only claim success on VERIFIED_SUCCESS and only describe
+ * screen/web content from verifiedScreenSnippet / see_screen.
+ */
+object VerifiedContract {
+
+    const val VERIFIED_SUCCESS = "VERIFIED_SUCCESS"
+    const val FAILED_NO_EFFECT = "FAILED_NO_EFFECT"
+    const val PERMISSION_MISSING = "PERMISSION_MISSING"
+    const val BLOCKED_BY_SAFETY_GATE = "BLOCKED_BY_SAFETY_GATE"
+
+    val STATUSES = setOf(
+        VERIFIED_SUCCESS, FAILED_NO_EFFECT,
+        PERMISSION_MISSING, BLOCKED_BY_SAFETY_GATE
+    )
+
+    const val NO_EFFECT_REASON = "NO_EFFECT_SCREEN_UNCHANGED"
+    const val MAX_SNIPPET_CHARS = 300
+    const val MAX_TITLE_CHARS = 120
+
+    /**
+     * open_url normalization: bare host / www. host gets
+     * https://, http:// is upgraded to https://, every other
+     * scheme (javascript:, file:, intent:, data:, tel:...)
+     * and userinfo (https://user@host) is rejected, host must
+     * contain a dot. Scheme+host are lowercased; path, query
+     * and fragment are preserved verbatim. Null = do not open.
+     */
+    fun normalizeUrl(raw: String?): String? {
+        val value = raw?.trim().orEmpty()
+        if (value.isEmpty() || value.any { it.isWhitespace() }) {
+            return null
+        }
+        val lower = value.lowercase()
+        val withScheme = when {
+            lower.startsWith("https://") -> value
+            lower.startsWith("http://") ->
+                "https://" + value.substring(7)
+            // Any other explicit scheme is never opened.
+            Regex("^[a-z][a-z0-9+.-]*:").containsMatchIn(lower) ->
+                return null
+            else -> "https://$value"
+        }
+        val rest = withScheme.substring(8)
+        val hostPort = rest.substringBefore('/').substringBefore('?')
+            .substringBefore('#')
+        if (hostPort.isEmpty() || hostPort.contains('@')) return null
+        val host = hostPort.substringBefore(':')
+        if (!host.contains('.') || host.startsWith(".") ||
+            host.endsWith(".") || host.contains("..")
+        ) {
+            return null
+        }
+        val port = hostPort.substringAfter(':', "")
+        if (port.isNotEmpty() &&
+            (port.toIntOrNull() == null || port.toInt() !in 1..65535)
+        ) {
+            return null
+        }
+        return "https://" + host.lowercase() +
+            (if (port.isNotEmpty()) ":$port" else "") +
+            rest.substring(hostPort.length)
+    }
+
+    fun hostOf(url: String): String =
+        url.substringAfter("://").substringBefore('/')
+            .substringBefore('?').substringBefore(':').lowercase()
+
+    /**
+     * Hash verdict for tap/long-press/type/scroll-style tools:
+     * performed + hash changed = VERIFIED_SUCCESS, anything
+     * else = FAILED_NO_EFFECT (never claim an unchanged screen
+     * worked).
+     */
+    fun hashVerdict(
+        beforeHash: String?,
+        afterHash: String?,
+        performed: Boolean
+    ): String =
+        if (performed && beforeHash != null && afterHash != null &&
+            beforeHash != afterHash
+        ) {
+            VERIFIED_SUCCESS
+        } else {
+            FAILED_NO_EFFECT
+        }
+
+    /**
+     * Foreground verdict for open_app / open_url / intent
+     * fast-paths: the after package must be an expected
+     * target (or, with no expected set, a different non-blank
+     * package than before), a real snippet must have been
+     * read, and either the package or the content hash must
+     * have changed (already-foreground target with changed
+     * content still verifies; same package + same hash does
+     * not).
+     */
+    fun foregroundVerdict(
+        beforePackage: String,
+        afterPackage: String,
+        expectedPackages: Set<String>,
+        beforeHash: String?,
+        afterHash: String?,
+        snippet: String
+    ): String {
+        if (afterPackage.isBlank() || snippet.isBlank()) {
+            return FAILED_NO_EFFECT
+        }
+        val onTarget = if (expectedPackages.isNotEmpty()) {
+            afterPackage in expectedPackages
+        } else {
+            afterPackage != beforePackage
+        }
+        if (!onTarget) return FAILED_NO_EFFECT
+        val changed = afterPackage != beforePackage ||
+            (beforeHash != null && afterHash != null &&
+                beforeHash != afterHash)
+        return if (changed) VERIFIED_SUCCESS else FAILED_NO_EFFECT
+    }
+
+    /**
+     * Real on-screen text snippet from element labels (caller
+     * redacts secrets first). Sensitive screens (password /
+     * OTP / banking-UPI-payment) never contribute text.
+     */
+    fun snippetFrom(
+        labels: List<String>,
+        sensitive: Boolean
+    ): String {
+        if (sensitive) return "[redacted: sensitive screen]"
+        return labels.map { it.trim().replace(Regex("\\s+"), " ") }
+            .filter { it.length >= 2 }
+            .distinct()
+            .joinToString(" | ")
+            .take(MAX_SNIPPET_CHARS)
+    }
+
+    /** Window title: pane title, else first real label, else pkg. */
+    fun titleFrom(
+        paneTitles: List<String>,
+        labels: List<String>,
+        packageName: String
+    ): String =
+        (paneTitles.firstOrNull { it.isNotBlank() }
+            ?: labels.firstOrNull {
+                it.isNotBlank() && it.trim().length in 2..80
+            }?.trim()
+            ?: packageName).take(MAX_TITLE_CHARS)
+
+    /** The contract JSON sent to the model (see class doc). */
+    fun contractJson(
+        tool: String,
+        status: String,
+        activePackage: String,
+        activeWindowTitle: String,
+        verifiedScreenSnippet: String,
+        errorReason: String,
+        result: String,
+        decision: String,
+        screenChanged: Boolean? = null,
+        permissionSettingsAction: String? = null,
+        confirmationRequired: Boolean = false
+    ): String = buildJsonObject {
+        put(
+            "status",
+            if (status in STATUSES) status else FAILED_NO_EFFECT
+        )
+        put("activePackage", activePackage)
+        put(
+            "activeWindowTitle",
+            activeWindowTitle.take(MAX_TITLE_CHARS)
+        )
+        put(
+            "verifiedScreenSnippet",
+            verifiedScreenSnippet.take(MAX_SNIPPET_CHARS)
+        )
+        put("errorReason", errorReason)
+        // Backward-compatible fields the model already uses.
+        put("result", result)
+        put("detail", result)
+        put("decision", decision)
+        put("tool", tool)
+        screenChanged?.let { put("screenChanged", it) }
+        if (confirmationRequired) {
+            put("confirmationRequired", true)
+        }
+        permissionSettingsAction?.let {
+            put("permissionSettingsAction", it)
+        }
+    }.toString()
+
+    /** True when [result] already is a contract JSON object. */
+    fun isContractJson(result: String): Boolean =
+        result.trimStart().startsWith("{\"status\"")
+
+    // ---- PART4 vocabularies (pure parsing / API gates) ----------
+
+    /** global_action values -> minimum SDK (null = unknown). */
+    fun globalActionMinSdk(action: String?): Int? =
+        when (parseGlobalAction(action)) {
+            "home", "back", "recents", "notifications",
+            "quick_settings", "power_dialog" -> 21
+            "split_screen" -> 24
+            "lock_screen" -> 28
+            // GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE: API 31+.
+            "dismiss_notifications" -> 31
+            else -> null
+        }
+
+    val GLOBAL_ACTIONS = setOf(
+        "home", "back", "recents", "notifications",
+        "dismiss_notifications", "quick_settings",
+        "lock_screen", "power_dialog", "split_screen"
+    )
+
+    fun parseGlobalAction(value: String?): String? =
+        value?.lowercase()?.trim()?.replace(' ', '_')
+            ?.replace('-', '_')?.let { normalized ->
+                when (normalized) {
+                    "notification_shade", "open_notifications" ->
+                        "notifications"
+                    "dismiss_notification_shade",
+                    "close_notifications", "close_shade" ->
+                        "dismiss_notifications"
+                    "qs", "open_quick_settings" -> "quick_settings"
+                    "lock" -> "lock_screen"
+                    "power", "power_menu" -> "power_dialog"
+                    "split", "toggle_split_screen" -> "split_screen"
+                    "recent", "recent_apps" -> "recents"
+                    else -> normalized
+                }
+            }?.takeIf { it in GLOBAL_ACTIONS }
+
+    val ELEMENT_ACTIONS = setOf(
+        "double_tap", "set_progress", "expand", "collapse",
+        "dismiss", "show_on_screen"
+    )
+
+    fun parseElementAction(value: String?): String? =
+        value?.lowercase()?.trim()?.replace(' ', '_')
+            ?.replace('-', '_')?.takeIf { it in ELEMENT_ACTIONS }
+
+    val GESTURE_ACTIONS = setOf(
+        "double_tap", "drag", "pinch_in", "pinch_out", "swipe"
+    )
+
+    fun parseGestureAction(value: String?): String? =
+        value?.lowercase()?.trim()?.replace(' ', '_')
+            ?.replace('-', '_')?.let { normalized ->
+                when (normalized) {
+                    "pinch", "zoom_in" -> "pinch_out"
+                    "zoom_out" -> "pinch_in"
+                    "swipe_drag", "drag_and_drop" -> "drag"
+                    else -> normalized
+                }
+            }?.takeIf { it in GESTURE_ACTIONS }
+
+    val CONNECTIVITY_KINDS = setOf(
+        "wifi", "mobile_data", "bluetooth", "hotspot", "location"
+    )
+
+    fun parseConnectivityKind(value: String?): String? =
+        value?.lowercase()?.trim()?.replace(' ', '_')
+            ?.replace('-', '_')?.let { normalized ->
+                when (normalized) {
+                    "wi_fi", "wlan" -> "wifi"
+                    "data", "cellular", "internet" -> "mobile_data"
+                    "bt" -> "bluetooth"
+                    "gps" -> "location"
+                    "tethering" -> "hotspot"
+                    else -> normalized
+                }
+            }?.takeIf { it in CONNECTIVITY_KINDS }
+
+    fun connectivityLabel(kind: String): String = when (kind) {
+        "wifi" -> "Wi-Fi"
+        "bluetooth" -> "Bluetooth"
+        "location" -> "Location"
+        "hotspot" -> "Hotspot"
+        else -> "Mobile data"
+    }
+
+    val VOLUME_STREAMS = setOf(
+        "music", "ring", "alarm", "notification", "call", "system"
+    )
+
+    fun parseVolumeStream(value: String?): String? =
+        value?.lowercase()?.trim()?.replace(' ', '_')
+            ?.replace('-', '_')?.let { normalized ->
+                when (normalized) {
+                    "media" -> "music"
+                    "ringer" -> "ring"
+                    "voice_call", "voice" -> "call"
+                    else -> normalized
+                }
+            }?.takeIf { it in VOLUME_STREAMS }
+
+    /** 0..100 percent -> stream index 0..maxIndex (rounded). */
+    fun percentToVolumeIndex(percent: Int, maxIndex: Int): Int =
+        (percent.coerceIn(0, 100) * maxIndex.coerceAtLeast(0) +
+            50) / 100
+
+    /**
+     * 0..100 percent -> Settings.System brightness 5..255.
+     * Floor of 5 so 0% can never black the screen out.
+     */
+    fun percentToBrightness(percent: Int): Int =
+        (percent.coerceIn(0, 100) * 255 + 50) / 100
+            .coerceIn(5, 255)
+
+    /** Plausible single email address (draft compose only). */
+    fun validEmailAddress(value: String?): Boolean {
+        val email = value?.trim().orEmpty()
+        if (email.isEmpty() || email.any { it.isWhitespace() }) {
+            return false
+        }
+        val parts = email.split("@")
+        return parts.size == 2 && parts[0].isNotEmpty() &&
+            parts[1].contains(".") &&
+            !parts[1].startsWith(".") && !parts[1].endsWith(".")
+    }
+
+    /**
+     * Calendar draft begin time: "2026-12-31T10:00",
+     * "2026-12-31 10:00" or date-only "2026-12-31" (09:00
+     * local). Null when unparseable. [zoneId] is an IANA id;
+     * the executor passes the device zone.
+     */
+    fun calendarBeginMillis(iso: String?, zoneId: String): Long? {
+        val raw = iso?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val normalized = raw.replace(' ', 'T')
+        val local = runCatching {
+            if (normalized.contains('T')) {
+                java.time.LocalDateTime.parse(normalized)
+            } else {
+                java.time.LocalDate.parse(normalized).atTime(9, 0)
+            }
+        }.getOrNull() ?: return null
+        return runCatching {
+            local.atZone(java.time.ZoneId.of(zoneId))
+                .toInstant().toEpochMilli()
+        }.getOrNull()
+    }
+
+    /**
+     * Settings deep-link action for a PERMISSION_MISSING
+     * result, so the model/user can jump straight to the one
+     * grant screen. Null when no known permission is involved.
+     */
+    fun permissionActionFor(
+        tool: String,
+        legacyResult: String
+    ): String? {
+        val text = legacyResult.lowercase()
+        return when {
+            "notification access" in text ||
+                tool == "get_unread_notifications" &&
+                "not enabled" in text ->
+                "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"
+            "usage access" in text || "focus insights" in text ->
+                "android.settings.USAGE_ACCESS_SETTINGS"
+            "write settings" in text || "modify system" in text ->
+                "android.settings.action.MANAGE_WRITE_SETTINGS"
+            "dnd" in text || "policy access" in text ||
+                "notification policy" in text ->
+                "android.settings.NOTIFICATION_POLICY_ACCESS_SETTINGS"
+            "accessibility" in text ->
+                "android.settings.ACCESSIBILITY_SETTINGS"
+            else -> null
+        }
+    }
+}
+

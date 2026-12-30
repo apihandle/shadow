@@ -58,23 +58,24 @@ class WakeWordEngineTest {
     @Test
     fun hitTracker_twoConsecutiveThenCooldown() {
         val tracker = WakeHitTracker()
-        // One strong hit (>= 0.88) triggers immediately.
-        assertTrue(tracker.feed(0.90f, 0L))
-        // Cooldown 2.5 s: hits inside it never trigger.
+        // v1.5.18: NO single-hit trigger, even at 0.99.
+        assertFalse(tracker.feed(0.99f, 0L))
+        assertTrue(tracker.feed(0.99f, 100L))
+        // Cooldown 3.5 s: hits inside it never trigger.
         assertFalse(tracker.feed(0.99f, 500L))
-        assertFalse(tracker.feed(0.99f, 750L))
-        // After cooldown, two hits >= 0.72 trigger.
-        assertFalse(tracker.feed(0.75f, 3000L))
-        assertTrue(tracker.feed(0.72f, 3250L))
+        assertFalse(tracker.feed(0.99f, 3599L))
+        // After cooldown, two hits >= 0.80 trigger.
+        assertFalse(tracker.feed(0.85f, 3600L))
+        assertTrue(tracker.feed(0.80f, 3700L))
     }
 
     @Test
     fun hitTracker_subThresholdResetsRun() {
         val tracker = WakeHitTracker()
-        assertFalse(tracker.feed(0.75f, 0L))
-        assertFalse(tracker.feed(0.50f, 250L))
-        assertFalse(tracker.feed(0.75f, 500L))
-        assertTrue(tracker.feed(0.72f, 750L))
+        assertFalse(tracker.feed(0.85f, 0L))
+        assertFalse(tracker.feed(0.79f, 250L))
+        assertFalse(tracker.feed(0.85f, 500L))
+        assertTrue(tracker.feed(0.80f, 750L))
     }
 
     @Test
@@ -109,9 +110,9 @@ class WakeWordEngineTest {
         assertEquals(320, config.frameStep)
         assertEquals(1024, config.fftLength)
         assertEquals(40, config.melBins)
-        assertEquals(0.72f, config.threshold)
+        assertEquals(0.80f, config.threshold)
         assertEquals(2, config.consecutiveHits)
-        assertEquals(2500L, config.cooldownMs)
+        assertEquals(3500L, config.cooldownMs)
         assertEquals(74, config.melFrames)
     }
 
@@ -123,8 +124,8 @@ class WakeWordEngineTest {
             "frame_step": 320, "fft_length": 1024,
             "mel_bins": 40, "mel_lower_hz": 80.0,
             "mel_upper_hz": 7600.0, "log_epsilon": 1e-06,
-            "threshold": 0.72, "consecutive_hits": 2,
-            "cooldown_seconds": 2.5,
+            "threshold": 0.80, "consecutive_hits": 2,
+            "cooldown_seconds": 3.5,
             "rms_gate_threshold": 0.008,
             "labels": ["background", "hey_nova"]}"""
         val config = WakeWordConfig.parse(json)
@@ -132,6 +133,15 @@ class WakeWordEngineTest {
         // Garbage keeps defaults, never crashes.
         assertEquals(WakeWordConfig(), WakeWordConfig.parse("{}"))
         assertEquals(WakeWordConfig(), WakeWordConfig.parse(""))
+        // Stale pre-v1.5.18 config (0.72 / 2.5 s / 1 hit) is
+        // floored to the v1.5.18 policy, never weaker.
+        val stale = WakeWordConfig.parse(
+            "{\"threshold\": 0.72, \"consecutive_hits\": 1," +
+                " \"cooldown_seconds\": 2.5}"
+        )
+        assertEquals(0.80f, stale.threshold)
+        assertEquals(2, stale.consecutiveHits)
+        assertEquals(3500L, stale.cooldownMs)
     }
 
     @Test

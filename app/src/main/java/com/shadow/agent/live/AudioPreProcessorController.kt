@@ -3,6 +3,7 @@ package com.shadow.agent.live
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.util.Log
 
 /**
  * Hardware echo/noise cancellation for Gemini Live mic capture
@@ -125,41 +126,101 @@ class AudioPreProcessorController(
     private var echoCanceler: AudioEffectHandle? = null
     private var noiseSuppressor: AudioEffectHandle? = null
 
+    /**
+     * Guards both handles: attach (mic start / route switch) and
+     * release (stop / capture finally / error paths) run on
+     * different threads, and an unsynchronized pair could leak a
+     * native session or release a handle twice (v1.5.18).
+     */
+    private val lock = Any()
+
     /** True while at least one effect handle is held. */
     val isAttached: Boolean
-        get() = echoCanceler != null || noiseSuppressor != null
+        get() = synchronized(lock) {
+            echoCanceler != null || noiseSuppressor != null
+        }
 
     /**
      * Attaches effects to [audioSessionId] per the pure plan.
      * Any previous handles are released first, so re-attach after a
      * Bluetooth route switch never leaks native sessions. Failures
-     * are swallowed per-effect: capture must never break because
-     * an OEM effect misbehaves.
+     * are logged per-effect and that effect stays unattached:
+     * capture must never break because an OEM effect misbehaves.
      */
     fun attach(audioSessionId: Int, userEnabled: Boolean) {
-        release()
-        val plan = AudioPreProcessorLogic.plan(
-            userEnabled = userEnabled,
-            echoCancelerAvailable = runCatching {
-                echoCancelerAvailable()
-            }.getOrDefault(false),
-            noiseSuppressorAvailable = runCatching {
-                noiseSuppressorAvailable()
-            }.getOrDefault(false)
-        )
-        if (plan.attachEchoCanceler) {
-            echoCanceler = runCatching {
-                createEchoCanceler(audioSessionId)?.apply {
-                    enabled = true
-                }
-            }.getOrNull()
+        synchronized(lock) {
+            releaseLocked()
+            val plan = AudioPreProcessorLogic.plan(
+                userEnabled = userEnabled,
+                echoCancelerAvailable = availability(
+                    "echoCanceler", echoCancelerAvailable
+                ),
+                noiseSuppressorAvailable = availability(
+                    "noiseSuppressor", noiseSuppressorAvailable
+                )
+            )
+            if (plan.attachEchoCanceler) {
+                echoCanceler = createEnabled(
+                    "echoCanceler", audioSessionId, createEchoCanceler
+                )
+            }
+            if (plan.attachNoiseSuppressor) {
+                noiseSuppressor = createEnabled(
+                    "noiseSuppressor", audioSessionId,
+                    createNoiseSuppressor
+                )
+            }
         }
-        if (plan.attachNoiseSuppressor) {
-            noiseSuppressor = runCatching {
-                createNoiseSuppressor(audioSessionId)?.apply {
-                    enabled = true
-                }
-            }.getOrNull()
+    }
+
+    /** Availability probe: a throwing OEM HAL means unavailable. */
+    private fun availability(
+        name: String,
+        probe: () -> Boolean
+    ): Boolean = try {
+        probe()
+    } catch (error: Exception) {
+        Log.w(TAG, "event=preprocessor_availability_failed " +
+            "effect=$name error=${error.javaClass.simpleName}")
+        false
+    }
+
+    /**
+     * Creates and enables one effect. If enabling throws, the
+     * just-created native handle is released before returning
+     * null — the old runCatching shape leaked it (v1.5.18).
+     * Capture continues without the effect; failure is logged,
+     * never presented as attached.
+     */
+    private fun createEnabled(
+        name: String,
+        audioSessionId: Int,
+        factory: (Int) -> AudioEffectHandle?
+    ): AudioEffectHandle? {
+        val handle = try {
+            factory(audioSessionId)
+        } catch (error: Exception) {
+            Log.w(TAG, "event=preprocessor_create_failed " +
+                "effect=$name error=${error.javaClass.simpleName}")
+            return null
+        } ?: return null
+        return try {
+            handle.enabled = true
+            handle
+        } catch (error: Exception) {
+            Log.w(TAG, "event=preprocessor_enable_failed " +
+                "effect=$name error=${error.javaClass.simpleName}")
+            releaseHandle(name, handle)
+            null
+        }
+    }
+
+    private fun releaseHandle(name: String, handle: AudioEffectHandle?) {
+        try {
+            handle?.release()
+        } catch (error: Exception) {
+            Log.w(TAG, "event=preprocessor_release_failed " +
+                "effect=$name error=${error.javaClass.simpleName}")
         }
     }
 
@@ -168,22 +229,39 @@ class AudioPreProcessorController(
      * safe from finally {}, error paths and repeated stops.
      */
     fun release() {
+        synchronized(lock) { releaseLocked() }
+    }
+
+    /** Caller holds [lock]; fields cleared before native calls. */
+    private fun releaseLocked() {
         val aec = echoCanceler
         val ns = noiseSuppressor
         echoCanceler = null
         noiseSuppressor = null
-        runCatching { aec?.release() }
-        runCatching { ns?.release() }
+        releaseHandle("echoCanceler", aec)
+        releaseHandle("noiseSuppressor", ns)
     }
 
     companion object {
-        /** Real hardware availability for the Settings status. */
-        fun hardwareEchoCancelerAvailable(): Boolean =
-            runCatching { AcousticEchoCanceler.isAvailable() }
-                .getOrDefault(false)
+        private const val TAG = "NovaAudioPreProc"
 
-        fun hardwareNoiseSuppressorAvailable(): Boolean =
-            runCatching { NoiseSuppressor.isAvailable() }
-                .getOrDefault(false)
+        /** Real hardware availability for the Settings status. */
+        fun hardwareEchoCancelerAvailable(): Boolean = try {
+            AcousticEchoCanceler.isAvailable()
+        } catch (error: Exception) {
+            Log.w(TAG, "event=preprocessor_availability_failed " +
+                "effect=echoCanceler " +
+                "error=${error.javaClass.simpleName}")
+            false
+        }
+
+        fun hardwareNoiseSuppressorAvailable(): Boolean = try {
+            NoiseSuppressor.isAvailable()
+        } catch (error: Exception) {
+            Log.w(TAG, "event=preprocessor_availability_failed " +
+                "effect=noiseSuppressor " +
+                "error=${error.javaClass.simpleName}")
+            false
+        }
     }
 }

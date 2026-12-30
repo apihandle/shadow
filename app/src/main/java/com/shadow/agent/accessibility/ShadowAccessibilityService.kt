@@ -195,6 +195,65 @@ class ShadowAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * v1.5.18 PART2 contract evidence: (activePackage,
+     * activeWindowTitle, verifiedScreenSnippet) read live from
+     * the active window + snapshot labels. Title prefers the
+     * window/pane title, snippet is real on-screen label text
+     * (secrets redacted, capped). Password/OTP-focused and
+     * banking/UPI/payment screens contribute NO text: title
+     * falls back to the package and the snippet is the
+     * redacted placeholder, so a contract can never leak them.
+     */
+    fun activeWindowInfo(): Triple<String, String, String> {
+        val snap = captureSnapshot()
+        val sensitive = AgentLogic.isPaymentPackage(
+            snap.packageName
+        ) || snap.elements.any { element ->
+            element.isFocused && (element.isPassword ||
+                (element.isEditable &&
+                    ScreenLogic.isSensitiveLabel(
+                        element.toRawNode()
+                    )))
+        }
+        if (sensitive) {
+            return Triple(
+                snap.packageName,
+                snap.packageName,
+                VerifiedContract.snippetFrom(
+                    emptyList(), sensitive = true
+                )
+            )
+        }
+        val windowTitles = runCatching {
+            windows.orEmpty().mapNotNull { window ->
+                runCatching { window.title?.toString() }
+                    .getOrNull()
+            }
+        }.getOrDefault(emptyList())
+        val paneTitles = windowTitles +
+            snap.elements.map { it.paneTitle }
+        val labels = snap.elements.flatMap { element ->
+            listOf(
+                element.text, element.contentDesc,
+                element.aggregatedLabel
+            )
+        }.map { SafetyGate.redactSensitiveText(it) }
+        val title = SafetyGate.redactSensitiveText(
+            VerifiedContract.titleFrom(
+                paneTitles.map {
+                    SafetyGate.redactSensitiveText(it)
+                },
+                labels,
+                snap.packageName
+            )
+        )
+        val snippet = VerifiedContract.snippetFrom(
+            labels, sensitive = false
+        )
+        return Triple(snap.packageName, title, snippet)
+    }
+
     /** Caches a snapshot that was shown to the model by index. */
     fun rememberSnapshot(snapshot: ScreenSnapshot) {
         indexedCache.update(

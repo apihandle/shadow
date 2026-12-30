@@ -22,6 +22,7 @@ import android.app.SearchManager
 import android.net.Uri
 import com.shadow.agent.accessibility.UiElement
 import com.shadow.agent.accessibility.UiSnapshotText
+import com.shadow.agent.accessibility.VerifiedContract
 import com.shadow.agent.safety.AgentActionType
 import com.shadow.agent.safety.PlannedAction
 import com.shadow.agent.safety.RiskLevel
@@ -184,10 +185,14 @@ class ToolExecutor(
             emergencyStoppedAtMs = 0L
             return logged(
                 call,
-                ToolOutcome(
-                    ToolDecision.EXECUTE,
-                    "Stopped by the user (emergency stop). " +
-                        "Do not continue the previous task."
+                wrapContract(
+                    call,
+                    ToolOutcome(
+                        ToolDecision.EXECUTE,
+                        "Stopped by the user (emergency stop). " +
+                            "Do not continue the previous task."
+                    ),
+                    beforeHash = null, beforePackage = ""
                 )
             )
         }
@@ -206,18 +211,43 @@ class ToolExecutor(
         ) {
             return logged(
                 call,
-                ToolOutcome(
-                    ToolDecision.EXECUTE,
-                    "Step budget reached (max " +
-                        "${AgentLogic.stepCapFor(call.name)} tool " +
-                        "steps for this request). Stop here, tell " +
-                        "the user what was done and what remains, " +
-                        "and wait for their next instruction."
+                wrapContract(
+                    call,
+                    ToolOutcome(
+                        ToolDecision.EXECUTE,
+                        "Step budget reached (max " +
+                            "${AgentLogic.stepCapFor(call.name)} " +
+                            "tool steps for this request). Stop " +
+                            "here, tell the user what was done " +
+                            "and what remains, and wait for " +
+                            "their next instruction."
+                    ),
+                    beforeHash = null, beforePackage = ""
                 )
             )
         }
+        // PART2 evidence: screen hash + package BEFORE the
+        // action, for hash/foreground verification in
+        // wrapContract. Read/local tools skip the capture.
+        val beforeSnap = if (call.name in HASH_TOOLS ||
+            call.name in FOREGROUND_TOOLS
+        ) {
+            runCatching {
+                ShadowAccessibilityService.instance
+                    ?.captureSnapshot()
+            }.getOrNull()
+        } else {
+            null
+        }
+        val beforeHash = beforeSnap?.let { snap ->
+            ScrollLogic.contentHash(
+                snap.packageName,
+                snap.elements.map { it.toRawNode() }
+            )
+        }
         val outcome = executeInternal(call)
-        val withHint = if (guarded && call.name in SCREEN_TOOLS) {
+        var stuckHint = ""
+        if (guarded && call.name in SCREEN_TOOLS) {
             val service = ShadowAccessibilityService.instance
             val hash = service?.captureSnapshot()?.let { snap ->
                 ScrollLogic.contentHash(
@@ -226,18 +256,394 @@ class ToolExecutor(
                 )
             }
             if (hash != null && stuckDetector.record(hash)) {
-                outcome.copy(
-                    result = outcome.result +
-                        StuckLoopDetector.STUCK_HINT
-                )
-            } else {
-                outcome
+                stuckHint = StuckLoopDetector.STUCK_HINT
             }
-        } else {
-            outcome
         }
-        return logged(call, withHint)
+        return logged(
+            call,
+            wrapContract(
+                call, outcome, beforeHash,
+                beforeSnap?.packageName.orEmpty(), stuckHint
+            )
+        )
     }
+
+    /**
+     * v1.5.18 PART2: wraps EVERY tool outcome in the verified
+     * contract JSON (see VerifiedContract). Direct-contract
+     * paths (open_url, open_app, new PART4 tools) pass
+     * through. Legacy paths are classified honestly:
+     * hash tools need a changed screen hash, foreground
+     * intent tools need a changed package/hash, state/read/
+     * local tools need a success result with no failure
+     * signal. A legacy "Done:" with an unchanged screen is
+     * downgraded to FAILED_NO_EFFECT /
+     * NO_EFFECT_SCREEN_UNCHANGED — never claimed success.
+     * The legacy text stays in result/detail for compat.
+     */
+    private suspend fun wrapContract(
+        call: ToolCall,
+        outcome: ToolOutcome,
+        beforeHash: String?,
+        beforePackage: String,
+        stuckHint: String = ""
+    ): ToolOutcome {
+        if (VerifiedContract.isContractJson(outcome.result)) {
+            if (stuckHint.isBlank()) return outcome
+            // Embed the hint without breaking the JSON object.
+            val hintJson = ",\"stuckHint\":\"" +
+                stuckHint.replace("\"", "'").trim() + "\"}"
+            return outcome.copy(
+                result = outcome.result.removeSuffix("}") + hintJson
+            )
+        }
+        val service = ShadowAccessibilityService.instance
+        if (service != null && outcome.decision ==
+            ToolDecision.EXECUTE && call.name in HASH_TOOLS
+        ) {
+            // Let the post-action screen settle before the
+            // after-hash (most paths already suffix-settled;
+            // this covers submit_active_input / globals).
+            runCatching { service.actionExecutor.waitForSettle() }
+        }
+        val afterSnap = runCatching {
+            service?.captureSnapshot()
+        }.getOrNull()
+        val afterHash = afterSnap?.let { snap ->
+            ScrollLogic.contentHash(
+                snap.packageName,
+                snap.elements.map { it.toRawNode() }
+            )
+        }
+        val (activePackage, activeTitle, snippet) =
+            runCatching { service?.activeWindowInfo() }
+                .getOrNull() ?: Triple(
+                    afterSnap?.packageName.orEmpty(), "", ""
+                )
+        val legacy = outcome.result + stuckHint
+        // First line only: snapshot/OCR/notification bodies
+        // below it are screen content, not result signals.
+        val head = legacy.substringBefore(" | Screen now")
+            .lineSequence().firstOrNull().orEmpty()
+            .lowercase()
+        val screenChanged = if (beforeHash != null &&
+            afterHash != null
+        ) {
+            beforeHash != afterHash
+        } else {
+            null
+        }
+        var confirmationRequired = false
+        var permissionAction: String? = null
+        val (status, errorReason) = when (outcome.decision) {
+            ToolDecision.BLOCKED ->
+                VerifiedContract.BLOCKED_BY_SAFETY_GATE to
+                    outcome.result.take(240)
+            ToolDecision.NEEDS_CONFIRMATION -> {
+                confirmationRequired = true
+                VerifiedContract.BLOCKED_BY_SAFETY_GATE to
+                    "confirmation_required: " +
+                    outcome.result.take(200)
+            }
+            ToolDecision.ACCESSIBILITY_OFF -> {
+                permissionAction =
+                    "android.settings.ACCESSIBILITY_SETTINGS"
+                VerifiedContract.PERMISSION_MISSING to
+                    "accessibility_service_off: enable Nova " +
+                    "Accessibility in Settings, then retry"
+            }
+            ToolDecision.UNKNOWN_TOOL ->
+                VerifiedContract.FAILED_NO_EFFECT to
+                    "unknown_tool: ${call.name}"
+            ToolDecision.EXECUTE -> classifyLegacy(
+                call, head, legacy, service != null,
+                beforePackage, activePackage, screenChanged
+            ).also { (_, _) ->
+                permissionAction = VerifiedContract
+                    .permissionActionFor(call.name, legacy)
+            }
+        }
+        return ToolOutcome(
+            outcome.decision,
+            VerifiedContract.contractJson(
+                tool = call.name,
+                status = status,
+                activePackage = activePackage,
+                activeWindowTitle = activeTitle,
+                verifiedScreenSnippet = snippet,
+                errorReason = if (status ==
+                    VerifiedContract.VERIFIED_SUCCESS
+                ) {
+                    ""
+                } else {
+                    errorReason
+                },
+                result = legacy,
+                decision = outcome.decision.name,
+                screenChanged = screenChanged,
+                permissionSettingsAction = permissionAction
+                    .takeIf {
+                        status ==
+                            VerifiedContract.PERMISSION_MISSING
+                    },
+                confirmationRequired = confirmationRequired
+            )
+        )
+    }
+
+    /**
+     * Honest status for a legacy (non-contract) EXECUTE
+     * result. Returns (status, errorReason).
+     */
+    private fun classifyLegacy(
+        call: ToolCall,
+        head: String,
+        legacy: String,
+        accessibilityOn: Boolean,
+        beforePackage: String,
+        activePackage: String,
+        screenChanged: Boolean?
+    ): Pair<String, String> {
+        val failed = VerifiedContract.FAILED_NO_EFFECT
+        val verified = VerifiedContract.VERIFIED_SUCCESS
+        // Permission signals first: the one grant is named.
+        val permissionSignals = listOf(
+            "accessibility is off",
+            "accessibility service is off",
+            "accessibility off",
+            "notification access is not enabled",
+            "usage access is not granted",
+            "policy access is not granted",
+            "modify system settings",
+            "write settings grant",
+            "permission chahiye",
+            "do not disturb access"
+        )
+        if (permissionSignals.any { it in head }) {
+            return VerifiedContract.PERMISSION_MISSING to
+                "permission_missing: " +
+                legacy.substringBefore(" | Screen now")
+                    .take(200)
+        }
+        val failureSignals = listOf(
+            "failed", "could not", "not found", "unknown ",
+            "nahi ho paya", "nahi ho saka", "nahi mili",
+            "nahi mila", "available nahi", "unavailable",
+            "no installed app", "multiple close",
+            "not submitted", "no adjacent", "stopped by",
+            "step budget", "cooldown", "screenshot failed",
+            "no camera photo", "no shared image",
+            "do not claim", "do not retry", "needs the",
+            " needs ",
+            "needs a ", "needs an ", "needs hour",
+            "needs seconds", "needs x_norm", "needs the input",
+            "is not an input", "not enabled; cannot",
+            "no clock app", "no editable", "vanished",
+            "language samajh nahi", "routine not found",
+            "save failed", "clipboard blocked",
+            "ocr failed", "could not be decoded",
+            "needs front", "contentchanged=false",
+            "tapped=false", "foreground is",
+            "still loading", "unverified"
+        )
+        if ("clipboard blocked" in head) {
+            return VerifiedContract.BLOCKED_BY_SAFETY_GATE to
+                "clipboard_sensitive_content_blocked"
+        }
+        val hasFailure = failureSignals.any { it in head } ||
+            head.startsWith("not ") ||
+            "no_effect_screen_unchanged" in head
+        // scroll_and_find: found (read) verifies even when
+        // the item was already visible; found+tapped=false
+        // and not-found fail (failureSignals cover both via
+        // tapped=false / not found in head... "Not found:"
+        // is checked above).
+        if (call.name == "scroll_and_find") {
+            return if (!hasFailure && "found" in head) {
+                verified to ""
+            } else {
+                failed to "scroll_and_find_no_effect"
+            }
+        }
+        if (call.name in HASH_TOOLS) {
+            return when {
+                hasFailure -> failed to
+                    if ("no_effect_screen_unchanged" in head) {
+                        VerifiedContract.NO_EFFECT_REASON
+                    } else {
+                        "action_failed: " +
+                            legacy.substringBefore(" | Screen now")
+                                .take(160)
+                    }
+                screenChanged == true -> verified to ""
+                // No before/after hash (service vanished
+                // mid-action): cannot verify, do not claim.
+                else -> failed to VerifiedContract.NO_EFFECT_REASON
+            }
+        }
+        if (call.name in FOREGROUND_TOOLS) {
+            if (hasFailure) {
+                return failed to "intent_failed: " +
+                    legacy.substringBefore(" | Screen now")
+                        .take(160)
+            }
+            if (!accessibilityOn) {
+                // open_settings is the remedy path itself:
+                // launching it is the verified step the user
+                // needs; every other intent launch without
+                // accessibility is honestly unverified.
+                return if (call.name == "open_settings") {
+                    verified to ""
+                } else {
+                    VerifiedContract.PERMISSION_MISSING to
+                        "launched_but_foreground_unverified_" +
+                        "accessibility_off"
+                }
+            }
+            val changed = activePackage.isNotBlank() &&
+                (activePackage != beforePackage ||
+                    screenChanged == true)
+            return if (changed) {
+                verified to ""
+            } else {
+                failed to VerifiedContract.NO_EFFECT_REASON
+            }
+        }
+        // State / read / local tools: success text with no
+        // failure signal verifies (toggle tile state, typed
+        // field, saved profile, read notifications...).
+        // run_routine: any failed step fails the routine.
+        if (call.name == "run_routine" &&
+            ("failed" in legacy.lowercase() ||
+                "could not" in legacy.lowercase())
+        ) {
+            return failed to "routine_step_failed"
+        }
+        return if (hasFailure) {
+            failed to "action_failed: " +
+                legacy.substringBefore(" | Screen now").take(160)
+        } else {
+            verified to ""
+        }
+    }
+
+    /**
+     * Direct contract outcome for paths that verify their
+     * own effect (open_url/open_app/PART4 tools): evidence
+     * is read live at return time.
+     */
+    private fun contractOutcome(
+        call: ToolCall,
+        status: String,
+        errorReason: String,
+        result: String,
+        decision: ToolDecision = ToolDecision.EXECUTE,
+        screenChanged: Boolean? = null,
+        permissionSettingsAction: String? = null
+    ): ToolOutcome {
+        val (pkg, title, snippet) = runCatching {
+            ShadowAccessibilityService.instance?.activeWindowInfo()
+        }.getOrNull() ?: Triple("", "", "")
+        return ToolOutcome(
+            decision,
+            VerifiedContract.contractJson(
+                tool = call.name,
+                status = status,
+                activePackage = pkg,
+                activeWindowTitle = title,
+                verifiedScreenSnippet = snippet,
+                errorReason = if (status ==
+                    VerifiedContract.VERIFIED_SUCCESS
+                ) {
+                    ""
+                } else {
+                    errorReason
+                },
+                result = result,
+                decision = decision.name,
+                screenChanged = screenChanged,
+                permissionSettingsAction = permissionSettingsAction
+            )
+        )
+    }
+
+    /** Snippet/title evidence from one snapshot (redacted). */
+    private fun snippetOf(snap: ScreenSnapshot): String {
+        val sensitive = AgentLogic.isPaymentPackage(
+            snap.packageName
+        ) || snap.elements.any { element ->
+            element.isFocused && (element.isPassword ||
+                (element.isEditable &&
+                    ScreenLogic.isSensitiveLabel(
+                        element.toRawNode()
+                    )))
+        }
+        val labels = snap.elements.flatMap { element ->
+            listOf(
+                element.text, element.contentDesc,
+                element.aggregatedLabel
+            )
+        }.map { SafetyGate.redactSensitiveText(it) }
+        return VerifiedContract.snippetFrom(labels, sensitive)
+    }
+
+    /**
+     * Polls (up to [timeoutMs]) for a verified foreground:
+     * expected package (or any changed package), real
+     * snippet, package/hash change. Returns
+     * (verified, afterPackage, snippet, afterHash).
+     * App-chooser packages never verify.
+     */
+    private suspend fun pollForeground(
+        service: ShadowAccessibilityService,
+        beforePackage: String,
+        beforeHash: String?,
+        expectedPackages: Set<String>,
+        timeoutMs: Long
+    ): PollResult {
+        val startedAt = System.currentTimeMillis()
+        var last = PollResult(false, "", "", null)
+        while (true) {
+            val snap = runCatching { service.captureSnapshot() }
+                .getOrNull()
+            if (snap != null) {
+                val hash = ScrollLogic.contentHash(
+                    snap.packageName,
+                    snap.elements.map { it.toRawNode() }
+                )
+                val snippet = snippetOf(snap)
+                val chooser = snap.packageName.contains(
+                    "intentresolver"
+                ) || snap.packageName == "android"
+                val verdict = if (chooser) {
+                    VerifiedContract.FAILED_NO_EFFECT
+                } else {
+                    VerifiedContract.foregroundVerdict(
+                        beforePackage, snap.packageName,
+                        expectedPackages, beforeHash, hash, snippet
+                    )
+                }
+                last = PollResult(
+                    verdict == VerifiedContract.VERIFIED_SUCCESS,
+                    snap.packageName, snippet, hash
+                )
+                if (last.verified) return last
+            }
+            if (System.currentTimeMillis() - startedAt >=
+                timeoutMs
+            ) {
+                return last
+            }
+            delay(FOREGROUND_POLL_MS)
+        }
+    }
+
+    private data class PollResult(
+        val verified: Boolean,
+        val afterPackage: String,
+        val snippet: String,
+        val afterHash: String?
+    )
 
     private suspend fun executeInternal(call: ToolCall): ToolOutcome {
         val planned = LiveProtocol.plannedActionFor(call)
@@ -376,6 +782,28 @@ class ToolExecutor(
                     DeviceContextReader(appContext).readFormatted()
             )
             "read_clipboard_for_user" -> return readClipboard()
+            // v1.5.18 PART4 tools (SafetyGate verdict above
+            // already ran via NATIVE_TOOLS).
+            "global_action" -> return globalActionTool(call)
+            "element_action" -> return elementActionTool(call)
+            "gesture" -> return gestureTool(call)
+            "device_control" -> return deviceControl(call)
+            "toggle_connectivity" -> {
+                val kind = VerifiedContract
+                    .parseConnectivityKind(call.args["kind"])
+                    ?: return contractOutcome(
+                        call,
+                        VerifiedContract.FAILED_NO_EFFECT,
+                        "unknown_connectivity_kind",
+                        "toggle_connectivity kind must be wifi, " +
+                            "mobile_data, bluetooth, hotspot " +
+                            "or location."
+                    )
+                return toggleConnectivity(call, kind = kind)
+            }
+            "prepare_email" -> return prepareEmail(call)
+            "create_calendar_event" ->
+                return createCalendarEvent(call)
         }
 
         val service = ShadowAccessibilityService.instance
@@ -1412,6 +1840,7 @@ class ToolExecutor(
         call: ToolCall,
         service: ShadowAccessibilityService
     ): ToolOutcome = launchApp(
+        call = call,
         name = call.args["app_name"].orEmpty(),
         service = service,
         waitForForeground = false,
@@ -1428,13 +1857,23 @@ class ToolExecutor(
     private suspend fun openAppAndWait(
         call: ToolCall
     ): ToolOutcome = launchApp(
+        call = call,
         name = LiveProtocol.appNameArg(call),
         service = ShadowAccessibilityService.instance,
         waitForForeground = true,
         retryTool = "open_app_and_wait"
     )
 
+    /**
+     * PART2: BOTH open_app and open_app_and_wait verify the
+     * target package really is foreground (poll up to
+     * [OPEN_APP_WAIT_MS]) with a real snippet before
+     * VERIFIED_SUCCESS. Without accessibility the launch
+     * still happens but the contract is PERMISSION_MISSING
+     * (launched, foreground unverified) — never claimed.
+     */
     private suspend fun launchApp(
+        call: ToolCall,
         name: String,
         service: ShadowAccessibilityService?,
         waitForForeground: Boolean,
@@ -1443,13 +1882,15 @@ class ToolExecutor(
         val resolver = AppLauncherResolver(appContext)
         val candidates = resolver.candidates(name)
         return when {
-            candidates.isEmpty() -> ToolOutcome(
-                ToolDecision.EXECUTE,
+            candidates.isEmpty() -> contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "app_not_found",
                 "No installed app matches \"$name\". " +
                     "Ask the user for the exact app name."
             )
-            candidates.size > 1 -> ToolOutcome(
-                ToolDecision.EXECUTE,
+            candidates.size > 1 -> contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "app_ambiguous",
                 "Multiple close matches for \"$name\": " +
                     candidates.joinToString(", ") { it.label } +
                     ". Pick the right one with $retryTool again " +
@@ -1458,132 +1899,840 @@ class ToolExecutor(
             else -> {
                 val app = candidates.first()
                 expectedPackage = app.packageName
-                if (!resolver.launch(app)) {
-                    return ToolOutcome(
-                        ToolDecision.EXECUTE,
-                        "Failed: could not open ${app.label}"
+                val beforeSnap = runCatching {
+                    service?.captureSnapshot()
+                }.getOrNull()
+                val beforeHash = beforeSnap?.let { snap ->
+                    ScrollLogic.contentHash(
+                        snap.packageName,
+                        snap.elements.map { it.toRawNode() }
                     )
                 }
-                if (!waitForForeground) {
-                    return ToolOutcome(
-                        ToolDecision.EXECUTE,
-                        "Done: opened ${app.label}" +
-                            (service?.let { screenSuffix(it) }
-                                ?: "")
+                if (!resolver.launch(app)) {
+                    return contractOutcome(
+                        call, VerifiedContract.FAILED_NO_EFFECT,
+                        "launch_refused",
+                        "Failed: could not open ${app.label}"
                     )
                 }
                 if (service == null) {
                     delay(OPEN_APP_SETTLE_MS)
-                    return ToolOutcome(
-                        ToolDecision.EXECUTE,
-                        "Done: opened ${app.label} (foreground " +
-                            "unverified: accessibility is off, " +
-                            "so no snapshot). Ask the user to " +
-                            "enable it for screen control."
+                    return contractOutcome(
+                        call, VerifiedContract.PERMISSION_MISSING,
+                        "launched_but_foreground_unverified_" +
+                            "accessibility_off",
+                        "Launched ${app.label}, but foreground " +
+                            "is unverified because Accessibility " +
+                            "is off. Do not claim it is open; " +
+                            "ask the user to enable Nova " +
+                            "Accessibility for screen control.",
+                        permissionSettingsAction =
+                            "android.settings." +
+                                "ACCESSIBILITY_SETTINGS"
                     )
                 }
                 val startedAt = System.currentTimeMillis()
-                var foreground = ""
-                while (System.currentTimeMillis() - startedAt <
-                    OPEN_APP_WAIT_MS
-                ) {
-                    foreground = runCatching {
-                        service.captureSnapshot().packageName
-                    }.getOrDefault("")
-                    if (foreground == app.packageName) break
-                    delay(OPEN_APP_POLL_MS)
-                }
+                val poll = pollForeground(
+                    service = service,
+                    beforePackage =
+                        beforeSnap?.packageName.orEmpty(),
+                    beforeHash = beforeHash,
+                    expectedPackages = setOf(app.packageName),
+                    timeoutMs = OPEN_APP_WAIT_MS
+                )
                 val waitedMs =
                     System.currentTimeMillis() - startedAt
-                val verified = foreground == app.packageName
-                ToolOutcome(
-                    ToolDecision.EXECUTE,
-                    (if (verified) {
+                val suffix = screenSuffix(service)
+                if (poll.verified) {
+                    contractOutcome(
+                        call, VerifiedContract.VERIFIED_SUCCESS,
+                        "",
                         "Done: opened ${app.label}, foreground " +
-                            "verified after ${waitedMs}ms."
-                    } else {
+                            "verified after ${waitedMs}ms" +
+                            (if (waitForForeground) {
+                                " (snapshot included)."
+                            } else {
+                                "."
+                            }) + suffix,
+                        screenChanged = true
+                    )
+                } else {
+                    contractOutcome(
+                        call, VerifiedContract.FAILED_NO_EFFECT,
+                        "foreground_not_verified: " +
+                            "activePackage=${poll.afterPackage}",
                         "Opened ${app.label} but foreground is " +
-                            "\"$foreground\" after ${waitedMs}ms " +
-                            "(still loading or another app is " +
-                            "on top). Do not claim it is ready."
-                    }) + screenSuffix(service)
-                )
+                            "\"${poll.afterPackage}\" after " +
+                            "${waitedMs}ms (still loading or " +
+                            "another app is on top). Do not " +
+                            "claim it is ready." + suffix,
+                        screenChanged = false
+                    )
+                }
             }
         }
     }
 
-    /** Native system shortcuts (flashlight/volume/global). */
-    private fun systemAction(call: ToolCall): ToolOutcome {
+    /**
+     * Native system shortcuts (flashlight/volume/global),
+     * PART2-verified: torch by TorchCallback state, volume
+     * by level readback, globals by screen-hash change.
+     */
+    private suspend fun systemAction(call: ToolCall): ToolOutcome {
         val action = AgentLogic.parseSystemAction(call.args["action"])
-            ?: return ToolOutcome(
-                ToolDecision.EXECUTE,
+            ?: return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "unknown_system_action",
                 "Unknown system_action. Use: " +
                     AgentLogic.SYSTEM_ACTIONS.joinToString(", ")
             )
-        val done = when (action) {
-            "flashlight_on", "flashlight_off" -> setTorch(
-                action == "flashlight_on"
-            )
-            "volume_up", "volume_down", "mute" -> adjustVolume(action)
-            else -> ShadowAccessibilityService.instance
-                ?.actionExecutor?.globalSystemAction(action)
-                ?: run {
-                    onAccessibilityNeeded()
-                    false
-                }
-        }
-        return ToolOutcome(
-            ToolDecision.EXECUTE,
-            if (done) {
-                "Done: $action"
-            } else if (action == "lock_screen" &&
-                Build.VERSION.SDK_INT < 28
-            ) {
-                "lock_screen needs Android 9 or newer."
-            } else {
-                "Failed: $action (accessibility may be off, or " +
-                    "the device refused)"
+        return when (action) {
+            "flashlight_on", "flashlight_off" -> {
+                val on = action == "flashlight_on"
+                val done = setTorchVerified(on)
+                contractOutcome(
+                    call,
+                    if (done) {
+                        VerifiedContract.VERIFIED_SUCCESS
+                    } else {
+                        VerifiedContract.FAILED_NO_EFFECT
+                    },
+                    if (done) "" else "torch_state_not_verified",
+                    if (done) {
+                        "Done: $action (torch state verified)"
+                    } else {
+                        "Failed: $action (torch state did not " +
+                            "verify; do not claim it changed)"
+                    }
+                )
             }
-        )
+            "volume_up", "volume_down", "mute" -> {
+                val (done, detail) = adjustVolumeVerified(
+                    action, AudioManager.STREAM_MUSIC, "music"
+                )
+                contractOutcome(
+                    call,
+                    if (done) {
+                        VerifiedContract.VERIFIED_SUCCESS
+                    } else {
+                        VerifiedContract.FAILED_NO_EFFECT
+                    },
+                    if (done) "" else "volume_not_changed",
+                    detail
+                )
+            }
+            else -> globalActionInternal(call, action)
+        }
     }
 
-    private fun setTorch(on: Boolean): Boolean = runCatching {
-        val manager = appContext.getSystemService(
-            Context.CAMERA_SERVICE
-        ) as CameraManager
-        val cameraId = manager.cameraIdList.firstOrNull { id ->
-            manager.getCameraCharacteristics(id).get(
-                android.hardware.camera2.CameraCharacteristics
-                    .FLASH_INFO_AVAILABLE
-            ) == true
-        } ?: return false
-        manager.setTorchMode(cameraId, on)
-        true
-    }.getOrDefault(false)
+    /** Last torch state seen via TorchCallback (null=unknown). */
+    @Volatile
+    private var torchState: Boolean? = null
+    @Volatile
+    private var torchCallbackRegistered = false
 
-    private fun adjustVolume(action: String): Boolean = runCatching {
+    /**
+     * Flashlight with real state verification: registers one
+     * TorchCallback, sets the mode, and waits for the
+     * callback to report the requested state (already in
+     * that state verifies immediately from the last
+     * callback). No callback within 900 ms = not verified.
+     */
+    private suspend fun setTorchVerified(on: Boolean): Boolean {
+        if (torchState == on) return true
+        val manager = runCatching {
+            appContext.getSystemService(
+                Context.CAMERA_SERVICE
+            ) as CameraManager
+        }.getOrNull() ?: return false
+        val cameraId = runCatching {
+            manager.cameraIdList.firstOrNull { id ->
+                manager.getCameraCharacteristics(id).get(
+                    android.hardware.camera2.CameraCharacteristics
+                        .FLASH_INFO_AVAILABLE
+                ) == true
+            }
+        }.getOrNull() ?: return false
+        if (!torchCallbackRegistered) {
+            torchCallbackRegistered = true
+            runCatching {
+                manager.registerTorchCallback(
+                    object : CameraManager.TorchCallback() {
+                        override fun onTorchModeChanged(
+                            id: String,
+                            enabled: Boolean
+                        ) {
+                            if (id == cameraId) {
+                                torchState = enabled
+                            }
+                        }
+                    },
+                    android.os.Handler(
+                        android.os.Looper.getMainLooper()
+                    )
+                )
+            }
+        }
+        val set = runCatching {
+            manager.setTorchMode(cameraId, on); true
+        }.getOrDefault(false)
+        if (!set) return false
+        val deadline = System.currentTimeMillis() + 900L
+        while (System.currentTimeMillis() < deadline) {
+            if (torchState == on) return true
+            delay(50L)
+        }
+        return torchState == on
+    }
+
+    /**
+     * Volume adjust with level readback: true only when the
+     * stream level (or mute state) actually changed. At the
+     * max/min limit an up/down that changes nothing is an
+     * honest FAILED_NO_EFFECT, not a claimed success.
+     */
+    private fun adjustVolumeVerified(
+        action: String,
+        stream: Int,
+        streamName: String
+    ): Pair<Boolean, String> = runCatching {
         val audio = appContext.getSystemService(
             Context.AUDIO_SERVICE
         ) as AudioManager
+        val before = audio.getStreamVolume(stream)
+        val beforeMuted = runCatching {
+            audio.isStreamMute(stream)
+        }.getOrDefault(false)
         when (action) {
             "volume_up" -> audio.adjustStreamVolume(
-                AudioManager.STREAM_MUSIC,
-                AudioManager.ADJUST_RAISE,
+                stream, AudioManager.ADJUST_RAISE,
                 AudioManager.FLAG_SHOW_UI
             )
             "volume_down" -> audio.adjustStreamVolume(
-                AudioManager.STREAM_MUSIC,
-                AudioManager.ADJUST_LOWER,
+                stream, AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI
+            )
+            "unmute" -> audio.adjustStreamVolume(
+                stream, AudioManager.ADJUST_UNMUTE,
                 AudioManager.FLAG_SHOW_UI
             )
             else -> audio.adjustStreamVolume(
-                AudioManager.STREAM_MUSIC,
-                AudioManager.ADJUST_MUTE,
+                stream, AudioManager.ADJUST_MUTE,
                 AudioManager.FLAG_SHOW_UI
             )
         }
-        true
-    }.getOrDefault(false)
+        val after = audio.getStreamVolume(stream)
+        val afterMuted = runCatching {
+            audio.isStreamMute(stream)
+        }.getOrDefault(false)
+        val max = audio.getStreamMaxVolume(stream)
+        val changed = after != before || afterMuted != beforeMuted
+        val detail = if (changed) {
+            "Done: $action $streamName volume verified " +
+                "at $after/$max" +
+                if (afterMuted) " (muted)" else ""
+        } else {
+            "Failed: $action $streamName volume did not " +
+                "change (already at $after/$max" +
+                (if (afterMuted) ", muted" else "") +
+                "); do not claim it changed."
+        }
+        changed to detail
+    }.getOrDefault(false to "Failed: volume control refused.")
+
+    private fun streamConstant(streamName: String): Int =
+        when (streamName) {
+            "ring" -> AudioManager.STREAM_RING
+            "alarm" -> AudioManager.STREAM_ALARM
+            "notification" -> AudioManager.STREAM_NOTIFICATION
+            "call" -> AudioManager.STREAM_VOICE_CALL
+            "system" -> AudioManager.STREAM_SYSTEM
+            else -> AudioManager.STREAM_MUSIC
+        }
+
+    // ---- v1.5.18 PART4 tool bodies ------------------------------
+
+    /** global_action tool (see ActionExecutor.globalAction). */
+    private suspend fun globalActionTool(
+        call: ToolCall
+    ): ToolOutcome {
+        val action = VerifiedContract
+            .parseGlobalAction(call.args["action"])
+            ?: return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "unknown_global_action",
+                "global_action action must be one of: " +
+                    VerifiedContract.GLOBAL_ACTIONS
+                        .joinToString(", ")
+            )
+        return globalActionInternal(call, action)
+    }
+
+    /**
+     * Shared global-action path (system_action + global_
+     * action): pre-flight accessibility + API level, perform,
+     * settle, hash-verify. Dismissing an already-closed
+     * shade / locking an already-locked phone changes
+     * nothing and honestly reports FAILED_NO_EFFECT.
+     */
+    private suspend fun globalActionInternal(
+        call: ToolCall,
+        action: String
+    ): ToolOutcome {
+        val minSdk = VerifiedContract.globalActionMinSdk(action)
+        if (minSdk != null && Build.VERSION.SDK_INT < minSdk) {
+            return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "api_level_too_old: $action needs API $minSdk+, " +
+                    "phone is API ${Build.VERSION.SDK_INT}",
+                "$action needs Android API $minSdk or newer; " +
+                    "this phone is API ${Build.VERSION.SDK_INT}."
+            )
+        }
+        val service = ShadowAccessibilityService.instance
+            ?: run {
+                onAccessibilityNeeded()
+                return contractOutcome(
+                    call, VerifiedContract.PERMISSION_MISSING,
+                    "accessibility_service_off",
+                    "Accessibility is off, so $action cannot " +
+                        "run. Ask the user to enable Nova " +
+                        "Accessibility, then retry.",
+                    permissionSettingsAction =
+                        "android.settings.ACCESSIBILITY_SETTINGS"
+                )
+            }
+        val beforeSnap = service.captureSnapshot()
+        val beforeHash = ScrollLogic.contentHash(
+            beforeSnap.packageName,
+            beforeSnap.elements.map { it.toRawNode() }
+        )
+        val performed = service.actionExecutor.globalAction(action)
+        if (!performed) {
+            return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "global_action_refused",
+                "Failed: $action (the device refused the " +
+                    "global action)."
+            )
+        }
+        val afterSnap = runCatching {
+            service.actionExecutor.waitForSettle()
+        }.getOrDefault(service.captureSnapshot())
+        val afterHash = ScrollLogic.contentHash(
+            afterSnap.packageName,
+            afterSnap.elements.map { it.toRawNode() }
+        )
+        val changed = beforeHash != afterHash ||
+            beforeSnap.packageName != afterSnap.packageName
+        return contractOutcome(
+            call,
+            if (changed) {
+                VerifiedContract.VERIFIED_SUCCESS
+            } else {
+                VerifiedContract.FAILED_NO_EFFECT
+            },
+            if (changed) {
+                ""
+            } else {
+                VerifiedContract.NO_EFFECT_REASON
+            },
+            if (changed) {
+                "Done: $action (screen change verified)"
+            } else {
+                "Failed: $action produced no screen change " +
+                    "(${VerifiedContract.NO_EFFECT_REASON}); " +
+                    "it may already have been in that state. " +
+                    "Do not claim it changed."
+            },
+            screenChanged = changed
+        )
+    }
+
+    /** element_action tool (see ActionExecutor.elementAction). */
+    private suspend fun elementActionTool(
+        call: ToolCall
+    ): ToolOutcome {
+        val service = ShadowAccessibilityService.instance
+            ?: run {
+                onAccessibilityNeeded()
+                return contractOutcome(
+                    call, VerifiedContract.PERMISSION_MISSING,
+                    "accessibility_service_off",
+                    "Accessibility is off, so element_action " +
+                        "cannot run. Ask the user to enable " +
+                        "Nova Accessibility, then retry.",
+                    permissionSettingsAction =
+                        "android.settings.ACCESSIBILITY_SETTINGS"
+                )
+            }
+        val result = service.actionExecutor.elementAction(
+            action = call.args["action"].orEmpty(),
+            index = AgentLogic.parseIndex(call.args["index"]),
+            query = call.args["query"]
+                ?: call.args["text_or_id"],
+            valuePercent = call.args["valuePercent"]
+                ?.toDoubleOrNull()?.toInt()
+        )
+        val suffix = if (result.succeeded) {
+            screenSuffix(service)
+        } else {
+            ""
+        }
+        return tapResultOutcome(call, result, suffix)
+    }
+
+    /** gesture tool (see ActionExecutor.gestureAction). */
+    private suspend fun gestureTool(call: ToolCall): ToolOutcome {
+        val service = ShadowAccessibilityService.instance
+            ?: run {
+                onAccessibilityNeeded()
+                return contractOutcome(
+                    call, VerifiedContract.PERMISSION_MISSING,
+                    "accessibility_service_off",
+                    "Accessibility is off, so gesture cannot " +
+                        "run. Ask the user to enable Nova " +
+                        "Accessibility, then retry.",
+                    permissionSettingsAction =
+                        "android.settings.ACCESSIBILITY_SETTINGS"
+                )
+            }
+        val result = service.actionExecutor.gestureAction(
+            action = call.args["action"].orEmpty(),
+            x1 = AgentLogic.parseNorm(call.args["x1"]),
+            y1 = AgentLogic.parseNorm(call.args["y1"]),
+            x2 = AgentLogic.parseNorm(call.args["x2"]),
+            y2 = AgentLogic.parseNorm(call.args["y2"]),
+            durationMs = call.args["durationMs"]
+                ?.toDoubleOrNull()?.toLong() ?: 400L
+        )
+        val suffix = if (result.succeeded) {
+            screenSuffix(service)
+        } else {
+            ""
+        }
+        return tapResultOutcome(call, result, suffix)
+    }
+
+    /** TapResult -> contract (BLOCKED keeps its decision). */
+    private fun tapResultOutcome(
+        call: ToolCall,
+        result: com.shadow.agent.accessibility.TapResult,
+        suffix: String = ""
+    ): ToolOutcome = when {
+        result.status == "BLOCKED" -> contractOutcome(
+            call, VerifiedContract.BLOCKED_BY_SAFETY_GATE,
+            result.detail.ifBlank { "blocked by SafetyGate" },
+            "Blocked by SafetyGate: ${result.detail}. " +
+                "Do not retry this on a password/OTP or " +
+                "banking/UPI/payment screen.",
+            decision = ToolDecision.BLOCKED,
+            screenChanged = false
+        )
+        result.succeeded -> contractOutcome(
+            call, VerifiedContract.VERIFIED_SUCCESS, "",
+            "Done: ${describe(call)} (verified: " +
+                "${result.status} ${result.detail})" + suffix,
+            screenChanged = result.screenChanged ?: true
+        )
+        else -> contractOutcome(
+            call, VerifiedContract.FAILED_NO_EFFECT,
+            if (result.status ==
+                ReliabilityLogic.NO_EFFECT
+            ) {
+                VerifiedContract.NO_EFFECT_REASON
+            } else {
+                result.status.lowercase()
+            },
+            "Failed: ${describe(call)} status=" +
+                "${result.status} ${result.detail}",
+            screenChanged = result.screenChanged ?: false
+        )
+    }
+
+    /**
+     * device_control: volume streams / brightness /
+     * auto-rotate / flashlight, each verified by state
+     * readback. Brightness + auto-rotate pre-flight the
+     * WRITE_SETTINGS grant: without it, PERMISSION_MISSING
+     * and the Modify-system-settings page opens (deep link)
+     * for the user's one grant.
+     */
+    private suspend fun deviceControl(call: ToolCall): ToolOutcome {
+        val action = call.args["action"]?.lowercase()?.trim()
+            ?.replace(' ', '_')?.replace('-', '_').orEmpty()
+        val streamName = VerifiedContract
+            .parseVolumeStream(call.args["stream"]) ?: "music"
+        val stream = streamConstant(streamName)
+        fun failed(reason: String, detail: String) =
+            contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                reason, detail
+            )
+        fun verified(detail: String) = contractOutcome(
+            call, VerifiedContract.VERIFIED_SUCCESS, "", detail
+        )
+        return when (action) {
+            "flashlight_on", "flashlight_off" -> {
+                val on = action == "flashlight_on"
+                if (setTorchVerified(on)) {
+                    verified(
+                        "Done: $action (torch state verified)"
+                    )
+                } else {
+                    failed(
+                        "torch_state_not_verified",
+                        "Failed: $action (torch state did not " +
+                            "verify; do not claim it changed)"
+                    )
+                }
+            }
+            "volume_up", "volume_down", "mute", "unmute" -> {
+                val (done, detail) = adjustVolumeVerified(
+                    action, stream, streamName
+                )
+                if (done) verified(detail) else {
+                    failed("volume_not_changed", detail)
+                }
+            }
+            "set_volume" -> {
+                val percent = call.args["levelPercent"]
+                    ?.toDoubleOrNull()?.toInt()
+                    ?: return failed(
+                        "missing_level_percent",
+                        "set_volume needs levelPercent 0..100."
+                    )
+                runCatching {
+                    val audio = appContext.getSystemService(
+                        Context.AUDIO_SERVICE
+                    ) as AudioManager
+                    val max = audio.getStreamMaxVolume(stream)
+                    val target = VerifiedContract
+                        .percentToVolumeIndex(percent, max)
+                    audio.setStreamVolume(
+                        stream, target, AudioManager.FLAG_SHOW_UI
+                    )
+                    val readback = audio.getStreamVolume(stream)
+                    if (readback == target) {
+                        verified(
+                            "Done: $streamName volume verified " +
+                                "at $readback/$max " +
+                                "(${percent.coerceIn(0, 100)}%)"
+                        )
+                    } else {
+                        failed(
+                            "volume_readback_mismatch",
+                            "Failed: $streamName volume wanted " +
+                                "$target/$max but read back " +
+                                "$readback/$max; do not claim " +
+                                "the requested level."
+                        )
+                    }
+                }.getOrElse {
+                    failed(
+                        "volume_control_refused",
+                        "Failed: set_volume was refused."
+                    )
+                }
+            }
+            "set_brightness", "auto_rotate" -> {
+                if (!Settings.System.canWrite(appContext)) {
+                    // Deep-link intent to the one grant page.
+                    runCatching {
+                        appContext.startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                Uri.parse(
+                                    "package:" +
+                                        appContext.packageName
+                                )
+                            ).addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK
+                            )
+                        )
+                    }
+                    return contractOutcome(
+                        call,
+                        VerifiedContract.PERMISSION_MISSING,
+                        "write_settings_grant_missing",
+                        "Brightness/auto-rotate need the " +
+                            "'Modify system settings' grant " +
+                            "for Nova. That Settings page is " +
+                            "open: ask the user to allow it, " +
+                            "then retry device_control. Do " +
+                            "not claim the setting changed.",
+                        permissionSettingsAction =
+                            "android.settings.action." +
+                                "MANAGE_WRITE_SETTINGS"
+                    )
+                }
+                if (action == "set_brightness") {
+                    val percent = call.args["levelPercent"]
+                        ?.toDoubleOrNull()?.toInt()
+                        ?: return failed(
+                            "missing_level_percent",
+                            "set_brightness needs " +
+                                "levelPercent 0..100."
+                        )
+                    val value = VerifiedContract
+                        .percentToBrightness(percent)
+                    val done = runCatching {
+                        Settings.System.putInt(
+                            appContext.contentResolver,
+                            Settings.System
+                                .SCREEN_BRIGHTNESS_MODE,
+                            Settings.System
+                                .SCREEN_BRIGHTNESS_MODE_MANUAL
+                        )
+                        Settings.System.putInt(
+                            appContext.contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS,
+                            value
+                        )
+                        Settings.System.getInt(
+                            appContext.contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS
+                        ) == value
+                    }.getOrDefault(false)
+                    if (done) {
+                        verified(
+                            "Done: brightness verified at " +
+                                "${percent.coerceIn(0, 100)}% " +
+                                "(value $value/255, manual mode)"
+                        )
+                    } else {
+                        failed(
+                            "brightness_readback_mismatch",
+                            "Failed: brightness did not " +
+                                "verify by readback."
+                        )
+                    }
+                } else {
+                    val enable = ScrollLogic.boolArg(
+                        call.args["enable"]
+                    )
+                    val value = if (enable) 1 else 0
+                    val done = runCatching {
+                        Settings.System.putInt(
+                            appContext.contentResolver,
+                            Settings.System.ACCELEROMETER_ROTATION,
+                            value
+                        )
+                        Settings.System.getInt(
+                            appContext.contentResolver,
+                            Settings.System.ACCELEROMETER_ROTATION
+                        ) == value
+                    }.getOrDefault(false)
+                    if (done) {
+                        verified(
+                            "Done: auto-rotate verified " +
+                                (if (enable) "ON" else "OFF")
+                        )
+                    } else {
+                        failed(
+                            "auto_rotate_readback_mismatch",
+                            "Failed: auto-rotate did not " +
+                                "verify by readback."
+                        )
+                    }
+                }
+            }
+            else -> failed(
+                "unknown_device_action",
+                "device_control action must be set_volume, " +
+                    "volume_up, volume_down, mute, unmute, " +
+                    "set_brightness, auto_rotate, " +
+                    "flashlight_on or flashlight_off."
+            )
+        }
+    }
+
+    /**
+     * prepare_email: draft-only composer (ACTION_SENDTO
+     * mailto), SafetyGate draft block, foreground-verified.
+     * Never sends.
+     */
+    private suspend fun prepareEmail(call: ToolCall): ToolOutcome {
+        val to = call.args["to"].orEmpty().trim()
+        val subject = call.args["subject"].orEmpty()
+        val body = call.args["body"].orEmpty()
+        if (!VerifiedContract.validEmailAddress(to)) {
+            return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "invalid_email_address",
+                "prepare_email needs a valid recipient email."
+            )
+        }
+        safetyGate.draftBlockReason("$subject $body")?.let {
+            return contractOutcome(
+                call, VerifiedContract.BLOCKED_BY_SAFETY_GATE,
+                it,
+                "Blocked by SafetyGate: $it. The email " +
+                    "draft was not opened.",
+                decision = ToolDecision.BLOCKED
+            )
+        }
+        val intent = Intent(
+            Intent.ACTION_SENDTO, Uri.parse("mailto:$to")
+        ).putExtra(Intent.EXTRA_SUBJECT, subject)
+            .putExtra(Intent.EXTRA_TEXT, body)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return launchDraftVerified(
+            call, intent,
+            "Done: email draft prepared for $to. It has NOT " +
+                "been sent — the user taps send themselves.",
+            "email composer"
+        )
+    }
+
+    /**
+     * create_calendar_event: draft-only editor
+     * (ACTION_INSERT), SafetyGate draft block, foreground-
+     * verified. Never saves silently.
+     */
+    private suspend fun createCalendarEvent(
+        call: ToolCall
+    ): ToolOutcome {
+        val title = call.args["title"].orEmpty().trim()
+        val description = call.args["description"].orEmpty()
+        val location = call.args["location"].orEmpty()
+        if (title.isEmpty()) {
+            return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "missing_title",
+                "create_calendar_event needs a title."
+            )
+        }
+        safetyGate.draftBlockReason(
+            "$title $description $location"
+        )?.let {
+            return contractOutcome(
+                call, VerifiedContract.BLOCKED_BY_SAFETY_GATE,
+                it,
+                "Blocked by SafetyGate: $it. The calendar " +
+                    "draft was not opened.",
+                decision = ToolDecision.BLOCKED
+            )
+        }
+        val begin = VerifiedContract.calendarBeginMillis(
+            call.args["beginIso"],
+            java.time.ZoneId.systemDefault().id
+        ) ?: return contractOutcome(
+            call, VerifiedContract.FAILED_NO_EFFECT,
+            "invalid_begin_time",
+            "create_calendar_event needs beginIso like " +
+                "2026-12-31T10:00 (local time)."
+        )
+        val durationMinutes = (call.args["durationMinutes"]
+            ?.toDoubleOrNull()?.toInt() ?: 60).coerceIn(1, 10_080)
+        val intent = Intent(Intent.ACTION_INSERT)
+            .setData(
+                android.provider.CalendarContract.Events.CONTENT_URI
+            )
+            .putExtra(
+                android.provider.CalendarContract.Events.TITLE,
+                title
+            )
+            .putExtra(
+                android.provider.CalendarContract
+                    .EXTRA_EVENT_BEGIN_TIME, begin
+            )
+            .putExtra(
+                android.provider.CalendarContract
+                    .EXTRA_EVENT_END_TIME,
+                begin + durationMinutes * 60_000L
+            )
+            .putExtra(
+                android.provider.CalendarContract.Events.DESCRIPTION,
+                description
+            )
+            .putExtra(
+                android.provider.CalendarContract.Events.EVENT_LOCATION,
+                location
+            )
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return launchDraftVerified(
+            call, intent,
+            "Done: calendar draft editor opened for " +
+                "\"$title\". It has NOT been saved — the " +
+                "user taps Save themselves. Do not claim " +
+                "the event is created.",
+            "calendar editor"
+        )
+    }
+
+    /**
+     * Launches a draft intent and foreground-verifies it
+     * (poll up to 1800 ms). Without accessibility:
+     * PERMISSION_MISSING, launched but unverified.
+     */
+    private suspend fun launchDraftVerified(
+        call: ToolCall,
+        intent: Intent,
+        successDetail: String,
+        what: String
+    ): ToolOutcome {
+        val service = ShadowAccessibilityService.instance
+        val beforeSnap = runCatching {
+            service?.captureSnapshot()
+        }.getOrNull()
+        val beforeHash = beforeSnap?.let { snap ->
+            ScrollLogic.contentHash(
+                snap.packageName,
+                snap.elements.map { it.toRawNode() }
+            )
+        }
+        val launched = runCatching {
+            appContext.startActivity(intent); true
+        }.getOrDefault(false)
+        if (!launched) {
+            return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "no_handler_app",
+                "Failed: no $what app could be opened."
+            )
+        }
+        if (service == null) {
+            delay(OPEN_APP_SETTLE_MS)
+            return contractOutcome(
+                call, VerifiedContract.PERMISSION_MISSING,
+                "launched_but_foreground_unverified_" +
+                    "accessibility_off",
+                "Launched the $what, but it is unverified " +
+                    "because Accessibility is off. Do not " +
+                    "claim it opened; ask the user to enable " +
+                    "Nova Accessibility.",
+                permissionSettingsAction =
+                    "android.settings.ACCESSIBILITY_SETTINGS"
+            )
+        }
+        val poll = pollForeground(
+            service = service,
+            beforePackage = beforeSnap?.packageName.orEmpty(),
+            beforeHash = beforeHash,
+            expectedPackages = emptySet(),
+            timeoutMs = OPEN_URL_SETTLE_MS
+        )
+        return if (poll.verified &&
+            poll.afterPackage != appContext.packageName
+        ) {
+            contractOutcome(
+                call, VerifiedContract.VERIFIED_SUCCESS, "",
+                successDetail, screenChanged = true
+            )
+        } else {
+            contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "foreground_not_verified: " +
+                    "activePackage=${poll.afterPackage}",
+                "Launched the $what but could not verify " +
+                    "it in the foreground " +
+                    "(activePackage=${poll.afterPackage}). " +
+                    "Do not claim it opened.",
+                screenChanged = false
+            )
+        }
+    }
 
     private fun setAlarm(call: ToolCall): ToolOutcome {
         val time = AgentLogic.validAlarm(
@@ -1645,21 +2794,113 @@ class ToolExecutor(
         }
     }
 
-    private fun openUrl(call: ToolCall): ToolOutcome {
-        val url = AgentLogic.validHttpUrl(call.args["url"])
-            ?: return ToolOutcome(
-                ToolDecision.EXECUTE,
-                "open_url only opens verified http/https URLs."
+    /**
+     * PART2 open_url: normalize to https (bare domain and
+     * http upgraded, other schemes refused), ACTION_VIEW
+     * with NEW_TASK, settle/poll up to 1800 ms, and verify
+     * the foreground really changed to a browser/target app
+     * with a real title/snippet. Anything else (chooser,
+     * same screen, blank snippet, snippet that is only the
+     * host) is FAILED_NO_EFFECT; without accessibility it
+     * is PERMISSION_MISSING (launched, unverified). The
+     * model may describe only verifiedScreenSnippet.
+     */
+    private suspend fun openUrl(call: ToolCall): ToolOutcome {
+        val url = VerifiedContract.normalizeUrl(call.args["url"])
+            ?: return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "invalid_or_blocked_url",
+                "open_url only opens http/https URLs or bare " +
+                    "domains (normalized to https); other " +
+                    "schemes are refused."
             )
-        return runCatching {
+        val service = ShadowAccessibilityService.instance
+        val beforeSnap = runCatching {
+            service?.captureSnapshot()
+        }.getOrNull()
+        val beforeHash = beforeSnap?.let { snap ->
+            ScrollLogic.contentHash(
+                snap.packageName,
+                snap.elements.map { it.toRawNode() }
+            )
+        }
+        val launched = runCatching {
             appContext.startActivity(
                 Intent(Intent.ACTION_VIEW, Uri.parse(url))
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
-            ToolOutcome(ToolDecision.EXECUTE, "Done: opened $url")
-        }.getOrElse {
-            ToolOutcome(
-                ToolDecision.EXECUTE, "Could not open $url"
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            return contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                "no_browser_or_handler",
+                "Could not open $url (no browser/handler app)."
+            )
+        }
+        if (service == null) {
+            delay(OPEN_APP_SETTLE_MS)
+            return contractOutcome(
+                call, VerifiedContract.PERMISSION_MISSING,
+                "launched_but_foreground_unverified_" +
+                    "accessibility_off",
+                "Launched $url, but the opened page is " +
+                    "unverified because Accessibility is off. " +
+                    "Do not claim the page opened or describe " +
+                    "its content; ask the user to enable Nova " +
+                    "Accessibility.",
+                permissionSettingsAction =
+                    "android.settings.ACCESSIBILITY_SETTINGS"
+            )
+        }
+        val poll = pollForeground(
+            service = service,
+            beforePackage = beforeSnap?.packageName.orEmpty(),
+            beforeHash = beforeHash,
+            // Any changed non-chooser package is the
+            // browser/deep-link target; activePackage in the
+            // contract names it exactly.
+            expectedPackages = emptySet(),
+            timeoutMs = OPEN_URL_SETTLE_MS
+        )
+        // Snippet must be real page text, not only the host
+        // in the address bar.
+        val host = VerifiedContract.hostOf(url)
+        val snippetBeyondHost = poll.snippet.lowercase()
+            .replace(host, " ")
+            .replace("www.", " ")
+            .filter { it.isLetterOrDigit() }
+        val verified = poll.verified &&
+            snippetBeyondHost.length >= 3 &&
+            poll.afterPackage != appContext.packageName
+        return if (verified) {
+            expectedPackage = poll.afterPackage
+            contractOutcome(
+                call, VerifiedContract.VERIFIED_SUCCESS, "",
+                "Done: opened $url in ${poll.afterPackage}. " +
+                    "Describe only verifiedScreenSnippet; " +
+                    "call get_screen_elements or see_screen " +
+                    "for more of the page.",
+                screenChanged = true
+            )
+        } else {
+            contractOutcome(
+                call, VerifiedContract.FAILED_NO_EFFECT,
+                if (poll.afterPackage.contains("intentresolver")) {
+                    "app_chooser_opened_user_must_pick_browser"
+                } else {
+                    "foreground_not_verified: " +
+                        "activePackage=${poll.afterPackage}"
+                },
+                "Launched $url but could not verify a " +
+                    "browser/target page with a real title " +
+                    "within ${OPEN_URL_SETTLE_MS}ms " +
+                    "(activePackage=${poll.afterPackage}). " +
+                    "Do not claim the page opened and do not " +
+                    "describe its content. Retry once with " +
+                    "web_search or get_screen_elements, or " +
+                    "tell the user honestly.",
+                screenChanged = false
             )
         }
     }
@@ -1804,32 +3045,47 @@ class ToolExecutor(
     }
 
     /**
-     * Mobile data / hotspot (Android 10+ no silent toggle):
+     * Connectivity toggles (wifi / mobile_data / bluetooth /
+     * hotspot / location; Android 10+ no silent toggle):
      * Quick Settings tile -> inspect isChecked/stateDescription ->
      * tap only when state != enable -> verify. Fallbacks:
-     * Internet connectivity panel (API 29+), TetherSettings /
-     * wireless settings with indexed switch tap + verify.
-     * Never claims success without a verified state.
+     * system panel / TetherSettings / wireless settings with
+     * indexed switch tap + verify. Never claims success
+     * without a verified state; panel-only fallback is
+     * honest (wrapper: FAILED_NO_EFFECT / PERMISSION_MISSING
+     * when accessibility is off).
      */
+    /** Panel/settings fallback per connectivity kind. */
+    private fun connectivityFallback(kind: String): Boolean =
+        when (kind) {
+            "hotspot" -> ReliabilityLogic.hotspotFallbacks()
+                .any { launchSpec(it) }
+            "wifi" -> ReliabilityLogic.systemPanel(
+                "wifi", Build.VERSION.SDK_INT
+            )?.let { launchSpec(it) } ?: false
+            "bluetooth" -> ReliabilityLogic.systemPanel(
+                "bluetooth", Build.VERSION.SDK_INT
+            )?.let { launchSpec(it) } ?: false
+            "location" -> ReliabilityLogic.systemPanel(
+                "location", Build.VERSION.SDK_INT
+            )?.let { launchSpec(it) } ?: false
+            else -> launchSpec(
+                ReliabilityLogic.mobileDataFallback(
+                    Build.VERSION.SDK_INT
+                )
+            )
+        }
+
     private suspend fun toggleConnectivity(
         call: ToolCall,
         kind: String
     ): ToolOutcome {
         val enable = ScrollLogic.boolArg(call.args["enable"])
-        val label = if (kind == "hotspot") "Hotspot" else "Mobile data"
+        val label = VerifiedContract.connectivityLabel(kind)
         val service = ShadowAccessibilityService.instance
         if (service == null) {
             onAccessibilityNeeded()
-            val fallback = if (kind == "hotspot") {
-                ReliabilityLogic.hotspotFallbacks()
-                    .any { launchSpec(it) }
-            } else {
-                launchSpec(
-                    ReliabilityLogic.mobileDataFallback(
-                        Build.VERSION.SDK_INT
-                    )
-                )
-            }
+            val fallback = connectivityFallback(kind)
             return ToolOutcome(
                 ToolDecision.EXECUTE,
                 if (fallback) {
@@ -1893,16 +3149,7 @@ class ToolExecutor(
             }
         }
         // 2) Fallback settings/panel + indexed switch.
-        val opened = if (kind == "hotspot") {
-            ReliabilityLogic.hotspotFallbacks()
-                .any { launchSpec(it) }
-        } else {
-            launchSpec(
-                ReliabilityLogic.mobileDataFallback(
-                    Build.VERSION.SDK_INT
-                )
-            )
-        }
+        val opened = connectivityFallback(kind)
         if (!opened) {
             return ToolOutcome(
                 ToolDecision.EXECUTE,
@@ -2219,14 +3466,53 @@ class ToolExecutor(
         "get_device_context" -> "checked device context"
         "read_clipboard_for_user" -> "read clipboard"
         "submit_active_input" -> "submitted input"
+        "global_action" ->
+            "did global ${call.args["action"].orEmpty()}"
+        "element_action" ->
+            "did ${call.args["action"].orEmpty()} on element"
+        "gesture" -> "did ${call.args["action"].orEmpty()} gesture"
+        "device_control" ->
+            "did device ${call.args["action"].orEmpty()}"
+        "toggle_connectivity" ->
+            "toggled ${call.args["kind"].orEmpty()}"
+        "prepare_email" -> "prepared email draft"
+        "create_calendar_event" -> "prepared calendar draft"
         else -> call.name
     }
 }
 
 
 private const val OPEN_APP_WAIT_MS = 3_000L
-private const val OPEN_APP_POLL_MS = 150L
 private const val OPEN_APP_SETTLE_MS = 800L
+
+/** open_url foreground settle cap (PART2: up to 1800 ms). */
+private const val OPEN_URL_SETTLE_MS = 1_800L
+private const val FOREGROUND_POLL_MS = 150L
+
+/**
+ * PART2 hash-verified tools: VERIFIED_SUCCESS only when the
+ * screen hash changed (tap/long-press/type/scroll family,
+ * globals, element/gesture actions).
+ */
+private val HASH_TOOLS = setOf(
+    "tap_element", "long_press", "tap_coordinates",
+    "swipe_gesture", "scroll", "scroll_and_find",
+    "type_text", "type_and_submit", "press_enter",
+    "submit_active_input", "go_home", "go_back",
+    "global_action", "element_action", "gesture"
+)
+
+/**
+ * PART2 foreground-verified intent tools: VERIFIED_SUCCESS
+ * only when package/hash changed after launch (open_url and
+ * open_app verify themselves with a poll, direct contract).
+ */
+private val FOREGROUND_TOOLS = setOf(
+    "web_search", "youtube_search", "maps_navigate",
+    "prepare_call", "prepare_sms", "prepare_whatsapp",
+    "open_system_panel", "set_alarm", "set_timer",
+    "open_settings", "prepare_email", "create_calendar_event"
+)
 
 private val SNAPSHOT_TOOLS = setOf(
     "open_app", "open_app_and_wait", "scroll", "go_home", "go_back"
@@ -2243,7 +3529,13 @@ private val NATIVE_TOOLS = setOf(
     "toggle_mobile_data", "toggle_hotspot",
     "get_unread_notifications", "reply_notification",
     "media_control", "run_routine", "create_routine",
-    "get_device_context", "read_clipboard_for_user"
+    "get_device_context", "read_clipboard_for_user",
+    // v1.5.18 PART4: SafetyGate pre-check, then routing;
+    // global/element/gesture check accessibility inside and
+    // return PERMISSION_MISSING when it is off.
+    "global_action", "element_action", "gesture",
+    "device_control", "toggle_connectivity",
+    "prepare_email", "create_calendar_event"
 )
 
 private val UNGUARDED_TOOLS = setOf(
@@ -2266,5 +3558,8 @@ private val SCREEN_TOOLS = setOf(
     "press_enter", "scroll_and_find", "web_search",
     "tap_coordinates", "long_press", "swipe_gesture", "open_url",
     "toggle_mobile_data", "toggle_hotspot", "youtube_search",
-    "maps_navigate", "open_system_panel"
+    "maps_navigate", "open_system_panel",
+    "global_action", "element_action", "gesture",
+    "toggle_connectivity", "prepare_email",
+    "create_calendar_event"
 )

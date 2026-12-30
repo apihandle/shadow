@@ -114,6 +114,10 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // v1.5.18: external overlay sheet must never show over
+        // Nova herself (stack/loop); in-app UI owns it here.
+        com.shadow.agent.overlay.OverlayVisibility
+            .setMainActivityForeground(true)
         // Wake word (v1.5.14): re-arm on every foreground return
         // when opted in (service.start checks mic permission and
         // publishes the exact reason if it cannot start).
@@ -134,6 +138,8 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
     }
 
     override fun onPause() {
+        com.shadow.agent.overlay.OverlayVisibility
+            .setMainActivityForeground(false)
         com.shadow.agent.core.NovaHapticsController
             .clearForegroundView(window.decorView)
         com.shadow.agent.security.BiometricGate.unregister(this)

@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.17 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.18 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -298,9 +298,8 @@ coordinate taps.
 spikes are flushed and never reach inference, steady room
 noise raises the floor until the gate closes, and an 800 ms
 hangover keeps the gate open across the "Hey … Nova" pause.
-Trigger is one strong hit >= 0.88 or two consecutive hits
->= threshold (default 0.72, slider 0.50-0.95; a stored user
-threshold is preserved), 2.5 s cooldown, haptic + chime +
+Trigger is two consecutive hits >= threshold (default 0.80,
+slider 0.55-0.95; no single-hit path), 3.5 s cooldown, haptic + chime +
 orb pulse on detection. A 3 s RAM-only PCM ring buffer keeps
 the trailing audio, so a one-breath command ("Hey Nova, kal
 alarm lagao") spoken during detection lag is streamed into
@@ -318,3 +317,32 @@ confidence with peak hold, and the threshold slider. Home
 Voice card reads Listening with a clean, unclipped Hey Nova
 tag. 46 tools unchanged; model asset untouched by this
 release's code changes.
+
+## v1.5.18 — Live session & audio reliability audit
+
+Gemini Live / mic / playback hardening only; model, voice and
+thinking defaults, the one-breath wake-audio queue and the tool
+dispatch contract are unchanged. Every WebSocket session now
+carries a generation, so stale callbacks from a replaced socket
+(rapid connect/disconnect/mode-switch) can no longer complete
+setup, play audio, run tools or kill the new session, and
+lifecycle transitions are serialized so a second socket can
+never leak over a live one. A send the socket rejects is never
+reported as success: typed text and wake audio are re-queued
+for the next setup, and setup/tool-response failures surface
+in the UI with a structured log event. Tool calls dispatch one
+at a time in arrival order behind a bounded queue. Setup
+timeout, transport failure and a server-ended session all
+enter the same jittered exponential-backoff auto-reconnect
+(1s/2s/4s/8s, max 4, paused offline); when backoff is
+exhausted, a network return starts a fresh capped cycle
+instead of waiting for a manual Retry. Mic start/stop are
+serialized with a per-session generation (no leaked or
+resurrected AudioRecord, no dying capture loop releasing the
+new session's AEC/NS), capture read errors surface instead of
+leaving a fake Listening state, and TTS playback moves to a
+bounded queue with a single writer coroutine so the WebSocket
+thread never blocks in a streaming write and barge-in flush
+never waits behind one. Message, pending-text and playback
+queues are all capped; native effect/record/track handles are
+released exactly once on every path.

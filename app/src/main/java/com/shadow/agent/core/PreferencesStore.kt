@@ -29,9 +29,11 @@ data class ShadowPreferences(
     val appearanceMode: AppearanceMode = ThemeLogic.DEFAULT,
     /** Wake-word opt-in (v1.5.3). OFF by default; no model bundled yet. */
     val wakeWordOptIn: Boolean = false,
-    /** Wake sensitivity: 0.50-0.95, default 0.72 (v1.5.17).
-     * A value the user already stored is preserved as-is. */
-    val wakeThreshold: Float = 0.72f,
+    /** Wake sensitivity: 0.55-0.95, default 0.80 (v1.5.18).
+     * A value the user stored is preserved (clamped to the new
+     * slider range); a stored old default 0.72 migrates to
+     * 0.80 — see [PreferencesStore.sanitizeWakeThreshold]. */
+    val wakeThreshold: Float = 0.80f,
     /**
      * Biometric lock opt-in (v1.5.6): gates API-key view and Tier-2
      * confirmed actions. OFF by default; can only turn on when
@@ -90,7 +92,9 @@ class PreferencesStore(
                 stored[KEY_APPEARANCE_MODE]
             ),
             wakeWordOptIn = stored[KEY_WAKE_WORD_OPT_IN] ?: false,
-            wakeThreshold = (stored[KEY_WAKE_THRESHOLD] ?: 0.72f).coerceIn(0.50f, 0.95f),
+            wakeThreshold = sanitizeWakeThreshold(
+                stored[KEY_WAKE_THRESHOLD]
+            ),
             biometricLockEnabled =
                 stored[KEY_BIOMETRIC_LOCK] ?: false,
             novaLanguage = NovaLanguage.decode(
@@ -147,7 +151,10 @@ class PreferencesStore(
 
     suspend fun setWakeThreshold(threshold: Float) {
         dataStore.edit {
-            it[KEY_WAKE_THRESHOLD] = threshold.coerceIn(0.50f, 0.95f)
+            it[KEY_WAKE_THRESHOLD] =
+                threshold.coerceIn(
+                    MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD
+                )
         }
     }
 
@@ -215,6 +222,31 @@ class PreferencesStore(
 
     companion object {
         const val DEFAULT_CURSOR_THEME = "MINIMAL_WHITE"
+
+        /** Wake slider range + default (v1.5.18). Keep in sync
+         * with WakeWordConstants MIN/MAX/THRESHOLD. */
+        const val MIN_WAKE_THRESHOLD = 0.55f
+        const val MAX_WAKE_THRESHOLD = 0.95f
+        const val DEFAULT_WAKE_THRESHOLD = 0.80f
+        /** Pre-v1.5.18 default; a stored copy migrates up. */
+        const val LEGACY_WAKE_THRESHOLD = 0.72f
+
+        /**
+         * Pure wake-threshold sanitizer: unset -> 0.80; a
+         * stored legacy default (0.72, written by the old
+         * slider default) -> 0.80 so the stricter trigger
+         * actually reaches existing installs; any other stored
+         * user choice is preserved, clamped to 0.55-0.95.
+         */
+        fun sanitizeWakeThreshold(stored: Float?): Float =
+            when {
+                stored == null -> DEFAULT_WAKE_THRESHOLD
+                stored == LEGACY_WAKE_THRESHOLD ->
+                    DEFAULT_WAKE_THRESHOLD
+                else -> stored.coerceIn(
+                    MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD
+                )
+            }
 
         private val KEY_CURSOR_THEME = stringPreferencesKey("cursor_theme")
         private val KEY_SAFETY_STRICT_MODE =

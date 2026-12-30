@@ -345,8 +345,12 @@ object LiveProtocol {
         ))
         add(declaration(
             "open_url",
-            "Open a verified http/https URL in the browser.",
-            mapOf("url" to "Full https:// URL.")
+            "Open a URL in the browser (bare domains and http " +
+                "are normalized to https; other schemes are " +
+                "refused). Result is a verified contract: only " +
+                "VERIFIED_SUCCESS means the page really opened, " +
+                "and only verifiedScreenSnippet may be described.",
+            mapOf("url" to "URL or bare domain, e.g. example.com.")
         ))
         add(typedDeclaration(
             "toggle_mobile_data",
@@ -645,6 +649,146 @@ object LiveProtocol {
                 "granted the result explains the one Settings " +
                 "step; never invent numbers.",
             emptyMap()
+        ))
+        // ---- v1.5.18 PART4: missing capabilities only ---------
+        // Existing 46 tools are unchanged; these 7 fill the
+        // gaps (globals, element/gesture actions, hardware,
+        // QS toggles, email/calendar drafts). Total 53.
+        add(declaration(
+            "global_action",
+            "Android global action: home, back, recents, " +
+                "notifications (open shade), " +
+                "dismiss_notifications (close shade, Android " +
+                "12+), quick_settings, lock_screen (Android " +
+                "9+), power_dialog, split_screen. Verified by " +
+                "screen change; unchanged = FAILED_NO_EFFECT.",
+            mapOf("action" to "One of the listed actions.")
+        ))
+        add(typedDeclaration(
+            "element_action",
+            "Act on one element by index (preferred) or query: " +
+                "double_tap, set_progress (sliders, with " +
+                "valuePercent 0..100, verified by value " +
+                "readback), expand, collapse, dismiss, " +
+                "show_on_screen. Hash-verified; blocked on " +
+                "password/OTP and banking/UPI/payment screens.",
+            listOf(
+                Triple("action", "STRING",
+                    "double_tap | set_progress | expand | " +
+                        "collapse | dismiss | show_on_screen."),
+                Triple("index", "INTEGER",
+                    "Element index from the latest snapshot."),
+                Triple("query", "STRING",
+                    "Visible text/label (if no index)."),
+                Triple("valuePercent", "INTEGER",
+                    "set_progress only: 0..100.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "gesture",
+            "Coordinate gesture, normalized 0..1000: " +
+                "double_tap at (x1,y1); drag or swipe " +
+                "(x1,y1)->(x2,y2), drag holds longer so items " +
+                "actually move; pinch_in / pinch_out around " +
+                "(x1,y1) (default centre) for zoom. " +
+                "Hash-verified; blocked inside banking/UPI/" +
+                "payment apps and on password/OTP controls.",
+            listOf(
+                Triple("action", "STRING",
+                    "double_tap | drag | swipe | pinch_in | " +
+                        "pinch_out."),
+                Triple("x1", "NUMBER", "Start/centre X, 0..1000."),
+                Triple("y1", "NUMBER", "Start/centre Y, 0..1000."),
+                Triple("x2", "NUMBER", "End X (drag/swipe)."),
+                Triple("y2", "NUMBER", "End Y (drag/swipe)."),
+                Triple("durationMs", "INTEGER",
+                    "Optional duration; drag min 600.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "device_control",
+            "Hardware control with state readback: " +
+                "set_volume / volume_up / volume_down / mute / " +
+                "unmute per stream (music, ring, alarm, " +
+                "notification, call, system; levelPercent " +
+                "0..100 for set_volume), set_brightness " +
+                "(levelPercent 0..100), auto_rotate " +
+                "(enable true/false), flashlight_on/off. " +
+                "Brightness/auto-rotate need the Modify " +
+                "system settings grant; without it the result " +
+                "is PERMISSION_MISSING and that Settings page " +
+                "opens for the user.",
+            listOf(
+                Triple("action", "STRING",
+                    "set_volume | volume_up | volume_down | " +
+                        "mute | unmute | set_brightness | " +
+                        "auto_rotate | flashlight_on | " +
+                        "flashlight_off."),
+                Triple("stream", "STRING",
+                    "music (default) | ring | alarm | " +
+                        "notification | call | system."),
+                Triple("levelPercent", "INTEGER",
+                    "0..100 for set_volume/set_brightness."),
+                Triple("enable", "BOOLEAN",
+                    "auto_rotate: true = on, false = off.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "toggle_connectivity",
+            "Turn wifi, mobile_data, bluetooth, hotspot or " +
+                "location on/off via the Quick Settings tile / " +
+                "settings switch, verified by tile/switch " +
+                "state before confirming (Android blocks " +
+                "silent toggles). Panel fallback is honest " +
+                "when state cannot be verified. Prefer this " +
+                "for wifi/bluetooth/location; " +
+                "toggle_mobile_data/toggle_hotspot still work.",
+            listOf(
+                Triple("kind", "STRING",
+                    "wifi | mobile_data | bluetooth | " +
+                        "hotspot | location."),
+                Triple("enable", "BOOLEAN",
+                    "true = on, false = off.")
+            ),
+            required = listOf("kind", "enable")
+        ))
+        add(typedDeclaration(
+            "prepare_email",
+            "Draft-only: open the email composer with to/" +
+                "subject/body filled. NEVER sends; the user " +
+                "taps send themselves. Password/OTP/PIN text " +
+                "is blocked by SafetyGate.",
+            listOf(
+                Triple("to", "STRING", "Recipient email."),
+                Triple("subject", "STRING", "Optional subject."),
+                Triple("body", "STRING", "Optional body draft.")
+            ),
+            required = listOf("to")
+        ))
+        add(typedDeclaration(
+            "create_calendar_event",
+            "Draft-only: open the calendar event editor " +
+                "prefilled (title, beginIso local time like " +
+                "2026-12-31T10:00, durationMinutes, " +
+                "description, location). NEVER saves silently; " +
+                "the user taps Save themselves, so never claim " +
+                "the event is created, only that the editor " +
+                "opened with the draft.",
+            listOf(
+                Triple("title", "STRING", "Event title."),
+                Triple("beginIso", "STRING",
+                    "Local begin: 2026-12-31T10:00 or " +
+                        "2026-12-31 (09:00)."),
+                Triple("durationMinutes", "INTEGER",
+                    "Optional, default 60."),
+                Triple("description", "STRING",
+                    "Optional description."),
+                Triple("location", "STRING", "Optional place.")
+            ),
+            required = listOf("title", "beginIso")
         ))
     }
 
@@ -1038,6 +1182,43 @@ object LiveProtocol {
         "pomodoro_timer" -> PlannedAction(
             AgentActionType.WAIT, text = "study pomodoro timer"
         )
+        // v1.5.18 PART4 tiers: globals/hardware/toggles/drafts
+        // are WAIT (screen phrases still hard-block in
+        // evaluate); element_action is TAP so a "Delete"
+        // target still hits the destructive confirmation;
+        // gesture is SWIPE plus the executor's blind-gesture
+        // hard block (payment app / password / OTP control).
+        // Draft text deliberately avoids sending phrases: the
+        // intents can never send/save, and the executor
+        // hard-blocks password/OTP/PIN draft content.
+        "global_action" -> PlannedAction(
+            AgentActionType.WAIT,
+            text = "global " + call.args["action"].orEmpty()
+        )
+        "element_action" -> PlannedAction(
+            AgentActionType.TAP,
+            text = call.args["query"]
+                ?: call.args["index"].orEmpty()
+        )
+        "gesture" -> PlannedAction(
+            AgentActionType.SWIPE,
+            text = "gesture " + call.args["action"].orEmpty()
+        )
+        "device_control" -> PlannedAction(
+            AgentActionType.WAIT,
+            text = "device " + call.args["action"].orEmpty() +
+                " " + call.args["stream"].orEmpty()
+        )
+        "toggle_connectivity" -> PlannedAction(
+            AgentActionType.WAIT,
+            text = "toggle " + call.args["kind"].orEmpty()
+        )
+        "prepare_email" -> PlannedAction(
+            AgentActionType.WAIT, text = "prepare email draft"
+        )
+        "create_calendar_event" -> PlannedAction(
+            AgentActionType.WAIT, text = "prepare calendar draft"
+        )
         else -> null
     }
 
@@ -1097,7 +1278,14 @@ object LiveProtocol {
         // accessibility; screen OCR checks inside the executor.
         "extract_text_from_image", "get_focus_stats",
         "scan_qr_code", "set_nova_language", "set_study_dnd",
-        "pomodoro_timer"
+        "pomodoro_timer",
+        // v1.5.18: hardware + draft intents + QS panel
+        // fallback work without accessibility (foreground
+        // verification is then honestly PERMISSION_MISSING).
+        // global_action / element_action / gesture need the
+        // service and are deliberately NOT optional.
+        "device_control", "toggle_connectivity",
+        "prepare_email", "create_calendar_event"
     )
 
     /** Parses one server text frame into zero or more events. */

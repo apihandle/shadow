@@ -1,6 +1,6 @@
 {
   "consecutive_hits": 2,
-  "cooldown_seconds": 2.5,
+  "cooldown_seconds": 3.5,
   "fft_length": 1024,
   "frame_length": 640,
   "frame_step": 320,
@@ -16,6 +16,6 @@
   "rms_gate_threshold": 0.008,
   "sample_rate": 16000,
   "step_samples": 1600,
-  "threshold": 0.72,
+  "threshold": 0.8,
   "window_samples": 24000
 }

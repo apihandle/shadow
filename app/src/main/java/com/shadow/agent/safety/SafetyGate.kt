@@ -213,6 +213,30 @@ class SafetyGate {
         else -> null
     }
 
+    /**
+     * Hard block for draft-compose text (v1.5.18 prepare_email /
+     * create_calendar_event): a draft must never carry a
+     * password, OTP/PIN/CVV/UPI-PIN code or factory-reset /
+     * device-admin instruction out of the phone, even though
+     * composing itself is draft-only and the user taps send /
+     * save themselves. Null = draft text may be composed.
+     */
+    fun draftBlockReason(text: String): String? {
+        val normalized = normalize(text)
+        return when {
+            containsAny(normalized, BLOCKED_PHRASES) ->
+                "This action is blocked for your safety"
+            containsAny(normalized, CODE_ENTRY_PHRASES) ||
+                containsAny(
+                    normalized,
+                    listOf("password", "upi pin", "pin code")
+                ) ->
+                "Nova never sends or saves OTP, PIN or " +
+                    "password text"
+            else -> null
+        }
+    }
+
     private fun normalize(value: String): String =
         " " + value.lowercase()
             .replace(Regex("[^a-z0-9 ]"), " ")

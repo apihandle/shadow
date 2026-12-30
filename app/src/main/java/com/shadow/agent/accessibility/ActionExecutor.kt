@@ -44,7 +44,14 @@ data class TapResult(
     val succeeded: Boolean
         get() = status == "CLICK_OK_CHANGED" ||
             status == "GESTURE_OK_CHANGED" ||
-            status == "LONG_PRESS_OK"
+            status == "LONG_PRESS_OK" ||
+            status == "DOUBLE_TAP_OK" ||
+            status == "SET_PROGRESS_OK" ||
+            status == "EXPAND_OK" || status == "COLLAPSE_OK" ||
+            status == "DISMISS_OK" ||
+            status == "SHOW_ON_SCREEN_OK" ||
+            status == "DRAG_OK" || status == "PINCH_OK" ||
+            status == "SWIPE_OK"
 }
 
 /** Type + submit outcome. */
@@ -1308,6 +1315,11 @@ class ActionExecutor(
         )
         delay(CURSOR_SETTLE_MS)
         cursorOverlayManager.triggerRipple()
+        // PART2: long-press is hash-verified like tap. A
+        // performed long-click with an unchanged screen is
+        // NO_EFFECT_SCREEN_UNCHANGED, never claimed success
+        // (e.g. text-selection handles the tree cannot see).
+        val longPressBeforeHash = hashOf(shownSnapshot ?: snapshot)
         val node = findLiveNodeFor(shownFresh) {
             it.isLongClickable
         }
@@ -1320,9 +1332,21 @@ class ActionExecutor(
             @Suppress("DEPRECATION")
             runCatching { node.recycle() }
             if (pressed) {
-                return TapResult(
-                    "LONG_PRESS_OK", tier = ClickTier.NODE.name
-                )
+                return if (waitHashChange(longPressBeforeHash)) {
+                    TapResult(
+                        "LONG_PRESS_OK",
+                        "SCREEN_CHANGED via NODE tier",
+                        screenChanged = true,
+                        tier = ClickTier.NODE.name
+                    )
+                } else {
+                    TapResult(
+                        ReliabilityLogic.NO_EFFECT,
+                        ReliabilityLogic.NO_EFFECT_GUIDANCE,
+                        screenChanged = false,
+                        tier = ClickTier.NODE.name
+                    )
+                }
             }
         }
         // Gesture long-press: same point verification as the
@@ -1353,11 +1377,25 @@ class ActionExecutor(
             moveTo(shownFresh.centerX.toFloat(), shownFresh.centerY.toFloat())
         }
         val done = dispatchGesture(path, LONG_PRESS_MS)
-        return TapResult(
-            if (done) "LONG_PRESS_OK" else "FAILED",
-            "long-press gesture",
-            tier = ClickTier.GESTURE.name
-        )
+        if (!done) {
+            return TapResult(
+                "FAILED", "long-press gesture",
+                screenChanged = false, tier = ClickTier.GESTURE.name
+            )
+        }
+        return if (waitHashChange(longPressBeforeHash)) {
+            TapResult(
+                "LONG_PRESS_OK",
+                "SCREEN_CHANGED via GESTURE tier",
+                screenChanged = true, tier = ClickTier.GESTURE.name
+            )
+        } else {
+            TapResult(
+                ReliabilityLogic.NO_EFFECT,
+                ReliabilityLogic.NO_EFFECT_GUIDANCE,
+                screenChanged = false, tier = ClickTier.GESTURE.name
+            )
+        }
     }
 
     /**
@@ -1437,20 +1475,508 @@ class ActionExecutor(
     }
 
     /** Global-action system shortcuts (notifications, recents...). */
-    fun globalSystemAction(action: String): Boolean {
-        val global = when (action) {
+    fun globalSystemAction(action: String): Boolean =
+        globalAction(action)
+
+    /**
+     * v1.5.18 PART4 global_action: recents, notification shade
+     * open/dismiss (dismiss API 31+), quick settings, lock
+     * (API 28+), power dialog, split-screen toggle, home, back.
+     * False = unknown action, API too old, or the system
+     * refused; the caller hash/foreground-verifies the effect
+     * and reports FAILED_NO_EFFECT when nothing changed.
+     */
+    fun globalAction(action: String): Boolean {
+        val parsed = VerifiedContract.parseGlobalAction(action)
+            ?: return false
+        val minSdk = VerifiedContract.globalActionMinSdk(parsed)
+            ?: return false
+        if (Build.VERSION.SDK_INT < minSdk) return false
+        val global = when (parsed) {
+            "home" -> AccessibilityService.GLOBAL_ACTION_HOME
+            "back" -> AccessibilityService.GLOBAL_ACTION_BACK
+            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
             "notifications" ->
                 AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
+            "dismiss_notifications" -> {
+                // Inline guard so NewApi lint sees the gate.
+                if (Build.VERSION.SDK_INT < 31) return false
+                AccessibilityService
+                    .GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
+            }
             "quick_settings" ->
                 AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
-            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
             "lock_screen" -> {
                 if (Build.VERSION.SDK_INT < 28) return false
                 AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN
             }
+            "power_dialog" ->
+                AccessibilityService.GLOBAL_ACTION_POWER_DIALOG
+            "split_screen" ->
+                AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN
             else -> return false
         }
         return service.performGlobalAction(global)
+    }
+
+    /** Fresh (target, raw, snapshot) for element_action. */
+    private fun resolveFreshElement(
+        index: Int?,
+        query: String?
+    ): Triple<RawNode, List<RawNode>, ScreenSnapshot>? {
+        val snapshot = service.captureSnapshot()
+        val raw = snapshot.elements.map { it.toRawNode() }
+        val cached = AgentLogic.resolveIndexedOrQuery(
+            service.indexedCache, raw, index, query
+        ) ?: return null
+        val fresh = if (index != null && query.isNullOrBlank()) {
+            ReliabilityLogic.freshMatch(cached, raw) ?: return null
+        } else {
+            raw.firstOrNull { it.id == cached.index } ?: RawNode(
+                id = cached.index, text = cached.label,
+                isClickable = cached.isClickable,
+                isEditable = cached.isEditable,
+                isPassword = cached.isPassword,
+                boundsLeft = cached.boundsLeft,
+                boundsTop = cached.boundsTop,
+                boundsRight = cached.boundsRight,
+                boundsBottom = cached.boundsBottom
+            )
+        }
+        return Triple(fresh, raw, snapshot)
+    }
+
+    /**
+     * v1.5.18 PART4 element_action on one indexed/queried
+     * element: double_tap (gesture x2), set_progress
+     * (ACTION_SET_PROGRESS mapped through the node's
+     * RangeInfo, verified by re-reading current value),
+     * expand / collapse / dismiss / show_on_screen (node
+     * actions). Every path is SafetyGate hard-block checked
+     * (password/OTP target, banking/UPI/payment foreground)
+     * and hash-verified, except set_progress (value readback)
+     * and show_on_screen (fully-on-screen bounds readback),
+     * whose effect may legitimately leave the tree hash
+     * unchanged. Unchanged = NO_EFFECT_SCREEN_UNCHANGED.
+     */
+    suspend fun elementAction(
+        action: String,
+        index: Int?,
+        query: String?,
+        valuePercent: Int? = null
+    ): TapResult {
+        val parsed = VerifiedContract.parseElementAction(action)
+            ?: return TapResult("FAILED", "unknown element action")
+        val (target, raw, snapshot) =
+            resolveFreshElement(index, query)
+                ?: return TapResult(
+                    "NOT_FOUND", query ?: "[$index]"
+                )
+        if (target.isPassword) {
+            return TapResult("BLOCKED", "password field")
+        }
+        if (target.occludedByKeyboard) {
+            return TapResult(
+                "OCCLUDED_BY_KEYBOARD",
+                "Target is behind the keyboard; scroll or " +
+                    "close the keyboard first."
+            )
+        }
+        val ancestor = ScreenLogic.clickableAncestor(raw, target)
+        val label = ReliabilityLogic.labelOf(target).ifBlank {
+            ancestor?.let { ReliabilityLogic.labelOf(it) }.orEmpty()
+        }
+        val hardBlock = safetyGate.hardBlockReason(
+            packageName = snapshot.packageName,
+            targetLabel = label,
+            targetIsPassword = target.isPassword,
+            screenText = snapshot.compactPromptText
+        )
+        if (hardBlock != null) {
+            return TapResult("BLOCKED", hardBlock)
+        }
+        val beforeHash = hashOf(snapshot)
+        cursorOverlayManager.moveTo(target.centerX, target.centerY)
+        cursorOverlayManager.showTapIndicator(
+            target.centerX, target.centerY
+        )
+        delay(CURSOR_SETTLE_MS)
+        return when (parsed) {
+            "double_tap" -> {
+                val metrics = service.resources.displayMetrics
+                val verdict = ClickTierLogic.gesturePointVerdict(
+                    target.centerX, target.centerY,
+                    imeBounds = service.imeWindowBounds(),
+                    safetyBlocked = false,
+                    screenWidthPx = metrics.widthPixels,
+                    screenHeightPx = metrics.heightPixels
+                )
+                if (verdict != "OK") {
+                    TapResult(
+                        "FAILED",
+                        "double-tap gesture skipped: $verdict"
+                    )
+                } else {
+                    val path = Path().apply {
+                        moveTo(
+                            target.centerX.toFloat(),
+                            target.centerY.toFloat()
+                        )
+                    }
+                    val first = dispatchGesture(path, TAP_MS)
+                    delay(DOUBLE_TAP_GAP_MS)
+                    val second = first &&
+                        dispatchGesture(path, TAP_MS)
+                    hashResult(
+                        second, beforeHash, "DOUBLE_TAP_OK",
+                        "double-tap"
+                    )
+                }
+            }
+            "set_progress" -> setProgress(target, valuePercent)
+            "show_on_screen" -> {
+                val performed = performNodeAction(
+                    target,
+                    AccessibilityNodeInfo.ACTION_SHOW_ON_SCREEN
+                )
+                if (!performed) {
+                    TapResult(
+                        "FAILED",
+                        "ACTION_SHOW_ON_SCREEN refused"
+                    )
+                } else {
+                    waitForUiQuiet(maxMs = 600L, debounceMs = 120L)
+                    val metrics = service.resources.displayMetrics
+                    val freshSnap = service.captureSnapshot()
+                    val freshRaw = freshSnap.elements
+                        .map { it.toRawNode() }
+                    val moved = freshRaw.firstOrNull {
+                        label.isNotBlank() &&
+                            ReliabilityLogic.labelOf(it)
+                                .equals(label, ignoreCase = true)
+                    }
+                    val fullyVisible = moved != null &&
+                        moved.boundsLeft >= 0 &&
+                        moved.boundsTop >= 0 &&
+                        moved.boundsRight <= metrics.widthPixels &&
+                        moved.boundsBottom <= metrics.heightPixels &&
+                        !moved.occludedByKeyboard
+                    val changed =
+                        hashOf(freshSnap) != beforeHash
+                    if (fullyVisible || changed) {
+                        TapResult(
+                            "SHOW_ON_SCREEN_OK",
+                            "element fully on screen",
+                            screenChanged = changed
+                        )
+                    } else {
+                        TapResult(
+                            ReliabilityLogic.NO_EFFECT,
+                            ReliabilityLogic.NO_EFFECT_GUIDANCE,
+                            screenChanged = false
+                        )
+                    }
+                }
+            }
+            else -> {
+                val nodeAction = when (parsed) {
+                    "expand" -> AccessibilityNodeInfo.ACTION_EXPAND
+                    "collapse" ->
+                        AccessibilityNodeInfo.ACTION_COLLAPSE
+                    else -> AccessibilityNodeInfo.ACTION_DISMISS
+                }
+                val performed = performNodeAction(
+                    target, nodeAction
+                )
+                hashResult(
+                    performed, beforeHash,
+                    parsed.uppercase() + "_OK", parsed
+                )
+            }
+        }
+    }
+
+    /** ACTION_SET_PROGRESS + RangeInfo current-value readback. */
+    private fun setProgress(
+        target: RawNode,
+        valuePercent: Int?
+    ): TapResult {
+        val percent = valuePercent
+            ?: return TapResult(
+                "FAILED", "set_progress needs valuePercent 0..100"
+            )
+        val node = findLiveNodeFor(target) { true }
+            ?: return TapResult("NOT_FOUND", "progress node gone")
+        try {
+            val range = node.rangeInfo
+                ?: return TapResult(
+                    "FAILED",
+                    "element has no RangeInfo (not a slider/" +
+                        "progress control)"
+                )
+            val span = range.max - range.min
+            if (span <= 0f) {
+                return TapResult("FAILED", "invalid progress range")
+            }
+            val wanted = range.min +
+                span * percent.coerceIn(0, 100) / 100f
+            val args = Bundle().apply {
+                putFloat(
+                    AccessibilityNodeInfo
+                        .ACTION_ARGUMENT_PROGRESS_VALUE,
+                    wanted
+                )
+            }
+            val performed = runCatching {
+                node.performAction(
+                    AccessibilityNodeInfo.ACTION_SET_PROGRESS, args
+                )
+            }.getOrDefault(false)
+            if (!performed) {
+                return TapResult(
+                    "FAILED", "ACTION_SET_PROGRESS refused"
+                )
+            }
+            runCatching { node.refresh() }
+            val current = node.rangeInfo?.current
+            val tolerance = span * 0.03f + 0.01f
+            return if (current != null &&
+                kotlin.math.abs(current - wanted) <= tolerance
+            ) {
+                TapResult(
+                    "SET_PROGRESS_OK",
+                    "progress verified at " +
+                        "${percent.coerceIn(0, 100)}% " +
+                        "(value $current of " +
+                        "${range.min}..${range.max})",
+                    screenChanged = true
+                )
+            } else {
+                TapResult(
+                    ReliabilityLogic.NO_EFFECT,
+                    "progress did not verify (wanted $wanted, " +
+                        "read $current). " +
+                        ReliabilityLogic.NO_EFFECT_GUIDANCE,
+                    screenChanged = false
+                )
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+        }
+    }
+
+    private fun performNodeAction(
+        target: RawNode,
+        actionId: Int
+    ): Boolean {
+        val node = findLiveNodeFor(target) { true } ?: return false
+        val performed = runCatching {
+            node.performAction(actionId)
+        }.getOrDefault(false)
+        @Suppress("DEPRECATION")
+        runCatching { node.recycle() }
+        return performed
+    }
+
+    /** Performed + hash-changed = OK status, else NO_EFFECT. */
+    private suspend fun hashResult(
+        performed: Boolean,
+        beforeHash: String,
+        okStatus: String,
+        what: String
+    ): TapResult {
+        if (!performed) {
+            return TapResult(
+                "FAILED", "$what was refused",
+                screenChanged = false
+            )
+        }
+        return if (waitHashChange(beforeHash)) {
+            TapResult(
+                okStatus, "SCREEN_CHANGED via $what",
+                screenChanged = true
+            )
+        } else {
+            TapResult(
+                ReliabilityLogic.NO_EFFECT,
+                ReliabilityLogic.NO_EFFECT_GUIDANCE,
+                screenChanged = false
+            )
+        }
+    }
+
+    /**
+     * v1.5.18 PART4 gesture tool (normalized 0..1000):
+     * double_tap at (x1,y1), drag (x1,y1)->(x2,y2) with a
+     * long stroke so lists/icons actually drag, pinch_in /
+     * pinch_out as two simultaneous strokes around (x1,y1)
+     * (default centre), swipe (x1,y1)->(x2,y2). Blind
+     * gestures get the tap_coordinates hard verification:
+     * outside the IME window, no password/OTP/payment
+     * control under the start point, never inside a
+     * banking/UPI/payment app. Hash-verified like tap.
+     */
+    suspend fun gestureAction(
+        action: String,
+        x1: Double?, y1: Double?,
+        x2: Double?, y2: Double?,
+        durationMs: Long = 400L
+    ): TapResult {
+        val parsed = VerifiedContract.parseGestureAction(action)
+            ?: return TapResult("FAILED", "unknown gesture")
+        val metrics = service.resources.displayMetrics
+        val startXNorm = x1 ?: 500.0
+        val startYNorm = y1 ?: 500.0
+        val startX = AgentLogic.normToPx(
+            startXNorm, metrics.widthPixels
+        )
+        val startY = AgentLogic.normToPx(
+            startYNorm, metrics.heightPixels
+        )
+        val snapshot = service.captureSnapshot()
+        val atPoint = snapshot.elements
+            .filter { it.bounds.contains(startX, startY) }
+            .minByOrNull {
+                it.bounds.width().toLong() * it.bounds.height()
+            }
+        val label = atPoint?.let {
+            ReliabilityLogic.labelOf(it.toRawNode())
+        }.orEmpty()
+        val hardBlock = safetyGate.hardBlockReason(
+            packageName = snapshot.packageName,
+            targetLabel = label,
+            targetIsPassword = atPoint?.isPassword == true,
+            screenText = snapshot.compactPromptText,
+            includePaymentLabel = true
+        )
+        val verdict = ClickTierLogic.gesturePointVerdict(
+            startX, startY,
+            imeBounds = service.imeWindowBounds(),
+            safetyBlocked = hardBlock != null,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        if (verdict != "OK") {
+            return TapResult(
+                if (hardBlock != null) "BLOCKED" else "FAILED",
+                "gesture skipped: $verdict" +
+                    (hardBlock?.let { " ($it)" } ?: "")
+            )
+        }
+        val beforeHash = hashOf(snapshot)
+        cursorOverlayManager.moveTo(startX, startY)
+        cursorOverlayManager.showTapIndicator(startX, startY)
+        delay(CURSOR_SETTLE_MS)
+        val performed = when (parsed) {
+            "double_tap" -> {
+                val path = Path().apply {
+                    moveTo(startX.toFloat(), startY.toFloat())
+                }
+                val first = dispatchGesture(path, TAP_MS)
+                delay(DOUBLE_TAP_GAP_MS)
+                first && dispatchGesture(path, TAP_MS)
+            }
+            "drag", "swipe" -> {
+                if (x2 == null || y2 == null) {
+                    return TapResult(
+                        "FAILED", "$parsed needs x2 and y2"
+                    )
+                }
+                val endX = AgentLogic.normToPx(
+                    x2, metrics.widthPixels
+                )
+                val endY = AgentLogic.normToPx(
+                    y2, metrics.heightPixels
+                )
+                val path = Path().apply {
+                    moveTo(startX.toFloat(), startY.toFloat())
+                    // Midpoint keeps the stroke a drag, not a
+                    // fling, on lists that track movement.
+                    lineTo(
+                        (startX + endX) / 2f,
+                        (startY + endY) / 2f
+                    )
+                    lineTo(endX.toFloat(), endY.toFloat())
+                }
+                val duration = if (parsed == "drag") {
+                    durationMs.coerceIn(600L, 3_000L)
+                } else {
+                    durationMs.coerceIn(80L, 3_000L)
+                }
+                val done = dispatchGesture(path, duration)
+                cursorOverlayManager.moveTo(endX, endY)
+                done
+            }
+            else -> { // pinch_in / pinch_out: two strokes
+                val near = metrics.widthPixels * 0.06f
+                val far = metrics.widthPixels * 0.20f
+                val (from, to) = if (parsed == "pinch_out") {
+                    near to far
+                } else {
+                    far to near
+                }
+                val left = Path().apply {
+                    moveTo(startX - from, startY.toFloat())
+                    lineTo(startX - to, startY.toFloat())
+                }
+                val right = Path().apply {
+                    moveTo(startX + from, startY.toFloat())
+                    lineTo(startX + to, startY.toFloat())
+                }
+                dispatchMultiGesture(
+                    listOf(left, right),
+                    durationMs.coerceIn(200L, 2_000L)
+                )
+            }
+        }
+        val okStatus = when (parsed) {
+            "double_tap" -> "DOUBLE_TAP_OK"
+            "drag" -> "DRAG_OK"
+            "swipe" -> "SWIPE_OK"
+            else -> "PINCH_OK"
+        }
+        return hashResult(performed, beforeHash, okStatus, parsed)
+    }
+
+    /** Simultaneous multi-stroke gesture (pinch), serialized. */
+    private suspend fun dispatchMultiGesture(
+        paths: List<Path>,
+        durationMs: Long
+    ): Boolean = gestureSerializer.run {
+        val builder = GestureDescription.Builder()
+        paths.forEach { path ->
+            builder.addStroke(
+                GestureDescription.StrokeDescription(
+                    path, 0L, durationMs
+                )
+            )
+        }
+        val completion = CompletableDeferred<Boolean>()
+        val accepted = service.dispatchGesture(
+            builder.build(),
+            object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(
+                    gestureDescription: GestureDescription?
+                ) {
+                    completion.complete(true)
+                }
+
+                override fun onCancelled(
+                    gestureDescription: GestureDescription?
+                ) {
+                    completion.complete(false)
+                }
+            },
+            null
+        )
+        if (!accepted) {
+            false
+        } else {
+            withTimeoutOrNull(durationMs + GESTURE_TIMEOUT_MS) {
+                completion.await()
+            } ?: false
+        }
     }
 
     /**
@@ -1638,6 +2164,7 @@ class ActionExecutor(
             AgentActionType.TYPE
         )
         private const val TAP_MS = 80L
+        private const val DOUBLE_TAP_GAP_MS = 120L
         private const val LONG_PRESS_MS = 600L
         private const val SWIPE_MS = 350L
 

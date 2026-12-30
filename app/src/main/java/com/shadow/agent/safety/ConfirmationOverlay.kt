@@ -11,7 +11,10 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
+import android.util.Log
 import android.widget.TextView
+import com.shadow.agent.overlay.OverlaySheetLogic
+import com.shadow.agent.overlay.OverlayVisibility
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,6 +28,15 @@ import kotlinx.coroutines.withTimeoutOrNull
  * matte monochrome style of the rest of Shadow. [requestApproval]
  * suspends until the user taps Approve or Cancel, and auto-cancels after
  * [TIMEOUT_MS] so an unattended phone never approves by default.
+ *
+ * v1.5.18: the external sheet is NEVER shown while MainActivity
+ * is in the foreground (in-app UI owns the interaction there;
+ * an external sheet over Nova herself stacked/looped), and a
+ * single-instance lock ([OverlayVisibility]) means a second
+ * concurrent request can never stack another sheet. Both
+ * blocks fail closed (return false = not approved), never
+ * approve by default. While the sheet is visible the wake
+ * word is hard-paused via [OverlayVisibility.visible].
  */
 class ConfirmationOverlay(context: Context) {
 
@@ -38,30 +50,75 @@ class ConfirmationOverlay(context: Context) {
     @Volatile
     private var pendingDecision: CompletableDeferred<Boolean>? = null
 
+    private val lock = Any()
+
     suspend fun requestApproval(
         actionDescription: String,
         targetLabel: String,
         verdict: SafetyVerdict
     ): Boolean {
-        dismiss()
+        // Single-instance + foreground gate, fail closed.
+        val gate = OverlaySheetLogic.decide(
+            mainActivityForeground =
+                OverlayVisibility.mainActivityForeground.value,
+            sheetAlreadyVisible = OverlayVisibility.isHeld(
+                OverlayVisibility.TOKEN_CONFIRMATION
+            )
+        )
+        if (gate != OverlaySheetLogic.Decision.SHOW ||
+            !OverlayVisibility.acquire(
+                OverlayVisibility.TOKEN_CONFIRMATION
+            )
+        ) {
+            Log.w(TAG, "confirmation sheet blocked: $gate")
+            return false
+        }
         val decision = CompletableDeferred<Boolean>()
         pendingDecision = decision
-        withContext(Dispatchers.Main) {
-            showCard(actionDescription, targetLabel, verdict, decision)
+        try {
+            withContext(Dispatchers.Main) {
+                showCard(
+                    actionDescription, targetLabel, verdict, decision
+                )
+            }
+            return withTimeoutOrNull(TIMEOUT_MS) {
+                decision.await()
+            } ?: false
+        } finally {
+            // Only the still-current request cleans up: if
+            // dismiss() already resolved this one and a newer
+            // sheet took the lock, never remove/release theirs.
+            val stillCurrent = synchronized(lock) {
+                if (pendingDecision === decision) {
+                    pendingDecision = null
+                    true
+                } else {
+                    false
+                }
+            }
+            if (stillCurrent) {
+                withContext(Dispatchers.Main) {
+                    removeCard()
+                }
+                OverlayVisibility.release(
+                    OverlayVisibility.TOKEN_CONFIRMATION
+                )
+            }
         }
-        val approved = withTimeoutOrNull(TIMEOUT_MS) { decision.await() } ?: false
-        withContext(Dispatchers.Main) {
-            removeCard()
-        }
-        pendingDecision = null
-        return approved
     }
 
     /** Removes the card and resolves any pending request as cancelled. */
     fun dismiss() {
-        pendingDecision?.complete(false)
-        pendingDecision = null
+        val pending = synchronized(lock) {
+            val current = pendingDecision
+            pendingDecision = null
+            current
+        }
+        pending?.complete(false)
         removeCard()
+        OverlayVisibility.release(
+            OverlayVisibility.TOKEN_CONFIRMATION
+        )
     }
 
     private fun showCard(
@@ -142,7 +199,17 @@ class ConfirmationOverlay(context: Context) {
             gravity = Gravity.CENTER
             width = (appContext.resources.displayMetrics.widthPixels * 0.86f).toInt()
         }
-        windowManager.addView(card, layoutParams)
+        val added = runCatching {
+            windowManager.addView(card, layoutParams)
+            true
+        }.onFailure {
+            Log.e(TAG, "confirmation sheet addView failed", it)
+        }.getOrDefault(false)
+        if (!added) {
+            // No overlay route: fail closed, never hang/approve.
+            decision.complete(false)
+            return
+        }
         // Tier-2 prompt cue (v1.5.12): permission-free semantic
         // haptic so the user notices the confirmation card.
         com.shadow.agent.core.NovaHapticsController
@@ -165,6 +232,7 @@ class ConfirmationOverlay(context: Context) {
         }
 
     companion object {
+        private const val TAG = "ConfirmationOverlay"
         private const val TIMEOUT_MS = 60_000L
         private const val COLOR_SURFACE = 0xFF141416.toInt()
         private const val COLOR_BORDER = 0xFF26262A.toInt()
