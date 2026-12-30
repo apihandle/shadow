@@ -91,18 +91,26 @@ class NovaNotificationService : NotificationListenerService() {
             extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)
                 ?: extras?.getCharSequence(Notification.EXTRA_TEXT)
             )?.toString().orEmpty()
+        val sensitive = SuperAssistantLogic.isSensitiveNotification(
+            rawTitle, rawText, packageName
+        )
         return NotificationSummary(
             key = key,
             index = index,
             packageName = packageName,
             title = SuperAssistantLogic.redactNotificationText(rawTitle),
-            text = SuperAssistantLogic.redactNotificationText(rawText),
+            // Sensitive (OTP/banking/UPI/password) bodies are
+            // withheld entirely, not just secret-redacted: the
+            // surrounding text can still leak amounts/parties.
+            text = if (sensitive) {
+                "[sensitive notification - content withheld]"
+            } else {
+                SuperAssistantLogic.redactNotificationText(rawText)
+            },
             postTimeMs = postTime,
             isClearable = isClearable,
             hasReplyAction = replyAction(notification) != null,
-            isSensitive = SuperAssistantLogic.isSensitiveNotification(
-                rawTitle, rawText, packageName
-            )
+            isSensitive = sensitive
         )
     }
 
@@ -167,11 +175,34 @@ class NovaNotificationService : NotificationListenerService() {
         }.getOrDefault(false)
     }
 
-    /** Dismisses one notification by system [key]. */
-    fun dismissByKey(key: String): Boolean = runCatching {
-        cancelNotification(key)
-        true
-    }.getOrDefault(false)
+    /**
+     * Dismisses one notification by system [key], verified: only
+     * clearable notifications, and true only when the key is gone
+     * from the active set afterwards (ongoing/OS-protected
+     * notifications honestly report false).
+     */
+    fun dismissByKey(key: String): Boolean {
+        val target = runCatching { activeNotifications }
+            .getOrNull().orEmpty()
+            .firstOrNull { it.key == key } ?: return false
+        if (!target.isClearable) return false
+        val cancelled = runCatching {
+            cancelNotification(key)
+            true
+        }.getOrDefault(false)
+        if (!cancelled) return false
+        return runCatching { activeNotifications }
+            .getOrNull().orEmpty()
+            .none { it.key == key }
+    }
+
+    /** Dismisses the notification at summary [index], verified. */
+    fun dismissByIndex(index: Int): Boolean {
+        val summary = activeNotificationSummaries(MAX_LIMIT)
+            .getOrNull(index) ?: return false
+        if (!summary.isClearable) return false
+        return dismissByKey(summary.key)
+    }
 
     companion object {
         const val DEFAULT_LIMIT = 20

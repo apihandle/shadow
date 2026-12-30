@@ -65,6 +65,18 @@ class SafetyGate {
             )
         }
 
+        // ---- Remote rules (AdminSync, signed) -----------------------
+        // Additive only: a synced rule can escalate to BLOCKED /
+        // CONFIRM_REQUIRED, never downgrade a built-in verdict and
+        // never disable this gate (remote safetyEnabled is ignored
+        // by AdminSyncLogic on purpose).
+        remoteVerdict(haystack, screen, packageName)?.let { remote ->
+            if (remote.level == RiskLevel.BLOCKED) return remote
+            // CONFIRM from a remote rule: same outcome as the
+            // built-in confirm checks below, return it now.
+            return remote
+        }
+
         // ---- CONFIRM_REQUIRED ----------------------------------------
         if (containsAny(haystack, PAYMENT_PHRASES)) {
             return SafetyVerdict(
@@ -147,6 +159,9 @@ class SafetyGate {
         if (containsAny(label, CODE_ENTRY_PHRASES)) {
             return "Nova never enters OTP or PIN codes"
         }
+        remoteVerdict(label, normalize(screenText), packageName)
+            ?.takeIf { it.level == RiskLevel.BLOCKED }
+            ?.let { return it.reason }
         if (includePaymentPackage &&
             AgentLogic.isPaymentPackage(packageName)
         ) {
@@ -237,6 +252,47 @@ class SafetyGate {
         }
     }
 
+    /** Verdict from synced remote rules, or null when none match. */
+    private fun remoteVerdict(
+        haystack: String,
+        screen: String,
+        packageName: String
+    ): SafetyVerdict? {
+        val rules = remoteRules
+        if (rules.isEmpty()) return null
+        var confirm: SafetyVerdict? = null
+        for (rule in rules) {
+            val matched = when (rule.matchType) {
+                "PACKAGE_NAME" ->
+                    packageName.equals(rule.pattern, ignoreCase = true)
+                "REGEX" -> rule.compiledRegex?.let { regex ->
+                    regex.containsMatchIn(
+                        (haystack + screen).take(2000)
+                    )
+                } ?: false
+                else -> { // KEYWORD phrase match
+                    val phrase = normalize(rule.pattern).trim()
+                    phrase.isNotEmpty() &&
+                        (haystack.contains(" $phrase ") ||
+                            screen.contains(" $phrase "))
+                }
+            }
+            if (!matched) continue
+            val verdict = SafetyVerdict(
+                level = if (rule.riskLevel == "BLOCKED") {
+                    RiskLevel.BLOCKED
+                } else {
+                    RiskLevel.CONFIRM_REQUIRED
+                },
+                reason = "Remote safety rule: " +
+                    rule.name.ifBlank { rule.pattern.take(60) }
+            )
+            if (verdict.level == RiskLevel.BLOCKED) return verdict
+            if (confirm == null) confirm = verdict
+        }
+        return confirm
+    }
+
     private fun normalize(value: String): String =
         " " + value.lowercase()
             .replace(Regex("[^a-z0-9 ]"), " ")
@@ -248,6 +304,52 @@ class SafetyGate {
 
     companion object {
         private const val SHADOW_PACKAGE = "com.shadow.agent"
+
+        /** One signed remote safety rule (AdminSync). */
+        data class RemoteSafetyRule(
+            val name: String,
+            val riskLevel: String,
+            val matchType: String,
+            val pattern: String,
+            val priority: Int = 0,
+            val compiledRegex: Regex? = null
+        )
+
+        @Volatile
+        private var remoteRules: List<RemoteSafetyRule> = emptyList()
+
+        /** Count of currently applied remote rules (diagnostics). */
+        val remoteRuleCount: Int get() = remoteRules.size
+
+        /**
+         * Replaces remote rules with a freshly signature-verified
+         * set. Sanitizes: caps count/pattern length, drops blank
+         * patterns and invalid regexes, keeps priority order.
+         * Rules only ever escalate; an empty set restores pure
+         * built-in behaviour.
+         */
+        fun applyRemoteRules(rules: List<RemoteSafetyRule>) {
+            remoteRules = rules
+                .filter {
+                    it.pattern.isNotBlank() &&
+                        it.pattern.length <= 200
+                }
+                .sortedByDescending { it.priority }
+                .take(200)
+                .mapNotNull { rule ->
+                    if (rule.matchType == "REGEX") {
+                        val compiled = runCatching {
+                            Regex(
+                                rule.pattern,
+                                RegexOption.IGNORE_CASE
+                            )
+                        }.getOrNull() ?: return@mapNotNull null
+                        rule.copy(compiledRegex = compiled)
+                    } else {
+                        rule
+                    }
+                }
+        }
 
         /**
          * Redacts sensitive values from [text] before it leaves the

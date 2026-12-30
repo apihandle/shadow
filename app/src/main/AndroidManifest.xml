@@ -75,6 +75,18 @@
     <uses-permission
         android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
+    <!-- Voice unlock (v1.5.19): brief wake lock to turn the
+         screen on so the keyguard prompt can appear. Normal
+         permission, held for seconds only. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Accessibility health (v1.5.19): lets Nova ask for the
+         battery-optimization whitelist so OEM battery managers
+         stop killing the accessibility service. User approves
+         in the system dialog; nothing is granted silently. -->
+    <uses-permission
+        android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="false" />
@@ -213,11 +225,27 @@
         <!--
             Pomodoro notification Stop action (v1.5.12).
             Not exported: only Nova's own PendingIntent fires it.
-            No WAKE_LOCK / VIBRATE permission anywhere in Nova.
+            No VIBRATE permission anywhere in Nova.
         -->
         <receiver
             android:name=".study.PomodoroStopReceiver"
             android:exported="false" />
+
+        <!--
+            Accessibility reconnect (v1.5.19): after Nova
+            updates, re-evaluate accessibility health and arm
+            the reconnect banner when the service is enabled
+            in Settings but no longer connected. Protected
+            system broadcast, own package only.
+        -->
+        <receiver
+            android:name=".accessibility.AccessibilityReconnectReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action
+                    android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!--
             Default digital assistant registration (v1.5.3).

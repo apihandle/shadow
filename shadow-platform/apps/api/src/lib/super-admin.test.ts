@@ -164,3 +164,22 @@ describe("guards", () => {
     expect(limiter.check("other", 200).allowed).toBe(true);
   });
 });
+
+import { etagForBody, ifNoneMatchHits } from "./crypto";
+describe("etag conditional requests", () => {
+  it("strong quoted sha256 tag, stable for same body", () => {
+    expect(etagForBody("{}")).toMatch(/^"[a-f0-9]{64}"$/);
+    expect(etagForBody("{}")).toBe(etagForBody("{}"));
+    expect(etagForBody("{}")).not.toBe(etagForBody('{"a":1}'));
+  });
+  it("if-none-match: exact, weak, list, star, miss", () => {
+    const tag = etagForBody("body");
+    expect(ifNoneMatchHits(tag, tag)).toBe(true);
+    expect(ifNoneMatchHits(`W/${tag}`, tag)).toBe(true);
+    expect(ifNoneMatchHits(`"other", ${tag}`, tag)).toBe(true);
+    expect(ifNoneMatchHits("*", tag)).toBe(true);
+    expect(ifNoneMatchHits('"other"', tag)).toBe(false);
+    expect(ifNoneMatchHits(null, tag)).toBe(false);
+    expect(ifNoneMatchHits("", tag)).toBe(false);
+  });
+});

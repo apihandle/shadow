@@ -1099,7 +1099,10 @@ class GestureSerializer {
  * tool, screenChanged?, confirmationRequired?,
  * permissionSettingsAction?}. [status] is exactly one of
  * VERIFIED_SUCCESS / FAILED_NO_EFFECT / PERMISSION_MISSING /
- * BLOCKED_BY_SAFETY_GATE. `result`/`detail` keep the legacy
+ * BLOCKED_BY_SAFETY_GATE / BLOCKED_BY_OS_SECURITY (the OS
+ * itself refused: FLAG_SECURE window, biometric/keyguard gate,
+ * device-admin or work-profile policy — never retry around it).
+ * `result`/`detail` keep the legacy
  * human text (snapshot bodies, contentChanged=, delta payloads)
  * so existing model behaviour keeps working; the model must
  * only claim success on VERIFIED_SUCCESS and only describe
@@ -1111,11 +1114,26 @@ object VerifiedContract {
     const val FAILED_NO_EFFECT = "FAILED_NO_EFFECT"
     const val PERMISSION_MISSING = "PERMISSION_MISSING"
     const val BLOCKED_BY_SAFETY_GATE = "BLOCKED_BY_SAFETY_GATE"
+    const val BLOCKED_BY_OS_SECURITY = "BLOCKED_BY_OS_SECURITY"
 
     val STATUSES = setOf(
         VERIFIED_SUCCESS, FAILED_NO_EFFECT,
-        PERMISSION_MISSING, BLOCKED_BY_SAFETY_GATE
+        PERMISSION_MISSING, BLOCKED_BY_SAFETY_GATE,
+        BLOCKED_BY_OS_SECURITY
     )
+
+    /** Signals that Android itself blocked the action. */
+    val OS_SECURITY_SIGNALS = listOf(
+        "blocked by os", "os security", "flag_secure",
+        "secure window", "screenshot blocked by",
+        "biometric confirmation was not completed",
+        "biometric confirm nahi", "keyguard",
+        "device admin", "work profile blocked",
+        "managed profile", "blocked by policy"
+    )
+
+    fun isOsSecurityBlock(headLowercase: String): Boolean =
+        OS_SECURITY_SIGNALS.any { it in headLowercase }
 
     const val NO_EFFECT_REASON = "NO_EFFECT_SCREEN_UNCHANGED"
     const val MAX_SNIPPET_CHARS = 300

@@ -43,6 +43,24 @@ object LocalCommandRouter {
         if (text.isEmpty() || text.length > 80) return null
         val words = text.split(' ')
 
+        // v1.5.19 sleep/lock/unlock first: exact phrases only
+        // (SleepCommandLogic / LockCommandLogic), so "band ho
+        // jao" can never be read as a volume/flashlight toggle.
+        if (com.shadow.agent.invocation.SleepCommandLogic
+                .isSleepCommand(raw)
+        ) {
+            return LocalCommand("nova_sleep")
+        }
+        if (com.shadow.agent.security.LockCommandLogic
+                .isUnlockCommand(raw)
+        ) {
+            return LocalCommand("unlock_phone")
+        }
+        if (com.shadow.agent.security.LockCommandLogic
+                .isLockCommand(raw)
+        ) {
+            return LocalCommand("lock_phone")
+        }
         pomodoro(text, words)?.let { return it }
         studyDnd(text, words)?.let { return it }
         flashlight(text, words)?.let { return it }

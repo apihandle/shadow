@@ -1,7 +1,9 @@
 import type { NextRequest } from "next/server";
 import { jsonSafe } from "@shadow/shared";
 import { db } from "./db";
-import { decryptWithKeystore, signPayload, verifyPayload } from "./crypto";
+import {
+  decryptWithKeystore, etagForBody, ifNoneMatchHits, signPayload, verifyPayload,
+} from "./crypto";
 import { log } from "./http";
 import { REMOTE_CONFIG_DEFAULTS } from "./super-admin";
 
@@ -34,13 +36,17 @@ export async function buildSignedPayload(data: unknown): Promise<SignedPayload> 
 }
 
 /** Sign a public sync payload with the ACTIVE key. Headers let Android
- *  verify against GET /api/v1/public/keys, including during rotation. */
+ *  verify against GET /api/v1/public/keys, including during rotation.
+ *  ETag/If-None-Match: unchanged payloads answer 304 with no body, so
+ *  the app reuses its previously signature-verified cached copy. */
 export async function signedJson(req: NextRequest, data: unknown) {
   const signed = await buildSignedPayload(data);
   const body = signed.body;
+  const etag = etagForBody(body);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
+    ETag: etag,
   };
   if (signed.kid && signed.timestamp && signed.signature) {
     headers["X-Shadow-Timestamp"] = signed.timestamp;
@@ -48,7 +54,14 @@ export async function signedJson(req: NextRequest, data: unknown) {
     headers["X-Shadow-Signature"] = signed.signature;
   }
   const origin = req.headers.get("origin") ?? "";
-  if (origin) headers["Access-Control-Allow-Origin"] = origin;
+  if (origin) {
+    headers["Access-Control-Allow-Origin"] = origin;
+    headers["Access-Control-Expose-Headers"] =
+      "ETag, X-Shadow-Timestamp, X-Shadow-Key-Id, X-Shadow-Signature";
+  }
+  if (ifNoneMatchHits(req.headers.get("if-none-match"), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
   return new Response(body, { status: 200, headers });
 }
 

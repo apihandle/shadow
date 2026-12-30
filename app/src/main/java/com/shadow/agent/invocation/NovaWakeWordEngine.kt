@@ -277,7 +277,7 @@ object RmsGate {
 class EnergyGate(
     val requiredFrames: Int =
         WakeWordConstants.ENERGY_GATE_FRAMES,
-    private val minGateRms: Double =
+    minGateRms: Double =
         WakeWordConstants.RMS_GATE_THRESHOLD,
     private val hangoverFrames: Int =
         WakeWordConstants.ENERGY_GATE_HANGOVER_FRAMES,
@@ -291,6 +291,13 @@ class EnergyGate(
         val noiseFloor: Double,
         val gateThreshold: Double
     )
+
+    /**
+     * Absolute gate floor; the Soft Voice Boost preset lowers
+     * it (v1.5.19) so soft speech in a quiet room can open
+     * the gate. The adaptive noise floor still applies on top.
+     */
+    @Volatile var minGateRms: Double = minGateRms
 
     var noiseFloor: Double = INITIAL_NOISE_FLOOR
         private set
@@ -423,7 +430,14 @@ class EnergyGate(
 
 /** One capture-step level report for Settings/Home meters. */
 data class WakeLevel(
+    /** Raw frame RMS before AGC (test meter). */
     val rms: Float,
+    /** Window RMS after soft-voice AGC; 0 when gate closed. */
+    val normalizedEnergy: Float = 0f,
+    /** AGC gain applied to the window; 1 = untouched. */
+    val agcGain: Float = 1f,
+    /** Wake score (confidence) — same value, meter naming. */
+    val score: Float = 0f,
     /** 0 while the energy gate is closed (no inference ran). */
     val confidence: Float,
     val gateOpen: Boolean,
@@ -836,6 +850,10 @@ object WakeWordRuntime {
         val gateThreshold: Float = 0f,
         /** Highest confidence since listening (re)started. */
         val peakConfidence: Float = 0f,
+        /** Normalized window energy after AGC (v1.5.19 meter). */
+        val normalizedEnergy: Float = 0f,
+        /** Soft Voice Boost preset in effect (v1.5.19). */
+        val softVoiceBoost: SoftVoiceBoost = SoftVoiceBoost.DEFAULT,
         /** System.currentTimeMillis of last wake (orb pulse). */
         val wakePulseAtMs: Long = 0L
     )
@@ -922,6 +940,14 @@ class NovaWakeWordEngine(
      * OEM availability. Applied on the next [start].
      */
     @Volatile var echoCancelerEnabled: Boolean = true
+    /**
+     * Soft Voice Boost preset (v1.5.19): lowers the energy
+     * gate floor and raises the pre-extractor AGC cap for
+     * soft/far speech; gain stays noise-floor clamped.
+     * Applied to the live gate and the next window.
+     */
+    @Volatile var softVoiceBoost: SoftVoiceBoost =
+        SoftVoiceBoost.DEFAULT
     /** True while an AEC handle is actually attached. */
     @Volatile var echoCancelerAttached: Boolean = false
         private set
@@ -1088,18 +1114,28 @@ class NovaWakeWordEngine(
     private fun captureLoop(record: AudioRecord, model: Interpreter) {
         val ring = WakeRingBuffer(config.windowSamples)
         val pcmRing = PcmRingBuffer()
-        val gate = EnergyGate(minGateRms = config.rmsGateThreshold)
+        val gate = EnergyGate(
+            minGateRms = minOf(
+                config.rmsGateThreshold,
+                softVoiceBoost.gateFloorRms
+            )
+        )
         val step = ShortArray(config.stepSamples)
         val stepFloat = FloatArray(config.stepSamples)
         fun report(
             frameRms: Float,
             confidence: Float,
             state: EnergyGate.State,
-            triggered: Boolean = false
+            triggered: Boolean = false,
+            normalizedEnergy: Float = 0f,
+            agcGain: Float = 1f
         ) {
             onLevel?.invoke(
                 WakeLevel(
                     rms = frameRms,
+                    normalizedEnergy = normalizedEnergy,
+                    agcGain = agcGain,
+                    score = confidence,
                     confidence = confidence,
                     gateOpen = state.open,
                     gateFrames = state.framesAbove,
@@ -1170,6 +1206,11 @@ class NovaWakeWordEngine(
                     else stepFloat.copyOf(filled)
                 ring.write(frame)
                 val frameRms = RmsGate.rms(frame)
+                // Preset may change live from Settings.
+                gate.minGateRms = minOf(
+                    config.rmsGateThreshold,
+                    softVoiceBoost.gateFloorRms
+                )
                 val gateState = gate.feed(frameRms)
                 if (!ring.isFull || !gateState.open) {
                     // Gate closed: zero inference. Short spikes
@@ -1182,15 +1223,21 @@ class NovaWakeWordEngine(
                     continue
                 }
                 val window = ring.snapshot()
-                val windowRms = RmsGate.rms(window)
-                val confidence = runInference(
-                    model,
-                    WakeWordConstants.normalizeWindow(
-                        window, windowRms
-                    )
+                // Soft-voice AGC pre-extractor (v1.5.19):
+                // noise-floor-clamped gain toward the training
+                // RMS, so a soft "Hey Nova" reaches the model
+                // at the level it was trained on.
+                val agc = SoftVoiceAgc.normalize(
+                    window, gate.noiseFloor, softVoiceBoost
                 )
+                val confidence = runInference(model, agc.samples)
                 if (confidence == null) {
-                    report(frameRms.toFloat(), 0f, gateState)
+                    report(
+                        frameRms.toFloat(), 0f, gateState,
+                        normalizedEnergy =
+                            agc.normalizedRms.toFloat(),
+                        agcGain = agc.gain.toFloat()
+                    )
                     continue
                 }
                 if (confidence < BACKGROUND_CONFIDENCE) {
@@ -1201,7 +1248,9 @@ class NovaWakeWordEngine(
                 )
                 report(
                     frameRms.toFloat(), confidence, gateState,
-                    triggered
+                    triggered,
+                    normalizedEnergy = agc.normalizedRms.toFloat(),
+                    agcGain = agc.gain.toFloat()
                 )
                 if (triggered) {
                     val trailingPcm = pcmRing.snapshot()

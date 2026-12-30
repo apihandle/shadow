@@ -78,3 +78,22 @@ export function safeEqual(a: string, b: string): boolean {
 export function randomToken(bytes = 32): string {
   return randomBytes(bytes).toString("base64url");
 }
+
+// ---------- ETag conditional requests (public sync) ----------
+/** Strong ETag for a signed sync body: quoted SHA-256 hex of the exact
+ *  bytes. Bodies must stay free of volatile fields (generatedAt) or the
+ *  tag changes every request and conditional requests never hit. */
+export function etagForBody(body: string): string {
+  return `"${sha256Hex(body)}"`;
+}
+
+/** True when an If-None-Match header value matches [etag] (handles
+ *  comma lists, weak W/ prefixes and "*"). Pure; unit-tested. */
+export function ifNoneMatchHits(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  return header.split(",").some((part) => {
+    const tag = part.trim().replace(/^W\//, "");
+    return tag === "*" || tag === etag;
+  });
+}
+

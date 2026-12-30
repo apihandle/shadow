@@ -188,11 +188,11 @@ class V158LogicTest {
     // ---- Tools -----------------------------------------------------
 
     @Test
-    fun `53 tools including qr and language mapped`() {
+    fun `56 tools including qr and language mapped`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(53, names.size)
+        assertEquals(56, names.size)
         assertEquals(names.size, names.toSet().size)
         for (name in listOf("scan_qr_code", "set_nova_language")) {
             assertTrue(name, name in names)

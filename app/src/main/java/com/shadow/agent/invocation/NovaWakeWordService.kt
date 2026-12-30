@@ -69,6 +69,8 @@ class NovaWakeWordService : Service() {
     @Volatile private var threshold = WakeWordConstants.THRESHOLD
     /** User's hardware AEC/NS preference, for the wake mic. */
     @Volatile private var audioPreProcessingEnabled = true
+    /** Soft Voice Boost preset (v1.5.19), mirrored from prefs. */
+    @Volatile private var softVoiceBoost = SoftVoiceBoost.DEFAULT
     // Hard-pause inputs (v1.5.18), fed by existing state flows.
     @Volatile private var sessionActive = false
     @Volatile private var liveSpeaking = false
@@ -118,9 +120,11 @@ class NovaWakeWordService : Service() {
                 threshold = prefs.wakeThreshold
                 audioPreProcessingEnabled =
                     prefs.audioPreProcessingEnabled
+                softVoiceBoost = prefs.softVoiceBoost
                 engine?.threshold = threshold
                 engine?.echoCancelerEnabled =
                     audioPreProcessingEnabled
+                engine?.softVoiceBoost = softVoiceBoost
                 if (!optedIn) {
                     WakeWordRuntime.publish(
                         WakeWordRuntime.Status(
@@ -343,6 +347,9 @@ class NovaWakeWordService : Service() {
                                 level.gateRequiredFrames,
                             noiseFloor = level.noiseFloor,
                             gateThreshold = level.gateThreshold,
+                            normalizedEnergy =
+                                level.normalizedEnergy,
+                            softVoiceBoost = softVoiceBoost,
                             peakConfidence = maxOf(
                                 it.peakConfidence,
                                 level.confidence
@@ -358,6 +365,7 @@ class NovaWakeWordService : Service() {
             .also { engine = it }
         current.threshold = threshold
         current.echoCancelerEnabled = audioPreProcessingEnabled
+        current.softVoiceBoost = softVoiceBoost
         if (current.isRunning) {
             WakeWordRuntime.update {
                 it.copy(running = true, threshold = threshold,
@@ -416,6 +424,8 @@ class NovaWakeWordService : Service() {
      *    captured; the buffer covers what was already spoken.
      */
     private fun onWake(trailingPcm: ShortArray) {
+        // Wake word is the way out of sleep standby (v1.5.19).
+        NovaStandby.exit()
         // Immediate feedback so the user knows it worked:
         // haptic (foreground view if Nova is on screen; the
         // orb activity also fires one), subtle chime, and an
@@ -628,6 +638,18 @@ class NovaWakeWordService : Service() {
                     )
                 )
             }.getOrDefault(false)
+        }
+
+        /**
+         * Re-arm listening after a sleep command's cooldown
+         * (v1.5.19): only when the user still has wake word
+         * opted in — checked by the caller against prefs, and
+         * the service/engine guards re-check everything else.
+         * No overlay is shown here; listening just resumes.
+         */
+        fun rearmAfterSleep(context: Context) {
+            val svc = instance
+            if (svc != null) svc.refreshEngine() else start(context)
         }
 
         fun stop(context: Context) {

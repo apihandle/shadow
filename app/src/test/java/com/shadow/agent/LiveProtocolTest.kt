@@ -84,11 +84,13 @@ class LiveProtocolTest {
                 // v1.5.18 PART4 additions (46 -> 53).
                 "global_action", "element_action", "gesture",
                 "device_control", "toggle_connectivity",
-                "prepare_email", "create_calendar_event"
+                "prepare_email", "create_calendar_event",
+                // v1.5.19 lock/unlock/sleep (53 -> 56).
+                "lock_phone", "unlock_phone", "nova_sleep"
             ),
             names
         )
-        assertEquals(53, names.size)
+        assertEquals(56, names.size)
     }
 
     @Test

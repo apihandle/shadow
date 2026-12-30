@@ -21,7 +21,7 @@ async function getJson<T>(path: string): Promise<T | null> {
   }
 }
 
-export interface CatalogResponse { models: ModelCatalogItemDto[]; generatedAt: string }
+export interface CatalogResponse { models: ModelCatalogItemDto[] }
 export interface ReleaseResponse { release: AppReleaseDto & { publishedAt: string | null } }
 export interface AnnouncementsResponse { announcements: AnnouncementDto[] }
 export interface KeysResponse { keys: PublicKeyDto[] }

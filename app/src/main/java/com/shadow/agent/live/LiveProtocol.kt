@@ -431,17 +431,21 @@ object LiveProtocol {
         add(typedDeclaration(
             "reply_notification",
             "Reply to a notification via RemoteInput without " +
-                "opening the app. Tier-2: only pass confirmed=true " +
-                "after the user explicitly approved this exact " +
-                "reply text (their explicit send instruction with " +
-                "the text counts; otherwise ask first).",
+                "opening the app, or dismiss it with " +
+                "action=dismiss (text not needed then). Tier-2: " +
+                "only pass confirmed=true after the user " +
+                "explicitly approved this exact reply/dismiss " +
+                "(their explicit send instruction with the text " +
+                "counts; otherwise ask first).",
             listOf(
                 Triple("index", "INTEGER", "Notification index."),
                 Triple("text", "STRING", "Exact reply text."),
+                Triple("action", "STRING",
+                    "reply (default) or dismiss."),
                 Triple("confirmed", "BOOLEAN",
-                    "User explicitly approved sending this reply.")
+                    "User explicitly approved this reply/dismiss.")
             ),
-            required = listOf("index", "text")
+            required = listOf("index")
         ))
         add(declaration(
             "media_control",
@@ -790,6 +794,44 @@ object LiveProtocol {
             ),
             required = listOf("title", "beginIso")
         ))
+        // ---- v1.5.19: lock / unlock / sleep (53 -> 56) -------
+        // unlock_phone takes NO arguments by design: the
+        // credential lives only in encrypted on-device storage
+        // and is entered locally; never ask the user for a PIN
+        // or pattern, and never send one in a tool call.
+        add(declaration(
+            "lock_phone",
+            "Lock the phone screen now (Android 9+ global " +
+                "lock action), verified by the keyguard state. " +
+                "Use when the user says 'phone lock karo', " +
+                "'lock the phone' or similar.",
+            emptyMap()
+        ))
+        add(declaration(
+            "unlock_phone",
+            "Unlock the phone using the PIN/pattern the user " +
+                "saved locally in Nova Settings (entered on " +
+                "the lock screen by Nova herself; the " +
+                "credential is never shared with you). Takes " +
+                "no arguments — NEVER ask the user for their " +
+                "PIN or pattern. One attempt only; if the " +
+                "result says BLOCKED_BY_OS_SECURITY or " +
+                "NO_CREDENTIAL, relay that honestly and do " +
+                "not retry. Use when the user says 'phone " +
+                "unlock karo' or 'unlock the phone'.",
+            emptyMap()
+        ))
+        add(declaration(
+            "nova_sleep",
+            "Put Nova to sleep/standby: stop speaking, end " +
+                "the Live session, close overlays and listen " +
+                "only for the 'Hey Nova' wake word. Use when " +
+                "the user says 'nova so jao', 'chup ho jao', " +
+                "'band ho jao', 'go to sleep', 'stop " +
+                "listening', 'shut up nova', 'bye nova' or " +
+                "similar. Say nothing after calling it.",
+            emptyMap()
+        ))
     }
 
     private fun typedDeclaration(
@@ -862,7 +904,10 @@ object LiveProtocol {
         includeThinkingConfig: Boolean = true,
         profile: StudyProfile? = null,
         language: com.shadow.agent.language.NovaLanguage =
-            com.shadow.agent.language.NovaLanguage.DEFAULT
+            com.shadow.agent.language.NovaLanguage.DEFAULT,
+        // Nova Brain context block (v1.5.19): top relevant
+        // long-term memories, ~200-400 tokens, empty when none.
+        brainContext: String = ""
     ): String =
         buildJsonObject {
             putJsonObject("setup") {
@@ -896,7 +941,11 @@ object LiveProtocol {
                                 "text",
                                 StudyPrompt.systemInstruction(
                                     profile, studyMode, language
-                                )
+                                ) + if (brainContext.isBlank()) {
+                                    ""
+                                } else {
+                                    "\n\n" + brainContext
+                                }
                             )
                         })
                     }
@@ -1219,6 +1268,20 @@ object LiveProtocol {
         "create_calendar_event" -> PlannedAction(
             AgentActionType.WAIT, text = "prepare calendar draft"
         )
+        // v1.5.19 lock/unlock/sleep: WAIT tier (SafetyGate
+        // screen phrases still hard-block in evaluate). The
+        // planned text deliberately carries no credential and
+        // no code-entry phrase: unlock entry is a local
+        // gesture from encrypted storage, not typed text.
+        "lock_phone" -> PlannedAction(
+            AgentActionType.WAIT, text = "lock phone screen"
+        )
+        "unlock_phone" -> PlannedAction(
+            AgentActionType.WAIT, text = "unlock phone locally"
+        )
+        "nova_sleep" -> PlannedAction(
+            AgentActionType.WAIT, text = "nova sleep standby"
+        )
         else -> null
     }
 
@@ -1285,7 +1348,11 @@ object LiveProtocol {
         // global_action / element_action / gesture need the
         // service and are deliberately NOT optional.
         "device_control", "toggle_connectivity",
-        "prepare_email", "create_calendar_event"
+        "prepare_email", "create_calendar_event",
+        // v1.5.19: sleep needs no accessibility (it stops
+        // audio/session/overlay). lock_phone/unlock_phone DO
+        // need the service and are deliberately NOT optional.
+        "nova_sleep"
     )
 
     /** Parses one server text frame into zero or more events. */

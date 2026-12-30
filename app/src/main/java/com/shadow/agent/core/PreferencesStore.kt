@@ -69,7 +69,17 @@ data class ShadowPreferences(
      * stops showing on open. Reopening it from Home/Settings does
      * not depend on this flag.
      */
-    val permissionChecklistAcknowledged: Boolean = false
+    val permissionChecklistAcknowledged: Boolean = false,
+    /**
+     * Soft Voice Boost preset (v1.5.19): OFF | SOFT (default)
+     * | EXTRA_SOFT. Lowers the wake energy-gate floor and
+     * raises the noise-floor-clamped AGC cap so soft/far
+     * "Hey Nova" still triggers. Settings UI owns the picker;
+     * this is the persisted core.
+     */
+    val softVoiceBoost:
+        com.shadow.agent.invocation.SoftVoiceBoost =
+        com.shadow.agent.invocation.SoftVoiceBoost.DEFAULT
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -107,7 +117,9 @@ class PreferencesStore(
                 stored[KEY_DYNAMIC_COLOR] ?: false,
             hapticsEnabled = stored[KEY_HAPTICS] ?: true,
             permissionChecklistAcknowledged =
-                stored[KEY_PERMISSION_CHECKLIST_ACK] ?: false
+                stored[KEY_PERMISSION_CHECKLIST_ACK] ?: false,
+            softVoiceBoost = com.shadow.agent.invocation
+                .SoftVoiceBoost.decode(stored[KEY_SOFT_VOICE_BOOST])
         )
     }
 
@@ -182,6 +194,16 @@ class PreferencesStore(
         dataStore.edit { it[KEY_HAPTICS] = enabled }
     }
 
+    suspend fun setSoftVoiceBoost(
+        preset: com.shadow.agent.invocation.SoftVoiceBoost
+    ) {
+        dataStore.edit {
+            it[KEY_SOFT_VOICE_BOOST] =
+                com.shadow.agent.invocation.SoftVoiceBoost
+                    .encode(preset)
+        }
+    }
+
     suspend fun setPermissionChecklistAcknowledged(
         acknowledged: Boolean
     ) {
@@ -213,6 +235,10 @@ class PreferencesStore(
                 writePriorDndFilter(filter)
             override suspend fun clear() = clearPriorDndFilter()
         }
+
+    suspend fun setTelemetryOptIn(enabled: Boolean) {
+        dataStore.edit { it[KEY_TELEMETRY_OPT_IN] = enabled }
+    }
 
     suspend fun setAppearanceMode(mode: AppearanceMode) {
         dataStore.edit {
@@ -281,5 +307,7 @@ class PreferencesStore(
             booleanPreferencesKey("nova_haptics_enabled")
         private val KEY_PERMISSION_CHECKLIST_ACK =
             booleanPreferencesKey("permission_checklist_acknowledged")
+        private val KEY_SOFT_VOICE_BOOST =
+            stringPreferencesKey("soft_voice_boost")
     }
 }

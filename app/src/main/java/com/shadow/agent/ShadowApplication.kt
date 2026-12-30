@@ -276,6 +276,28 @@ class AppContainer(application: ShadowApplication) {
                     )
             }
         }
+        // Nova Brain extraction (v1.5.19): finished USER turns
+        // only, debounced inside the extractor; secret-bearing
+        // turns are refused by the Brain privacy filter.
+        applicationScope.launch {
+            val seenTurnIds = mutableSetOf<String>()
+            geminiLiveClient.messages.collect { messages ->
+                for (message in messages) {
+                    if (message.role ==
+                        com.shadow.agent.live.ChatRole.USER &&
+                        !message.partial &&
+                        seenTurnIds.add(message.id)
+                    ) {
+                        brainTurnExtractor
+                            .onUserTurn(message.text)
+                    }
+                }
+                if (seenTurnIds.size > 500) {
+                    seenTurnIds.clear()
+                    messages.forEach { seenTurnIds.add(it.id) }
+                }
+            }
+        }
     }
 
     val audioEngine: AudioEngine by lazy {
@@ -466,13 +488,129 @@ class AppContainer(application: ShadowApplication) {
             onPomodoro = { action, focus, brk ->
                 pomodoroCommand(action, focus, brk)
             },
-            thermalPolicy = { thermalGuard.policy }
+            thermalPolicy = { thermalGuard.policy },
+            onNovaSleep = { novaSleep() }
         )
+    }
+
+    /** Last sleep handling time (double-trigger guard). */
+    @Volatile
+    private var lastSleepHandledAtMs = 0L
+
+    /**
+     * Sleep/standby (v1.5.19): stop offline TTS and Live
+     * playback at once, close external overlays, haptic +
+     * chime, enter standby, disconnect Live (mic + session)
+     * after a beat so a nova_sleep tool response can still
+     * be delivered, then re-arm the wake word after the
+     * cooldown when the user has it opted in. Idempotent
+     * inside the guard window (transcript detection and the
+     * nova_sleep tool can both fire for one utterance).
+     */
+    fun novaSleep(): String {
+        val now = System.currentTimeMillis()
+        val line = "Theek hai, standby me ja rahi hun. " +
+            "\"Hey Nova\" bolne par jaag jaungi."
+        if (com.shadow.agent.invocation.NovaStandby
+                .standby.value &&
+            now - lastSleepHandledAtMs < 3_000L
+        ) {
+            return line
+        }
+        lastSleepHandledAtMs = now
+        com.shadow.agent.invocation.NovaStandby.enter(now)
+        stopOfflineTtsIfCreated()
+        runCatching { audioEngine.flushPlayback() }
+        // Close external overlays (confirmation / cursor /
+        // Stop pill); in-app UI is untouched.
+        ShadowAccessibilityService.instance?.closeOverlays()
+        com.shadow.agent.core.NovaHapticsController.confirm()
+        playSleepChime()
+        com.shadow.agent.invocation.WakeWordRuntime.update {
+            it.copy(
+                running = false, rms = 0f, confidence = 0f,
+                normalizedEnergy = 0f, gateOpen = false,
+                gateFrames = 0,
+                reason = com.shadow.agent.invocation
+                    .SleepCommandLogic.STANDBY_REASON
+            )
+        }
+        applicationScope.launch {
+            kotlinx.coroutines.delay(350L)
+            geminiLiveClient.disconnect()
+            // Re-arm wake after cooldown (echo tail covered):
+            // only when still opted in and still standby.
+            kotlinx.coroutines.delay(
+                com.shadow.agent.invocation.SleepCommandLogic
+                    .REARM_COOLDOWN_MS
+            )
+            val prefs = runCatching {
+                preferencesStore.preferences.first()
+            }.getOrNull()
+            if (prefs?.wakeWordOptIn == true &&
+                com.shadow.agent.invocation.NovaStandby
+                    .standby.value
+            ) {
+                com.shadow.agent.invocation.NovaWakeWordService
+                    .rearmAfterSleep(appContext)
+            }
+        }
+        return line
+    }
+
+    /** Short descending sleep chime, self-releasing. */
+    private fun playSleepChime() {
+        Thread {
+            runCatching {
+                val tone = android.media.ToneGenerator(
+                    android.media.AudioManager.STREAM_NOTIFICATION,
+                    40
+                )
+                tone.startTone(
+                    android.media.ToneGenerator.TONE_PROP_ACK, 150
+                )
+                Thread.sleep(250)
+                tone.release()
+            }
+        }.apply { isDaemon = true; start() }
     }
 
     /** Event-driven connectivity for Live reconnects (v1.5.4). */
     val networkMonitor: NetworkMonitor by lazy {
         NetworkMonitor(appContext)
+    }
+
+    /**
+     * Nova Brain (v1.5.19): Room + Keystore-encrypted long-term
+     * memory. contextBlock feeds Live setup; Camera/Chat call
+     * novaBrainRepository.contextBlock(query) directly.
+     */
+    val novaBrainRepository:
+        com.shadow.agent.brain.NovaBrainRepository by lazy {
+        com.shadow.agent.brain.NovaBrainRepository.create(appContext)
+    }
+
+    /** Debounced memory extraction from finished user turns. */
+    val brainTurnExtractor:
+        com.shadow.agent.brain.BrainTurnExtractor by lazy {
+        com.shadow.agent.brain.BrainTurnExtractor(
+            novaBrainRepository, applicationScope
+        )
+    }
+
+    /**
+     * AdminSync (v1.5.19): signed catalog/remote-config/
+     * announcements/safety-rules/flags sync. Force-update hits
+     * run the existing updater; rollback never does.
+     */
+    val adminSyncManager:
+        com.shadow.agent.adminsync.AdminSyncManager by lazy {
+        com.shadow.agent.adminsync.AdminSyncManager(
+            context = appContext,
+            scope = applicationScope,
+            preferencesStore = preferencesStore,
+            onForceUpdate = { appUpdateManager.checkManually() }
+        )
     }
 
     /** Real-time Gemini Live voice + TTS session. */
@@ -487,7 +625,10 @@ class AppContainer(application: ShadowApplication) {
             },
             onBargeIn = { stopOfflineTtsIfCreated() },
             networkMonitor = networkMonitor,
-            audioRouter = audioRouter
+            audioRouter = audioRouter,
+            brainContextProvider = {
+                novaBrainRepository.contextBlock("")
+            }
         )
     }
 
@@ -544,7 +685,10 @@ class AppContainer(application: ShadowApplication) {
                 // so on-device TTS speaks the result. Sanitizer
                 // inside refuses OTP/card/password text; no TTS
                 // voice = the chat bubble above is the fallback.
-                if (geminiLiveClient.connectionState.value !=
+                // Sleep means silence: never speak the reply
+                // after a nova_sleep command (v1.5.19).
+                if (local.toolName != "nova_sleep" &&
+                    geminiLiveClient.connectionState.value !=
                     com.shadow.agent.live.ConnectionState.CONNECTED
                 ) {
                     offlineTts.speak(reply, flush = true)
@@ -560,7 +704,7 @@ class AppContainer(application: ShadowApplication) {
                 trimmed,
                 "Abhi internet nahi hai. Offline me main " +
                     "flashlight, volume, alarm, timer, battery, " +
-                    "study dnd " +
+                    "study dnd, phone lock/unlock, nova so jao " +
                     "aur app kholna kar sakta hun — jaise " +
                     "\"torch on karo\" ya \"battery kitni hai\"."
             )
@@ -584,10 +728,54 @@ class AppContainer(application: ShadowApplication) {
 
     /** Connects using the saved key + Settings model/voice choices. */
     fun connectLive() {
+        // An explicit session start leaves standby (v1.5.19).
+        com.shadow.agent.invocation.NovaStandby.exit()
         applicationScope.launch {
             val prefs = preferencesStore.preferences.first()
             val key = apiKeyStore.apiKey().orEmpty()
+            // Warm the Brain cache so setup carries memories.
+            runCatching { novaBrainRepository.refreshContext() }
             geminiLiveClient.connect(key, prefs.liveModel, prefs.voicePreset)
+        }
+    }
+    init {
+        // Live-transcript sleep detection (v1.5.19): the
+        // accumulated user turn is checked against the exact
+        // sleep phrases; a match stops TTS/Live audio and
+        // enters standby even if the model never calls
+        // nova_sleep. Guarded against replays of the same
+        // message; a fresh utterance after the window works.
+        applicationScope.launch {
+            var lastHandledText = ""
+            var lastHandledAtMs = 0L
+            geminiLiveClient.messages.collect { messages ->
+                val lastUser = messages.lastOrNull {
+                    it.role ==
+                        com.shadow.agent.live.ChatRole.USER
+                } ?: return@collect
+                if (!com.shadow.agent.invocation
+                        .SleepCommandLogic
+                        .isSleepCommand(lastUser.text)
+                ) {
+                    return@collect
+                }
+                val now = System.currentTimeMillis()
+                if (lastUser.text == lastHandledText &&
+                    now - lastHandledAtMs < 15_000L
+                ) {
+                    return@collect
+                }
+                lastHandledText = lastUser.text
+                lastHandledAtMs = now
+                novaSleep()
+            }
+        }
+        // Accessibility health (v1.5.19): evaluate once at
+        // process start so Home/Control never show a stale
+        // cached "Active" after an update/OEM kill.
+        runCatching {
+            com.shadow.agent.accessibility
+                .AccessibilityHealthChecker.check(appContext)
         }
     }
 }

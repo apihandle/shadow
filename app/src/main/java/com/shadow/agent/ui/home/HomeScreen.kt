@@ -38,7 +38,10 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.School
@@ -78,15 +81,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.shadow.agent.AppContainer
+import com.shadow.agent.adminsync.BroadcastBanner
 import com.shadow.agent.core.OnboardingLogic
 import com.shadow.agent.live.ChatMessage
 import com.shadow.agent.live.ChatRole
 import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.camera.CameraScreen
 import com.shadow.agent.shortcuts.NovaShortcuts
+import com.shadow.agent.ui.brain.BrainScreen
+import com.shadow.agent.ui.chat.ChatScreen
+import com.shadow.agent.ui.nav.NovaNavLogic
+import com.shadow.agent.ui.nav.NovaTab
 import com.shadow.agent.superassistant.RoutinesStore
 import com.shadow.agent.ui.common.ShadowBackdrop
 import com.shadow.agent.ui.common.SoftCard
-import com.shadow.agent.ui.common.isAccessibilityEnabled
 import com.shadow.agent.ui.onboarding.ensureAccessibilityForScreenControl
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowAmber
@@ -101,7 +109,6 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.delay
 
-enum class HomeSection { HOME, HISTORY, TOOLS }
 
 /**
  * Nova Home (v1.4.0): Nova header + Live Ready pill, greeting, living
@@ -131,8 +138,25 @@ fun HomeScreen(
     val micActive by client.micActive.collectAsState()
     val accessibilityNeeded by client.accessibilityNeeded.collectAsState()
     val confirmation by client.confirmationNeeded.collectAsState()
-    val accessibilityConnected by container.accessibilityConnected
+    // Accessibility health (v1.5.19): real-time 3-check
+    // status, never a cached boolean. The flow recomposes
+    // on connect/disconnect; the effect re-checks Settings
+    // + AccessibilityManager periodically while Home shows.
+    val accessibilityHealth by com.shadow.agent.accessibility
+        .AccessibilityHealthChecker.health.collectAsState()
+    val reconnectBanner by com.shadow.agent.accessibility
+        .AccessibilityHealthChecker.reconnectBanner
         .collectAsState()
+    val accessibilityHealthy = accessibilityHealth?.isHealthy
+        ?: com.shadow.agent.accessibility
+            .AccessibilityHealthChecker.check(context).isHealthy
+    LaunchedEffect(Unit) {
+        while (true) {
+            com.shadow.agent.accessibility
+                .AccessibilityHealthChecker.check(context)
+            delay(2_000)
+        }
+    }
     val micAmplitude by container.audioEngine.micAmplitude.collectAsState()
     val wakeStatus by com.shadow.agent.invocation.WakeWordRuntime
         .status.collectAsState()
@@ -141,8 +165,13 @@ fun HomeScreen(
     val speaking by container.audioEngine.isSpeaking.collectAsState()
     val safetyLog by container.toolExecutor.safetyLog.collectAsState()
     val updateState by container.appUpdateManager.uiState.collectAsState()
+    // Broadcast / maintenance banner (v1.5.19): signed AdminSync
+    // state; null renders nothing on Home.
+    val adminSyncState by container.adminSyncManager.state
+        .collectAsState()
 
-    var section by remember { mutableStateOf(HomeSection.HOME) }
+    var tab by remember { mutableStateOf(NovaTab.HOME) }
+    var toolsOpen by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     // Offline push-to-talk STT state (v1.5.11).
     val sttListening by container.offlineStt.isListening
@@ -290,11 +319,20 @@ fun HomeScreen(
                 onStatusPill = {
                     if (!hasKey) onOpenApiKeySettings()
                     else toggleVoice()
-                }
+                },
+                onOpenSettings = onOpenSettings
             )
             Box(modifier = Modifier.weight(1f)) {
-                when (section) {
-                    HomeSection.HOME -> HomeContent(
+                when {
+                    toolsOpen -> ToolsContent(
+                        palette = palette,
+                        accessibilityActive = accessibilityHealthy,
+                        accessibilityStatusText =
+                            accessibilityHealth?.statusText(),
+                        reconnectBanner = reconnectBanner,
+                        safetyLog = safetyLog
+                    )
+                    tab == NovaTab.HOME -> HomeContent(
                         palette = palette,
                         greeting = OnboardingLogic.greeting(
                             Calendar.getInstance()
@@ -302,8 +340,7 @@ fun HomeScreen(
                         ),
                         connection = connection,
                         wakeStatus = wakeStatus,
-                        accessibilityActive = accessibilityConnected ||
-                            isAccessibilityEnabled(context),
+                        accessibilityActive = accessibilityHealthy,
                         micActive = micActive,
                         speaking = speaking,
                         amplitude = maxOf(micAmplitude, playbackAmplitude),
@@ -312,6 +349,7 @@ fun HomeScreen(
                         confirmation = confirmation,
                         keyPrompt = keyPrompt,
                         onStudy = onOpenStudy,
+                        onTools = { toolsOpen = true },
                         onApps = {
                             sendQuickPrompt(
                                 "Mere phone ke main apps batao, " +
@@ -348,21 +386,27 @@ fun HomeScreen(
                         onDismissConfirmation = {
                             client.clearConfirmation()
                         },
+                        broadcastBanner = adminSyncState.banner,
+                        onDismissBroadcastBanner = {
+                            container.adminSyncManager.dismissBanner()
+                        },
                         onDismissKeyPrompt = { keyPrompt = false },
                         onAddKey = {
                             keyPrompt = false
                             onOpenApiKeySettings()
                         }
                     )
-                    HomeSection.HISTORY -> HistoryContent(palette, messages)
-                    HomeSection.TOOLS -> ToolsContent(
-                        palette = palette,
-                        accessibilityActive = accessibilityConnected,
-                        safetyLog = safetyLog
+                    tab == NovaTab.CAMERA ->
+                        CameraScreen(container = container)
+                    tab == NovaTab.BRAIN ->
+                        BrainScreen(container = container)
+                    else -> ChatScreen(
+                        container = container,
+                        onOpenSettings = onOpenSettings
                     )
                 }
             }
-            if (section == HomeSection.HOME) {
+            if (tab == NovaTab.HOME && !toolsOpen) {
                 // Update pill keeps its dark styling; the dark backing
                 // keeps its white text readable on the light gradient.
                 Box(
@@ -378,11 +422,9 @@ fun HomeScreen(
                     )
                 }
             }
-            // Input shows on Home and History only; hidden on Tools
-            // (and Settings is a separate screen without an input).
-            if (section == HomeSection.HOME ||
-                section == HomeSection.HISTORY
-            ) {
+            // Quick input on Home only; Chat has its own input,
+            // Settings opens from the top-bar icon.
+            if (NovaNavLogic.showHomeInput(tab, toolsOpen)) {
                 InputBar(
                     palette = palette,
                     value = input,
@@ -395,14 +437,15 @@ fun HomeScreen(
             }
             BottomDock(
                 palette = palette,
-                section = section,
+                tab = tab,
                 micActive = micActive,
                 speaking = speaking,
-                onHome = { section = HomeSection.HOME },
-                onHistory = { section = HomeSection.HISTORY },
-                onMic = { toggleVoice() },
-                onTools = { section = HomeSection.TOOLS },
-                onSettings = onOpenSettings
+                onSelect = { selected ->
+                    tab = selected
+                    toolsOpen =
+                        NovaNavLogic.toolsOpenAfterSelect(selected)
+                },
+                onMic = { toggleVoice() }
             )
         }
     }
@@ -455,7 +498,8 @@ private fun TopBar(
     palette: ShadowPalette,
     connection: ConnectionState,
     hasKey: Boolean,
-    onStatusPill: () -> Unit
+    onStatusPill: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -482,7 +526,25 @@ private fun TopBar(
                 fontWeight = FontWeight.Bold
             )
         }
-        StatusPill(palette, connection, hasKey, onStatusPill)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusPill(palette, connection, hasKey, onStatusPill)
+            Spacer(Modifier.size(10.dp))
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .shadow(6.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(palette.card)
+                    .clickable { onOpenSettings() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Settings,
+                    contentDescription = "Settings",
+                    tint = palette.textPrimary
+                )
+            }
+        }
     }
 }
 
@@ -500,7 +562,10 @@ private fun HomeContent(
     accessibilityNeeded: Boolean,
     confirmation: String?,
     keyPrompt: Boolean,
+    broadcastBanner: BroadcastBanner? = null,
+    onDismissBroadcastBanner: () -> Unit = {},
     onStudy: () -> Unit,
+    onTools: () -> Unit,
     onApps: () -> Unit,
     onFocus: () -> Unit,
     onVoiceCard: () -> Unit,
@@ -533,6 +598,16 @@ private fun HomeContent(
             fontSize = 21.sp,
             fontWeight = FontWeight.SemiBold
         )
+        // Broadcast / maintenance banner (v1.5.19): nothing
+        // at all (no spacer) when AdminSync has no banner.
+        broadcastBanner?.let { banner ->
+            Spacer(Modifier.height(12.dp))
+            BroadcastBannerCard(
+                palette = palette,
+                banner = banner,
+                onDismiss = onDismissBroadcastBanner
+            )
+        }
         Spacer(Modifier.height(6.dp))
         LivingOrb(
             palette = palette,
@@ -655,6 +730,54 @@ private fun HomeContent(
                 Icon(
                     Icons.Filled.ChevronRight,
                     contentDescription = "Open Study Mode",
+                    tint = palette.textSecondary
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        SoftCard(
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onTools
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(palette.accent.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Filled.Build,
+                        contentDescription = null,
+                        tint = palette.accent
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 14.dp)
+                ) {
+                    Text(
+                        "Tools",
+                        color = palette.textSecondary,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        "Nova ke saare tools",
+                        color = palette.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "History ab Brain tab me hai",
+                        color = palette.textSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                Icon(
+                    Icons.Filled.ChevronRight,
+                    contentDescription = "Open Tools",
                     tint = palette.textSecondary
                 )
             }
@@ -860,6 +983,64 @@ private fun BannerCard(
 }
 
 /**
+ * AdminSync broadcast / maintenance banner (v1.5.19): title +
+ * body from the signed payload, severity-tinted dot, and a
+ * close control only when the banner is dismissible
+ * (maintenance while active is not; dismissBanner() also
+ * no-ops for it, so no dead button is shown).
+ */
+@Composable
+private fun BroadcastBannerCard(
+    palette: ShadowPalette,
+    banner: BroadcastBanner,
+    onDismiss: () -> Unit
+) {
+    val severityColor = when (banner.severity.uppercase()) {
+        "CRITICAL", "ERROR" -> palette.safetyError
+        "WARNING", "WARN" -> palette.safetyWarn
+        else -> palette.accent
+    }
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(severityColor)
+                )
+                Text(
+                    "  " + banner.title,
+                    color = palette.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (banner.dismissible) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "Banner band karo",
+                        tint = palette.textSecondary,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable { onDismiss() }
+                    )
+                }
+            }
+            if (banner.body.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    banner.body,
+                    color = palette.textSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+            }
+        }
+    }
+}
+
+/**
  * Living obsidian sphere: peach aura, golden elliptical orbital rings
  * with particles, specular highlight. Radius, aura and particle size
  * react to mic/playback amplitude while listening or speaking.
@@ -1047,14 +1228,11 @@ private fun InputBar(
 @Composable
 private fun BottomDock(
     palette: ShadowPalette,
-    section: HomeSection,
+    tab: NovaTab,
     micActive: Boolean,
     speaking: Boolean,
-    onHome: () -> Unit,
-    onHistory: () -> Unit,
-    onMic: () -> Unit,
-    onTools: () -> Unit,
-    onSettings: () -> Unit
+    onSelect: (NovaTab) -> Unit,
+    onMic: () -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -1073,22 +1251,24 @@ private fun BottomDock(
             verticalAlignment = Alignment.CenterVertically
         ) {
             DockItem(
-                palette, Icons.Filled.Home, "Home",
-                section == HomeSection.HOME, onHome
-            )
+                palette, Icons.Filled.Home, NovaTab.HOME.label,
+                NovaNavLogic.isSelected(tab, NovaTab.HOME)
+            ) { onSelect(NovaTab.HOME) }
             DockItem(
-                palette, Icons.Filled.History, "History",
-                section == HomeSection.HISTORY, onHistory
-            )
+                palette, Icons.Filled.PhotoCamera,
+                NovaTab.CAMERA.label,
+                NovaNavLogic.isSelected(tab, NovaTab.CAMERA)
+            ) { onSelect(NovaTab.CAMERA) }
             Spacer(Modifier.size(64.dp))
             DockItem(
-                palette, Icons.Filled.Build, "Tools",
-                section == HomeSection.TOOLS, onTools
-            )
+                palette, Icons.Filled.Psychology,
+                NovaTab.BRAIN.label,
+                NovaNavLogic.isSelected(tab, NovaTab.BRAIN)
+            ) { onSelect(NovaTab.BRAIN) }
             DockItem(
-                palette, Icons.Filled.Settings, "Settings",
-                false, onSettings
-            )
+                palette, Icons.Filled.Chat, NovaTab.CHAT.label,
+                NovaNavLogic.isSelected(tab, NovaTab.CHAT)
+            ) { onSelect(NovaTab.CHAT) }
         }
         // Raised center mic: blue in light, amber/coral in dark.
         Box(
@@ -1217,35 +1397,12 @@ private fun ChatBubble(palette: ShadowPalette, message: ChatMessage) {
 }
 
 @Composable
-private fun HistoryContent(
-    palette: ShadowPalette,
-    messages: List<ChatMessage>
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 22.dp)
-    ) {
-        Text(
-            "History",
-            color = palette.textPrimary,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold
-        )
-        Spacer(Modifier.height(14.dp))
-        TranscriptList(
-            palette = palette,
-            messages = messages,
-            modifier = Modifier.fillMaxSize()
-        )
-    }
-}
-
-@Composable
 private fun ToolsContent(
     palette: ShadowPalette,
     accessibilityActive: Boolean,
-    safetyLog: List<String>
+    safetyLog: List<String>,
+    accessibilityStatusText: String? = null,
+    reconnectBanner: Boolean = false
 ) {
     val tools = listOf(
         "open_app" to "Naam se app kholo",
@@ -1300,7 +1457,10 @@ private fun ToolsContent(
         "device_control" to "Volume, brightness, auto-rotate, flashlight",
         "toggle_connectivity" to "Wi-Fi/data/Bluetooth/hotspot/location toggle",
         "prepare_email" to "Email draft banao (send nahi hota)",
-        "create_calendar_event" to "Calendar event draft kholo"
+        "create_calendar_event" to "Calendar event draft kholo",
+        "lock_phone" to "Phone lock karo (verified)",
+        "unlock_phone" to "Saved PIN/pattern se phone unlock karo",
+        "nova_sleep" to "Nova ko standby me bhejo (so jao)"
     )
     Column(
         modifier = Modifier
@@ -1316,7 +1476,7 @@ private fun ToolsContent(
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            if (accessibilityActive) {
+            accessibilityStatusText ?: if (accessibilityActive) {
                 "Accessibility Active hai — saare tools ready hain."
             } else {
                 "Accessibility off hai — voice chalega, screen " +
@@ -1325,6 +1485,17 @@ private fun ToolsContent(
             color = palette.textSecondary,
             fontSize = 14.sp
         )
+        if (reconnectBanner) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Update ke baad Accessibility reconnect chahiye: " +
+                    "Settings > Accessibility me Nova ko OFF " +
+                    "karke dobara ON karo.",
+                color = palette.accent,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
         Spacer(Modifier.height(16.dp))
         tools.forEach { (name, desc) ->
             SoftCard(

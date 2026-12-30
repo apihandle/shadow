@@ -102,13 +102,14 @@ fun openAccessibilitySettings(context: Context) {
     }
 }
 
-/** True when Shadow's accessibility service is enabled in Settings. */
-fun isAccessibilityEnabled(context: Context): Boolean {
-    val enabled = Settings.Secure.getString(
-        context.contentResolver,
-        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-    ) ?: return false
-    val target = "${context.packageName}/" +
-        "com.shadow.agent.accessibility.ShadowAccessibilityService"
-    return enabled.split(':').any { it.equals(target, ignoreCase = true) }
-}
+/**
+ * True when Shadow's accessibility service is enabled in
+ * Settings (check 1 of AccessibilityHealthChecker, v1.5.19).
+ * Delegates to the checker so every screen reads the same
+ * real-time state; "enabled" alone does not mean connected —
+ * use AccessibilityHealthChecker.check(context).isHealthy
+ * for screen-control readiness.
+ */
+fun isAccessibilityEnabled(context: Context): Boolean =
+    com.shadow.agent.accessibility.AccessibilityHealthChecker
+        .check(context).settingsEnabled

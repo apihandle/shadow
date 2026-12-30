@@ -3,6 +3,7 @@ package com.shadow.agent.ui.settings
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -24,7 +25,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Accessibility
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,6 +66,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.shadow.agent.AppContainer
+import com.shadow.agent.BuildConfig
+import com.shadow.agent.brain.NovaBrainRepository
+import com.shadow.agent.invocation.SoftVoiceBoost
+import com.shadow.agent.security.LockCredentialAdmin
+import com.shadow.agent.security.LockCredentialLogic
+import com.shadow.agent.security.LockCredentialStore
+import com.shadow.agent.security.LockCredentialType
 import com.shadow.agent.live.ApiKeyVerification
 import com.shadow.agent.live.ApiKeyVerifier
 import com.shadow.agent.live.LiveProtocol
@@ -110,6 +126,28 @@ fun SettingsScreen(
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
     val updateState by container.appUpdateManager.uiState.collectAsState()
+    val adminSyncState by container.adminSyncManager.state
+        .collectAsState()
+    var healthTick by remember { mutableStateOf(0) }
+    var accessibilityHealth by remember {
+        mutableStateOf(
+            com.shadow.agent.accessibility.AccessibilityHealth(
+                settingsEnabled = false,
+                managerEnabled = false,
+                liveInstance = false
+            )
+        )
+    }
+    var batteryWhitelisted by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(healthTick, category) {
+        if (category == SettingsCategory.ACCESSIBILITY_HEALTH) {
+            accessibilityHealth = com.shadow.agent.accessibility
+                .AccessibilityHealthChecker.check(context)
+            batteryWhitelisted = com.shadow.agent.accessibility
+                .AccessibilityHealthChecker
+                .isBatteryWhitelisted(context)
+        }
+    }
     var updateSheetOpen by remember { mutableStateOf(false) }
     val studyStore = remember(context) {
         StudyProfileStore(context.applicationContext)
@@ -119,6 +157,149 @@ fun SettingsScreen(
     var studyResetConfirmOpen by remember { mutableStateOf(false) }
     var shownKey by remember { mutableStateOf<String?>(null) }
     var biometricMessage by remember { mutableStateOf<String?>(null) }
+    // Categorized hub (v1.5.19): null = hub list, else sub-screen.
+    var category by remember {
+        mutableStateOf<SettingsCategory?>(null)
+    }
+    BackHandler(enabled = category != null) { category = null }
+    // Phone Lock UI state. Real core API (v1.5.19):
+    // LockCredentialStore(context) + LockCredentialAdmin
+    // biometric / re-entry gate for change/clear.
+    val lockStore = remember(context) {
+        LockCredentialStore(context)
+    }
+    var lockHasCredential by remember {
+        mutableStateOf(
+            runCatching { lockStore.hasCredential() }
+                .getOrDefault(false)
+        )
+    }
+    var lockType by remember {
+        mutableStateOf(
+            runCatching { lockStore.credentialType()?.name }
+                .getOrNull()
+        )
+    }
+    var lockPin by remember { mutableStateOf("") }
+    var lockPinConfirm by remember { mutableStateOf("") }
+    var lockPattern by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var lockMessage by remember { mutableStateOf<String?>(null) }
+    // Pending change/clear waiting for current-credential re-entry
+    // (only when biometric gate is unavailable).
+    var pendingLockAction by remember {
+        mutableStateOf<Pair<LockCredentialType?, String>?>(null)
+    }
+    var lockReentryPin by remember { mutableStateOf("") }
+    var lockReentryPattern by remember {
+        mutableStateOf<List<Int>>(emptyList())
+    }
+    fun refreshLockState() {
+        lockHasCredential = runCatching {
+            lockStore.hasCredential()
+        }.getOrDefault(false)
+        lockType = runCatching { lockStore.credentialType()?.name }
+            .getOrNull()
+    }
+    fun handleLockResult(
+        result: LockCredentialAdmin.AdminResult,
+        successMessage: String,
+        pending: Pair<LockCredentialType?, String>
+    ) {
+        when (result) {
+            LockCredentialAdmin.AdminResult.SAVED,
+            LockCredentialAdmin.AdminResult.CLEARED -> {
+                lockPin = ""
+                lockPinConfirm = ""
+                lockPattern = emptyList()
+                lockReentryPin = ""
+                lockReentryPattern = emptyList()
+                pendingLockAction = null
+                refreshLockState()
+                lockMessage = successMessage
+            }
+            LockCredentialAdmin.AdminResult.REENTRY_REQUIRED -> {
+                pendingLockAction = pending
+                lockMessage = "Pehle purana " +
+                    (lockType?.lowercase() ?: "lock") +
+                    " dalo, phir Confirm dabao."
+            }
+            LockCredentialAdmin.AdminResult.GATE_FAILED ->
+                lockMessage = "Confirm nahi hua — lock nahi badla."
+            LockCredentialAdmin.AdminResult.INVALID_CREDENTIAL ->
+                lockMessage = "Ye PIN/pattern valid nahi hai."
+            LockCredentialAdmin.AdminResult.STORE_UNAVAILABLE ->
+                lockMessage = "Secure storage available nahi hai, " +
+                    "lock save nahi hua."
+        }
+    }
+    fun submitLockAction(
+        type: LockCredentialType?,
+        value: String,
+        successMessage: String,
+        reentered: Pair<LockCredentialType, String>? = null
+    ) {
+        scope.launch {
+            val gate = com.shadow.agent.security.BiometricGate
+            val result = runCatching {
+                if (type == null) {
+                    LockCredentialAdmin.clear(
+                        store = lockStore,
+                        biometricAvailable = gate.canEnable(context),
+                        authenticate = {
+                            gate.authenticate(
+                                context,
+                                "Phone lock hatane ke liye confirm karo",
+                                activity = context as?
+                                    androidx.fragment.app
+                                        .FragmentActivity
+                            )
+                        },
+                        reenteredCurrent = reentered
+                    )
+                } else {
+                    LockCredentialAdmin.save(
+                        store = lockStore,
+                        type = type,
+                        value = value,
+                        biometricAvailable = gate.canEnable(context),
+                        authenticate = {
+                            gate.authenticate(
+                                context,
+                                "Phone lock badalne ke liye confirm karo",
+                                activity = context as?
+                                    androidx.fragment.app
+                                        .FragmentActivity
+                            )
+                        },
+                        reenteredCurrent = reentered
+                    )
+                }
+            }.getOrElse {
+                lockMessage = "Lock action fail hua: " +
+                    (it.message ?: it.javaClass.simpleName)
+                return@launch
+            }
+            handleLockResult(
+                result, successMessage, type to value
+            )
+        }
+    }
+    // Nova Brain summary for its settings sub-screen.
+    var brainSummary by remember { mutableStateOf<String?>(null) }
+    androidx.compose.runtime.LaunchedEffect(category) {
+        if (category == SettingsCategory.BRAIN_MEMORY) {
+            brainSummary = try {
+                val all = NovaBrainRepository.create(context)
+                    .search("")
+                "Kul ${all.size} memories, " +
+                    "${all.count { it.pinned }} pinned. " +
+                    "Brain tab se search/edit/pin/delete karo."
+            } catch (t: Throwable) {
+                "Brain load nahi hua: " +
+                    (t.message ?: t.javaClass.simpleName)
+            }
+        }
+    }
 
     // Privacy shield (v1.5.10): Settings hosts the API Key
     // Vault, Biometric Lock and .novabak Backup sections, so
@@ -158,8 +339,11 @@ fun SettingsScreen(
     val wakeStatus by com.shadow.agent.invocation.WakeWordRuntime
         .status.collectAsState()
     var wakeTestRunning by remember { mutableStateOf(false) }
+    // Test meter (v1.5.19): raw frame RMS, AGC-normalized
+    // window energy and wake score, straight off WakeLevel.
     var wakeTestRms by remember { mutableStateOf(0f) }
-    var wakeTestConf by remember { mutableStateOf(0f) }
+    var wakeTestNormalizedEnergy by remember { mutableStateOf(0f) }
+    var wakeTestScore by remember { mutableStateOf(0f) }
     var wakeTestPeak by remember { mutableStateOf(0f) }
     var wakeGateOpen by remember { mutableStateOf(false) }
     var wakeGateFrames by remember { mutableStateOf(0) }
@@ -174,7 +358,8 @@ fun SettingsScreen(
         wakeTestEngine.value?.destroy()
         wakeTestEngine.value = null
         wakeTestRms = 0f
-        wakeTestConf = 0f
+        wakeTestNormalizedEnergy = 0f
+        wakeTestScore = 0f
         wakeGateOpen = false
         wakeGateFrames = 0
         if (wakeTestRunning) {
@@ -327,14 +512,20 @@ fun SettingsScreen(
                 .padding(horizontal = 22.dp, vertical = 16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (onBack != null) {
+                if (onBack != null || category != null) {
                     Box(
                         modifier = Modifier
                             .size(44.dp)
                             .shadow(8.dp, CircleShape)
                             .clip(CircleShape)
                             .background(ShadowSurfaceSoft)
-                            .clickable { onBack() },
+                            .clickable {
+                                if (category != null) {
+                                    category = null
+                                } else {
+                                    onBack?.invoke()
+                                }
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -346,12 +537,88 @@ fun SettingsScreen(
                     Spacer(Modifier.size(14.dp))
                 }
                 Text(
-                    "Settings", color = ShadowTextPrimary,
+                    category?.title ?: "Settings",
+                    color = ShadowTextPrimary,
                     fontSize = 24.sp, fontWeight = FontWeight.Bold
                 )
             }
             Spacer(Modifier.height(22.dp))
 
+            if (category == null) {
+                SettingsCategory.entries.forEach { entry ->
+                    SoftCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp),
+                        onClick = { category = entry }
+                    ) {
+                        Row(
+                            verticalAlignment =
+                                Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        ShadowAmber.copy(alpha = 0.14f)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    when (entry) {
+                                        SettingsCategory.GEMINI_VOICE ->
+                                            Icons.Filled.VpnKey
+                                        SettingsCategory.WAKE_AUDIO ->
+                                            Icons.Filled
+                                                .RecordVoiceOver
+                                        SettingsCategory
+                                            .LOCK_SECURITY ->
+                                            Icons.Filled.Lock
+                                        SettingsCategory
+                                            .ACCESSIBILITY_HEALTH ->
+                                            Icons.Filled.Accessibility
+                                        SettingsCategory.BRAIN_MEMORY ->
+                                            Icons.Filled.Psychology
+                                        SettingsCategory
+                                            .APPEARANCE_CONTROLS ->
+                                            Icons.Filled.Palette
+                                        SettingsCategory
+                                            .ADMIN_UPDATES_ABOUT ->
+                                            Icons.Filled.Sync
+                                    },
+                                    contentDescription = entry.title,
+                                    tint = ShadowAmber
+                                )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 14.dp)
+                            ) {
+                                Text(
+                                    entry.title,
+                                    color = ShadowTextPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    entry.subtitle,
+                                    color = ShadowTextSecondary,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            Icon(
+                                Icons.Filled.ChevronRight,
+                                contentDescription = "Open " +
+                                    entry.title,
+                                tint = ShadowTextSecondary
+                            )
+                        }
+                    }
+                }
+            } else {
+            if (category == SettingsCategory.APPEARANCE_CONTROLS) {
             SectionCard("Appearance & Accessibility") {
                 ChoiceRow(
                     label = "Light (Default)",
@@ -494,6 +761,18 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.BRAIN_MEMORY) {
+            SectionCard("Nova Brain") {
+                Text(
+                    brainSummary ?: "Brain load ho raha hai...",
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+            }
+            }
+            if (category == SettingsCategory.BRAIN_MEMORY) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Study Profile") {
                 val currentProfile = studyProfile
@@ -537,6 +816,8 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.GEMINI_VOICE) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Gemini API Key") {
                 Text(
@@ -668,7 +949,343 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.LOCK_SECURITY) {
+            SectionCard("Phone Lock") {
+                Text(
+                    if (lockHasCredential) {
+                        "Phone lock on hai" +
+                            (lockType?.let { " ($it)" } ?: "") +
+                            ". Naya PIN/pattern dalne se purana " +
+                            "replace ho jayega."
+                    } else {
+                        "Abhi phone lock nahi hai. PIN ya pattern " +
+                            "set karo taaki Nova tumhari marzi ke " +
+                            "bina phone unlock na kare."
+                    },
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(14.dp))
+                OutlinedTextField(
+                    value = lockPin,
+                    onValueChange = { value ->
+                        lockPin = value.filter { it.isDigit() }
+                            .take(LockUiLogic.MAX_PIN_LENGTH)
+                    },
+                    label = { Text("Naya PIN (4-8 digit)") },
+                    singleLine = true,
+                    visualTransformation =
+                        PasswordVisualTransformation(),
+                    colors = fieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = lockPinConfirm,
+                    onValueChange = { value ->
+                        lockPinConfirm = value
+                            .filter { it.isDigit() }
+                            .take(LockUiLogic.MAX_PIN_LENGTH)
+                    },
+                    label = { Text("PIN dobara likho") },
+                    singleLine = true,
+                    visualTransformation =
+                        PasswordVisualTransformation(),
+                    colors = fieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        val error = LockUiLogic.pinError(
+                            lockPin, lockPinConfirm
+                        )
+                        if (error != null) {
+                            lockMessage = error
+                        } else {
+                            submitLockAction(
+                                LockCredentialType.PIN,
+                                lockPin,
+                                "PIN lock set ho gaya."
+                            )
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ShadowAmber,
+                        contentColor = ShadowBackground
+                    ),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text("PIN Set Karo", fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    "Ya pattern banao (kam se kam 4 points, " +
+                        "order me tap karo):",
+                    color = ShadowTextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    for (row in 0 until 3) {
+                        Row(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(10.dp)
+                        ) {
+                            for (col in 0 until 3) {
+                                val point = row * 3 + col
+                                val order = lockPattern.indexOf(point)
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (order >= 0) {
+                                                ShadowAmber
+                                            } else {
+                                                ShadowSurfaceRaised
+                                            }
+                                        )
+                                        .clickable {
+                                            lockPattern = LockUiLogic
+                                                .patternAfterTap(
+                                                    lockPattern, point
+                                                )
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        if (order >= 0) {
+                                            "${order + 1}"
+                                        } else {
+                                            ""
+                                        },
+                                        color = ShadowBackground,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            val error = LockUiLogic.patternError(
+                                lockPattern
+                            )
+                            val encoded = LockCredentialLogic
+                                .encodePattern(lockPattern)
+                            if (error != null || encoded == null) {
+                                lockMessage = error
+                                    ?: "Pattern valid nahi hai."
+                            } else {
+                                submitLockAction(
+                                    LockCredentialType.PATTERN,
+                                    encoded,
+                                    "Pattern lock set ho gaya."
+                                )
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            "Pattern Set Karo",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    TextButton(
+                        onClick = { lockPattern = emptyList() }
+                    ) {
+                        Text(
+                            "Pattern Clear",
+                            color = ShadowTextSecondary
+                        )
+                    }
+                }
+                if (lockHasCredential) {
+                    Spacer(Modifier.height(10.dp))
+                    TextButton(onClick = {
+                        submitLockAction(
+                            null, "", "Phone lock hata diya."
+                        )
+                    }) {
+                        Text(
+                            "Phone Lock Hatao",
+                            color = ShadowAmber,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                if (pendingLockAction != null) {
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "Purana lock confirm karo:",
+                        color = ShadowTextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    if (lockType == "PATTERN") {
+                        Column(
+                            verticalArrangement =
+                                Arrangement.spacedBy(10.dp)
+                        ) {
+                            for (row in 0 until 3) {
+                                Row(
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(10.dp)
+                                ) {
+                                    for (col in 0 until 3) {
+                                        val point = row * 3 + col
+                                        val order =
+                                            lockReentryPattern
+                                                .indexOf(point)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(56.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (order >= 0) {
+                                                        ShadowAmber
+                                                    } else {
+                                                        ShadowSurfaceRaised
+                                                    }
+                                                )
+                                                .clickable {
+                                                    lockReentryPattern =
+                                                        LockUiLogic
+                                                            .patternAfterTap(
+                                                                lockReentryPattern,
+                                                                point
+                                                            )
+                                                },
+                                            contentAlignment =
+                                                Alignment.Center
+                                        ) {
+                                            Text(
+                                                if (order >= 0) {
+                                                    "${order + 1}"
+                                                } else {
+                                                    ""
+                                                },
+                                                color = ShadowBackground,
+                                                fontWeight =
+                                                    FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = lockReentryPin,
+                            onValueChange = { value ->
+                                lockReentryPin = value
+                                    .filter { it.isDigit() }
+                                    .take(
+                                        LockUiLogic.MAX_PIN_LENGTH
+                                    )
+                            },
+                            label = { Text("Purana PIN") },
+                            singleLine = true,
+                            visualTransformation =
+                                PasswordVisualTransformation(),
+                            colors = fieldColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement =
+                            Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = {
+                                val pending = pendingLockAction
+                                    ?: return@Button
+                                val reentered = if (
+                                    lockType == "PATTERN"
+                                ) {
+                                    val encoded =
+                                        LockCredentialLogic
+                                            .encodePattern(
+                                                lockReentryPattern
+                                            )
+                                    if (encoded == null) {
+                                        lockMessage =
+                                            "Purana pattern poora " +
+                                                "dalo (kam se kam " +
+                                                "4 points)."
+                                        return@Button
+                                    }
+                                    LockCredentialType.PATTERN to
+                                        encoded
+                                } else {
+                                    LockCredentialType.PIN to
+                                        lockReentryPin
+                                }
+                                submitLockAction(
+                                    pending.first,
+                                    pending.second,
+                                    if (pending.first == null) {
+                                        "Phone lock hata diya."
+                                    } else {
+                                        "Phone lock badal gaya."
+                                    },
+                                    reentered = reentered
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ShadowAmber,
+                                contentColor = ShadowBackground
+                            ),
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text(
+                                "Confirm",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        TextButton(onClick = {
+                            pendingLockAction = null
+                            lockReentryPin = ""
+                            lockReentryPattern = emptyList()
+                        }) {
+                            Text(
+                                "Cancel",
+                                color = ShadowTextSecondary
+                            )
+                        }
+                    }
+                }
+                lockMessage?.let { message ->
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        message,
+                        color = ShadowAmber,
+                        fontSize = 13.sp
+                    )
+                }
+            }
             Spacer(Modifier.height(16.dp))
+            }
+            if (category == SettingsCategory.LOCK_SECURITY) {
             SectionCard("Privacy & Security") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -756,6 +1373,8 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.GEMINI_VOICE) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Live Model") {
                 ChoiceRow(
@@ -831,6 +1450,8 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.GEMINI_VOICE) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Voice Preset") {
                 LiveProtocol.VOICE_PRESETS.forEach { voice ->
@@ -847,7 +1468,84 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.ACCESSIBILITY_HEALTH) {
+            SectionCard("System Health") {
+                Text(
+                    accessibilityHealth.statusText(),
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Battery whitelist: " +
+                        if (batteryWhitelisted) {
+                            "on hai (Nova background me zinda " +
+                                "rahega)"
+                        } else {
+                            "off hai — OEM battery saver Nova ko " +
+                                "band kar sakta hai"
+                        },
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    com.shadow.agent.accessibility
+                                        .AccessibilityHealthChecker
+                                        .accessibilitySettingsIntent()
+                                )
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowAmber,
+                            contentColor = ShadowBackground
+                        ),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            "Accessibility Settings",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    TextButton(onClick = { healthTick++ }) {
+                        Text(
+                            "Dobara Check",
+                            color = ShadowTextSecondary
+                        )
+                    }
+                }
+                if (!batteryWhitelisted) {
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = {
+                        runCatching {
+                            context.startActivity(
+                                com.shadow.agent.accessibility
+                                    .AccessibilityHealthChecker
+                                    .batteryWhitelistIntent(context)
+                            )
+                        }
+                    }) {
+                        Text(
+                            "Battery Whitelist On Karo",
+                            color = ShadowAmber,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(16.dp))
+            }
+            if (category == SettingsCategory.ACCESSIBILITY_HEALTH) {
             SectionCard("Permissions") {
                 // Full checklist: live Granted/Required/Optional
                 // badges and the grant action for every row.
@@ -926,6 +1624,8 @@ fun SettingsScreen(
             }
 
 
+            }
+            if (category == SettingsCategory.WAKE_AUDIO) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Voice & Launch") {
                 Text(
@@ -1011,6 +1711,44 @@ fun SettingsScreen(
                     )
                 }
 
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Soft Voice Boost",
+                    color = ShadowTextPrimary,
+                    fontWeight = FontWeight.SemiBold, fontSize = 13.sp
+                )
+                Text(
+                    "Dheemi ya door se boli gayi \"Hey Nova\" ke " +
+                        "liye. Boost room ke shor se upar nahi " +
+                        "jayega — fan/TV ki awaaz wake nahi karegi.",
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                SoftVoiceBoost.entries.forEach { preset ->
+                    ChoiceRow(
+                        label = when (preset) {
+                            SoftVoiceBoost.OFF ->
+                                "Off — normal awaaz"
+                            SoftVoiceBoost.SOFT ->
+                                "Soft (default) — dheemi awaaz"
+                            SoftVoiceBoost.EXTRA_SOFT ->
+                                "Extra Soft — whisper / door se"
+                        },
+                        selected = (prefs?.softVoiceBoost
+                            ?: SoftVoiceBoost.DEFAULT) == preset
+                    ) {
+                        // Live test meter follows at once; the
+                        // running wake service picks the saved
+                        // preset up from preferences itself.
+                        wakeTestEngine.value?.softVoiceBoost = preset
+                        scope.launch {
+                            container.preferencesStore
+                                .setSoftVoiceBoost(preset)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+
                 Spacer(Modifier.height(10.dp))
                 Text(
                     "Wake word test (sirf ye screen khuli ho tab)",
@@ -1035,7 +1773,8 @@ fun SettingsScreen(
                     valueRange = 0.55f..0.95f
                 )
                 Text(
-                    "Mic RMS: " + String.format("%.3f", wakeTestRms),
+                    "Raw RMS (mic): " +
+                        String.format("%.3f", wakeTestRms),
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
@@ -1043,12 +1782,28 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    "\"Hey Nova\" confidence: " +
-                        String.format("%.2f", wakeTestConf),
+                    "Normalized energy (boost ke baad, " +
+                        "gate band ho to 0): " +
+                        String.format(
+                            "%.3f", wakeTestNormalizedEnergy
+                        ),
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
-                    progress = { wakeTestConf.coerceIn(0f, 1f) },
+                    // Full bar = AGC target RMS 0.06.
+                    progress = {
+                        (wakeTestNormalizedEnergy / 0.06f)
+                            .coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "\"Hey Nova\" score: " +
+                        String.format("%.2f", wakeTestScore),
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                LinearProgressIndicator(
+                    progress = { wakeTestScore.coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
@@ -1153,19 +1908,22 @@ fun SettingsScreen(
                         com.shadow.agent.invocation
                             .NovaWakeWordService.pauseForTest()
                         wakeTestPeak = 0f
+                        wakeTestRms = 0f
+                        wakeTestNormalizedEnergy = 0f
+                        wakeTestScore = 0f
                         wakeTriggered = false
                         val engine = com.shadow.agent.invocation
                             .NovaWakeWordEngine(
                                 context.applicationContext,
                                 onLevel = { level ->
                                     wakeTestRms = level.rms
-                                    wakeTestConf =
-                                        level.confidence
-                                    if (level.confidence >
+                                    wakeTestNormalizedEnergy =
+                                        level.normalizedEnergy
+                                    wakeTestScore = level.score
+                                    if (level.score >
                                         wakeTestPeak
                                     ) {
-                                        wakeTestPeak =
-                                            level.confidence
+                                        wakeTestPeak = level.score
                                     }
                                     wakeGateOpen = level.gateOpen
                                     wakeGateFrames =
@@ -1185,6 +1943,9 @@ fun SettingsScreen(
                             }
                         engine.threshold =
                             prefs?.wakeThreshold ?: 0.80f
+                        engine.softVoiceBoost =
+                            prefs?.softVoiceBoost
+                                ?: SoftVoiceBoost.DEFAULT
                         wakeTestEngine.value = engine
                         val result = engine.start(
                             listeningModeOn = true,
@@ -1283,6 +2044,8 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.LOCK_SECURITY) {
             Spacer(Modifier.height(16.dp))
             SectionCard("SafetyGate") {
                 Row(
@@ -1338,6 +2101,8 @@ fun SettingsScreen(
             }
 
 
+            }
+            if (category == SettingsCategory.ADMIN_UPDATES_ABOUT) {
             Spacer(Modifier.height(16.dp))
             SectionCard("App Updates") {
                 Text(
@@ -1425,6 +2190,93 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.ADMIN_UPDATES_ABOUT) {
+            SectionCard("Admin Sync") {
+                Text(
+                    when {
+                        adminSyncState.syncing ->
+                            "Sync ho raha hai..."
+                        adminSyncState.lastError != null ->
+                            "Last sync fail: " +
+                                adminSyncState.lastError
+                        adminSyncState.lastSyncAtMs > 0L ->
+                            "Last sync: " +
+                                SimpleDateFormat(
+                                    "dd MMM, hh:mm a", Locale.US
+                                ).format(
+                                    Date(adminSyncState.lastSyncAtMs)
+                                )
+                        else -> "Abhi tak sync nahi hua."
+                    },
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Models catalog: " +
+                        "${adminSyncState.catalog.size}, " +
+                        "announcements: " +
+                        "${adminSyncState.announcements.size}, " +
+                        "safety rules v" +
+                        "${adminSyncState.safetyRulesVersion} " +
+                        "(${adminSyncState.safetyRuleCount})" +
+                        if (adminSyncState.maintenanceMode) {
+                            ", maintenance mode ON"
+                        } else {
+                            ""
+                        },
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = {
+                        container.adminSyncManager.syncNow()
+                    },
+                    enabled = !adminSyncState.syncing,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ShadowAmber,
+                        contentColor = ShadowBackground
+                    ),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(
+                        if (adminSyncState.syncing) {
+                            "Sync Ho Raha Hai..."
+                        } else {
+                            "Abhi Sync Karo"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            }
+            if (category == SettingsCategory.ADMIN_UPDATES_ABOUT) {
+            Spacer(Modifier.height(16.dp))
+            SectionCard("About") {
+                Text(
+                    "Nova by Dark Shadow",
+                    color = ShadowTextPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Version ${BuildConfig.VERSION_NAME} " +
+                        "(${BuildConfig.VERSION_CODE})",
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp
+                )
+                Text(
+                    "Package ${BuildConfig.APPLICATION_ID}",
+                    color = ShadowTextSecondary,
+                    fontSize = 14.sp
+                )
+            }
+            }
+            if (category == SettingsCategory.ACCESSIBILITY_HEALTH) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Focus Insights") {
                 Text(
@@ -1481,6 +2333,8 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.ACCESSIBILITY_HEALTH) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Study Focus DND") {
                 val dndHapticView = LocalView.current
@@ -1621,6 +2475,8 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.BRAIN_MEMORY) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Data & Backup") {
                 Text(
@@ -1686,6 +2542,8 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.GEMINI_VOICE) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Language & Voice") {
                 Text(
@@ -1712,6 +2570,8 @@ fun SettingsScreen(
                     }
             }
 
+            }
+            if (category == SettingsCategory.ACCESSIBILITY_HEALTH) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Diagnostics") {
                 Text(
@@ -1788,6 +2648,8 @@ fun SettingsScreen(
                 }
             }
 
+            }
+            if (category == SettingsCategory.APPEARANCE_CONTROLS) {
             Spacer(Modifier.height(16.dp))
             SectionCard("Cursor Style") {
                 CursorTheme.entries.forEach { theme ->
@@ -1802,6 +2664,8 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                 }
+            }
+            }
             }
             Spacer(Modifier.height(28.dp))
         }

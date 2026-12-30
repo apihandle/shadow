@@ -6,5 +6,5 @@ export async function GET(req: NextRequest) {
   const models = await db.modelCatalogItem.findMany({
     where: { isActive: true }, orderBy: [{ isFeatured: "desc" }, { name: "asc" }],
   });
-  return signedJson(req, { models, generatedAt: new Date().toISOString() });
+  return signedJson(req, { models });
 }

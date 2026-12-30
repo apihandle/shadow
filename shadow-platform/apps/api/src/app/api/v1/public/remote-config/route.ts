@@ -5,5 +5,5 @@ export const dynamic = "force-dynamic";
  *  Additive endpoint; defaults served until an admin saves a config. */
 export async function GET(req: NextRequest) {
   const remoteConfig = await getRemoteConfig();
-  return signedJson(req, { remoteConfig, generatedAt: new Date().toISOString() });
+  return signedJson(req, { remoteConfig });
 }

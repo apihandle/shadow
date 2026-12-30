@@ -308,7 +308,7 @@ fun CameraLensSheet(
     }
 }
 
-private fun Context.findComponentActivity(): ComponentActivity? {
+internal fun Context.findComponentActivity(): ComponentActivity? {
     var current: Context? = this
     while (current is ContextWrapper) {
         if (current is ComponentActivity) return current
@@ -373,7 +373,7 @@ private fun bindCamera(
  * One RAM-only frame: toBitmap -> rotate -> downscale <=720 px ->
  * JPEG 60. Every bitmap recycled and the proxy closed in finally.
  */
-private fun captureJpeg(
+internal fun captureJpeg(
     imageProxy: ImageProxy,
     maxDimensionPx: Int = CameraLogic.MAX_DIMENSION_PX
 ): ByteArray? {

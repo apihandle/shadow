@@ -5,6 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
+    id("com.google.devtools.ksp")
 }
 
 android {
@@ -15,8 +16,8 @@ android {
         applicationId = "com.shadow.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "1.5.18"
+        versionCode = 28
+        versionName = "1.5.19"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -160,6 +161,12 @@ dependencies {
 
     // Local settings storage
     implementation("androidx.datastore:datastore-preferences:1.1.1")
+
+    // Nova Brain (v1.5.19): Room store, text encrypted at rest
+    // with an AndroidKeyStore AES-GCM key (brain/ package).
+    implementation("androidx.room:room-runtime:2.6.1")
+    implementation("androidx.room:room-ktx:2.6.1")
+    ksp("androidx.room:room-compiler:2.6.1")
 
     // Gemini Live WebSocket transport
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

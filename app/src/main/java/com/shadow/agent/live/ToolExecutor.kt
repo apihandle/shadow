@@ -109,8 +109,23 @@ class ToolExecutor(
             com.shadow.agent.core.ThermalLogic.policyFor(
                 com.shadow.agent.core.ThermalTier.NORMAL
             )
-        }
+        },
+    /**
+     * nova_sleep tool (v1.5.19): container stops TTS/Live
+     * audio, closes overlays, enters standby and re-arms the
+     * wake word after cooldown. Returns the result line;
+     * the actual disconnect is scheduled by the container so
+     * this tool response can still be delivered first.
+     */
+    private val onNovaSleep: () -> String =
+        { "Nova standby me ja rahi hai." }
 ) {
+
+    /** Local lock/unlock (v1.5.19); credential never leaves it. */
+    private val phoneLockController:
+        com.shadow.agent.security.PhoneLockController by lazy {
+        com.shadow.agent.security.PhoneLockController(appContext)
+    }
 
     /** Last successful see_screen capture (cooldown guard). */
     @Volatile
@@ -406,6 +421,14 @@ class ToolExecutor(
     ): Pair<String, String> {
         val failed = VerifiedContract.FAILED_NO_EFFECT
         val verified = VerifiedContract.VERIFIED_SUCCESS
+        // OS security refusal first: Android itself blocked it
+        // (FLAG_SECURE, biometric/keyguard, device policy).
+        if (VerifiedContract.isOsSecurityBlock(head)) {
+            return VerifiedContract.BLOCKED_BY_OS_SECURITY to
+                "blocked_by_os_security: " +
+                legacy.substringBefore(" | Screen now")
+                    .take(200)
+        }
         // Permission signals first: the one grant is named.
         val permissionSignals = listOf(
             "accessibility is off",
@@ -539,11 +562,19 @@ class ToolExecutor(
         result: String,
         decision: ToolDecision = ToolDecision.EXECUTE,
         screenChanged: Boolean? = null,
-        permissionSettingsAction: String? = null
+        permissionSettingsAction: String? = null,
+        includeEvidence: Boolean = true
     ): ToolOutcome {
-        val (pkg, title, snippet) = runCatching {
-            ShadowAccessibilityService.instance?.activeWindowInfo()
-        }.getOrNull() ?: Triple("", "", "")
+        // Lock/unlock/sleep pass includeEvidence=false: no
+        // keyguard screen text ever enters a tool result.
+        val (pkg, title, snippet) = if (!includeEvidence) {
+            Triple("", "", "")
+        } else {
+            runCatching {
+                ShadowAccessibilityService.instance
+                    ?.activeWindowInfo()
+            }.getOrNull() ?: Triple("", "", "")
+        }
         return ToolOutcome(
             decision,
             VerifiedContract.contractJson(
@@ -695,6 +726,36 @@ class ToolExecutor(
                     call.args["breakMinutes"]?.toIntOrNull()
                 )
             )
+        }
+        // v1.5.19 lock/unlock/sleep: SafetyGate evaluates the
+        // planned action only (no keyguard screen text, no
+        // credential anywhere in args/planned/result), then
+        // the local controller / sleep callback runs. Any
+        // argument the model invents (e.g. a PIN) is ignored
+        // unread — the stored credential is entered locally.
+        if (call.name in LOCK_SLEEP_TOOLS) {
+            val verdict = safetyGate.evaluate(
+                action = planned,
+                target = null,
+                packageName = "",
+                screenText = "",
+                strictMode = strictMode()
+            )
+            val decision = LiveProtocol.decideTool(
+                call, verdict, accessibilityAvailable = true
+            )
+            if (decision.decision == ToolDecision.BLOCKED ||
+                decision.decision ==
+                ToolDecision.NEEDS_CONFIRMATION
+            ) {
+                if (decision.decision ==
+                    ToolDecision.NEEDS_CONFIRMATION
+                ) {
+                    onConfirmationNeeded(verdict.reason)
+                }
+                return decision
+            }
+            return lockSleepTool(call)
         }
         // Tier-2 biometric gate (v1.5.6): when the opt-in lock is
         // on, a confirmed Tier-2 action (notification reply,
@@ -2152,6 +2213,58 @@ class ToolExecutor(
 
     // ---- v1.5.18 PART4 tool bodies ------------------------------
 
+    /**
+     * lock_phone / unlock_phone / nova_sleep bodies
+     * (v1.5.19). Verified by KeyguardManager inside the
+     * controller; BLOCKED_BY_OS_SECURITY / NO_CREDENTIAL /
+     * RATE_LIMITED stay visible in errorReason + message.
+     */
+    private suspend fun lockSleepTool(
+        call: ToolCall
+    ): ToolOutcome {
+        if (call.name == "nova_sleep") {
+            return contractOutcome(
+                call, VerifiedContract.VERIFIED_SUCCESS, "",
+                onNovaSleep(),
+                includeEvidence = false
+            )
+        }
+        val result = if (call.name == "lock_phone") {
+            phoneLockController.lock()
+        } else {
+            phoneLockController.unlock()
+        }
+        val status = when {
+            result.verified -> VerifiedContract.VERIFIED_SUCCESS
+            result.status ==
+                com.shadow.agent.security.LockStatus
+                    .ACCESSIBILITY_OFF ||
+                result.status ==
+                com.shadow.agent.security.LockStatus
+                    .NO_CREDENTIAL ->
+                VerifiedContract.PERMISSION_MISSING
+            else -> VerifiedContract.FAILED_NO_EFFECT
+        }
+        if (result.status ==
+            com.shadow.agent.security.LockStatus.ACCESSIBILITY_OFF
+        ) {
+            onAccessibilityNeeded()
+        }
+        return contractOutcome(
+            call, status,
+            if (result.verified) "" else result.status.name,
+            result.message,
+            screenChanged = result.verified,
+            permissionSettingsAction = when (result.status) {
+                com.shadow.agent.security.LockStatus
+                    .ACCESSIBILITY_OFF ->
+                    "android.settings.ACCESSIBILITY_SETTINGS"
+                else -> null
+            },
+            includeEvidence = false
+        )
+    }
+
     /** global_action tool (see ActionExecutor.globalAction). */
     private suspend fun globalActionTool(
         call: ToolCall
@@ -3242,7 +3355,8 @@ class ToolExecutor(
         val body = items.joinToString("\n") { n ->
             "[${n.index}] ${n.packageName} | ${n.title} | " +
                 "${n.text}" +
-                if (n.hasReplyAction) " | reply available" else ""
+                (if (n.hasReplyAction) " | reply available" else "") +
+                if (n.isClearable) " | dismissible" else ""
         }
         return ToolOutcome(
             ToolDecision.EXECUTE,
@@ -3251,10 +3365,16 @@ class ToolExecutor(
     }
 
     private fun replyNotification(call: ToolCall): ToolOutcome {
+        val dismiss = call.args["action"]
+            ?.trim()?.lowercase() == "dismiss"
         if (!ScrollLogic.boolArg(call.args["confirmed"])) {
             onConfirmationNeeded(
-                "Notification reply bhejun? " +
-                    call.args["text"].orEmpty()
+                if (dismiss) {
+                    "Notification dismiss karun?"
+                } else {
+                    "Notification reply bhejun? " +
+                        call.args["text"].orEmpty()
+                }
             )
             return ToolOutcome(
                 ToolDecision.NEEDS_CONFIRMATION,
@@ -3275,9 +3395,29 @@ class ToolExecutor(
                 "reply_notification needs a notification index " +
                     "from get_unread_notifications."
             )
-        val ok = service.replyByIndex(
-            index, call.args["text"].orEmpty()
-        )
+        if (dismiss) {
+            val dismissed = service.dismissByIndex(index)
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                if (dismissed) {
+                    "Done: notification dismissed (verified gone)."
+                } else {
+                    "Dismiss failed (stale index, or the " +
+                        "notification is ongoing/OS-protected " +
+                        "and not clearable). Do not claim it " +
+                        "was dismissed."
+                }
+            )
+        }
+        val replyText = call.args["text"].orEmpty()
+        if (replyText.isBlank()) {
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                "reply_notification needs exact reply text " +
+                    "(or action=dismiss)."
+            )
+        }
+        val ok = service.replyByIndex(index, replyText)
         return ToolOutcome(
             ToolDecision.EXECUTE,
             if (ok) "Done: notification reply sent."
@@ -3477,6 +3617,9 @@ class ToolExecutor(
             "toggled ${call.args["kind"].orEmpty()}"
         "prepare_email" -> "prepared email draft"
         "create_calendar_event" -> "prepared calendar draft"
+        "lock_phone" -> "locked the phone"
+        "unlock_phone" -> "unlocked the phone"
+        "nova_sleep" -> "went to standby"
         else -> call.name
     }
 }
@@ -3535,7 +3678,10 @@ private val NATIVE_TOOLS = setOf(
     // return PERMISSION_MISSING when it is off.
     "global_action", "element_action", "gesture",
     "device_control", "toggle_connectivity",
-    "prepare_email", "create_calendar_event"
+    "prepare_email", "create_calendar_event",
+    // v1.5.19: dispatched early above with their own
+    // SafetyGate check; listed here for completeness.
+    "lock_phone", "unlock_phone", "nova_sleep"
 )
 
 private val UNGUARDED_TOOLS = setOf(
@@ -3548,7 +3694,10 @@ private val UNGUARDED_TOOLS = setOf(
     // v1.5.8: QR explain/confirm + local language switch.
     "scan_qr_code", "set_nova_language", "set_study_dnd",
     // v1.5.12 local study timer: no step-budget cost.
-    "pomodoro_timer"
+    "pomodoro_timer",
+    // v1.5.19: sleep is a stop command, never budget-blocked.
+    // lock/unlock stay guarded (one step each).
+    "nova_sleep"
 )
 
 /** Screen-changing tools watched by the stuck-loop detector. */
@@ -3561,5 +3710,12 @@ private val SCREEN_TOOLS = setOf(
     "maps_navigate", "open_system_panel",
     "global_action", "element_action", "gesture",
     "toggle_connectivity", "prepare_email",
-    "create_calendar_event"
+    "create_calendar_event",
+    // v1.5.19: lock/unlock change the screen (stuck-loop
+    // watch); nova_sleep ends the session instead.
+    "lock_phone", "unlock_phone"
+)
+
+private val LOCK_SLEEP_TOOLS = setOf(
+    "lock_phone", "unlock_phone", "nova_sleep"
 )

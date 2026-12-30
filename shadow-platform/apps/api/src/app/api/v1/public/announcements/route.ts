@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { db } from "@/lib/db";
-import { apiError, json } from "@/lib/http";
+import { apiError } from "@/lib/http";
+import { signedJson } from "@/lib/services";
 import { announcementMatchesVersion } from "@/lib/super-admin";
 export const dynamic = "force-dynamic";
 /** Active announcements. Optional ?versionCode=N keeps only announcements
@@ -23,7 +24,7 @@ export async function GET(req: NextRequest) {
     },
     orderBy: { startsAt: "desc" },
   });
-  return json(req, {
+  return signedJson(req, {
     announcements: announcements.filter((a) => announcementMatchesVersion(a, versionCode)),
   });
 }

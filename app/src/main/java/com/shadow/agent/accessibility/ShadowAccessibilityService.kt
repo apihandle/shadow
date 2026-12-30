@@ -70,6 +70,9 @@ class ShadowAccessibilityService : AccessibilityService() {
         cursorOverlayManager.onStopRequested = { triggerKillSwitch() }
         instance = this
         _isConnected.value = true
+        // Health checker (v1.5.19): live instance now exists;
+        // re-evaluate all three checks against reality.
+        AccessibilityHealthChecker.onServiceConnected(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -93,7 +96,19 @@ class ShadowAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // The system interrupted feedback; overlays stay until unbind.
+        // Lifecycle cleanup (v1.5.19): the system interrupted
+        // feedback, so transient overlays come down now instead
+        // of lingering over whatever interrupted us. The
+        // service stays bound (instance kept); full teardown
+        // is onUnbind/onDestroy.
+        if (::cursorOverlayManager.isInitialized) {
+            cursorOverlayManager.hideStopPill()
+            cursorOverlayManager.setThinking(false)
+        }
+        if (::confirmationOverlay.isInitialized) {
+            confirmationOverlay.dismiss()
+        }
+        AccessibilityHealthChecker.check(this)
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
@@ -421,6 +436,22 @@ class ShadowAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /**
+     * Close external overlays now (sleep/standby, v1.5.19):
+     * confirmation card, Stop pill, thinking cursor. The
+     * service stays bound; this is not a teardown.
+     */
+    fun closeOverlays() {
+        if (::confirmationOverlay.isInitialized) {
+            confirmationOverlay.dismiss()
+        }
+        if (::cursorOverlayManager.isInitialized) {
+            cursorOverlayManager.hideStopPill()
+            cursorOverlayManager.setThinking(false)
+            cursorOverlayManager.removeAll()
+        }
+    }
+
     private fun triggerKillSwitch() {
         killSwitchCallback?.invoke()
         val container = (application as ShadowApplication).container
@@ -433,6 +464,7 @@ class ShadowAccessibilityService : AccessibilityService() {
 
     private fun cleanup() {
         volumeDownStop.reset()
+        indexedCache.clear()
         if (::cursorOverlayManager.isInitialized) {
             cursorOverlayManager.removeAll()
         }
@@ -443,6 +475,9 @@ class ShadowAccessibilityService : AccessibilityService() {
             instance = null
         }
         _isConnected.value = false
+        // Health checker (v1.5.19): no live instance anymore;
+        // Home/Control must stop showing "Active" at once.
+        AccessibilityHealthChecker.onServiceDisconnected(this)
     }
 
     companion object {

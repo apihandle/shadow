@@ -88,7 +88,8 @@ class V1518ContractTest {
         assertEquals(
             setOf(
                 "VERIFIED_SUCCESS", "FAILED_NO_EFFECT",
-                "PERMISSION_MISSING", "BLOCKED_BY_SAFETY_GATE"
+                "PERMISSION_MISSING", "BLOCKED_BY_SAFETY_GATE",
+                "BLOCKED_BY_OS_SECURITY"
             ),
             VerifiedContract.STATUSES
         )
@@ -465,11 +466,11 @@ class V1518ContractTest {
     // ---- Tool list + SafetyGate tiers -------------------------
 
     @Test
-    fun `53 tools new ones mapped with safety tiers`() {
+    fun `56 tools new ones mapped with safety tiers`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(53, names.size)
+        assertEquals(56, names.size)
         assertEquals(names.size, names.distinct().size)
         val newTools = listOf(
             "global_action", "element_action", "gesture",

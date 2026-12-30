@@ -80,7 +80,12 @@ class GeminiLiveClient(
      */
     private val networkMonitor: NetworkMonitor? = null,
     /** Bluetooth earbuds routing (v1.5.5); null in tests. */
-    private val audioRouter: NovaAudioRouter? = null
+    private val audioRouter: NovaAudioRouter? = null,
+    /**
+     * Nova Brain context (v1.5.19): synchronous provider read at
+     * setup time; returns the memory context block or "".
+     */
+    private val brainContextProvider: () -> String = { "" }
 ) {
 
     private val _connectionState =
@@ -956,7 +961,10 @@ class GeminiLiveClient(
                     studyMode = listenerStudyMode,
                     includeThinkingConfig = includeThinkingConfig,
                     profile = listenerProfile,
-                    language = languageMode
+                    language = languageMode,
+                    brainContext = runCatching {
+                        brainContextProvider()
+                    }.getOrDefault("")
                 )
             } catch (error: Exception) {
                 logEvent("setup_build_failed",

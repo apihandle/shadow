@@ -81,6 +81,9 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         }
         // 6h-throttled, non-blocking, silent offline.
         container.appUpdateManager.autoCheckOnLaunch()
+        // AdminSync (v1.5.19): signed config/catalog/rules sync,
+        // launch-throttled, silent offline.
+        container.adminSyncManager.syncOnLaunch()
         // Hey Nova wake word (v1.5.13): re-arm on app open if
         // the user opted in (foreground start, guards re-checked
         // inside the service/engine).
