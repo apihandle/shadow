@@ -407,7 +407,13 @@ class ReliabilityLogicTest {
             "android.settings.BLUETOOTH_SETTINGS",
             ReliabilityLogic.systemPanel("bluetooth", 26)?.action
         )
-        assertNull(ReliabilityLogic.systemPanel("nfc", 30))
+        // v1.5.18: NFC panel added (PART4 Settings.Panel set);
+        // no Settings.Panel NFC sheet exists, so it deep-links
+        // to NFC settings instead of returning null.
+        assertEquals(
+            "android.settings.NFC_SETTINGS",
+            ReliabilityLogic.systemPanel("nfc", 30)?.action
+        )
         val hotspot = ReliabilityLogic.hotspotFallbacks()
         assertEquals(
             "com.android.settings.TetherSettings",

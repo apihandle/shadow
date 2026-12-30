@@ -180,7 +180,7 @@ class AudioPreProcessorController(
     ): Boolean = try {
         probe()
     } catch (error: Exception) {
-        Log.w(TAG, "event=preprocessor_availability_failed " +
+        logWarn("event=preprocessor_availability_failed " +
             "effect=$name error=${error.javaClass.simpleName}")
         false
     }
@@ -200,7 +200,7 @@ class AudioPreProcessorController(
         val handle = try {
             factory(audioSessionId)
         } catch (error: Exception) {
-            Log.w(TAG, "event=preprocessor_create_failed " +
+            logWarn("event=preprocessor_create_failed " +
                 "effect=$name error=${error.javaClass.simpleName}")
             return null
         } ?: return null
@@ -208,7 +208,7 @@ class AudioPreProcessorController(
             handle.enabled = true
             handle
         } catch (error: Exception) {
-            Log.w(TAG, "event=preprocessor_enable_failed " +
+            logWarn("event=preprocessor_enable_failed " +
                 "effect=$name error=${error.javaClass.simpleName}")
             releaseHandle(name, handle)
             null
@@ -219,7 +219,7 @@ class AudioPreProcessorController(
         try {
             handle?.release()
         } catch (error: Exception) {
-            Log.w(TAG, "event=preprocessor_release_failed " +
+            logWarn("event=preprocessor_release_failed " +
                 "effect=$name error=${error.javaClass.simpleName}")
         }
     }
@@ -245,11 +245,21 @@ class AudioPreProcessorController(
     companion object {
         private const val TAG = "NovaAudioPreProc"
 
+        /**
+         * Failure logging must never throw: on JVM unit tests
+         * android.util.Log is a stub (isReturnDefaultValues =
+         * false) and a throwing Log.w inside a catch block
+         * would mask the handled failure (v1.5.18 CI fix).
+         */
+        private fun logWarn(message: String) {
+            runCatching { Log.w(TAG, message) }
+        }
+
         /** Real hardware availability for the Settings status. */
         fun hardwareEchoCancelerAvailable(): Boolean = try {
             AcousticEchoCanceler.isAvailable()
         } catch (error: Exception) {
-            Log.w(TAG, "event=preprocessor_availability_failed " +
+            logWarn("event=preprocessor_availability_failed " +
                 "effect=echoCanceler " +
                 "error=${error.javaClass.simpleName}")
             false
@@ -258,7 +268,7 @@ class AudioPreProcessorController(
         fun hardwareNoiseSuppressorAvailable(): Boolean = try {
             NoiseSuppressor.isAvailable()
         } catch (error: Exception) {
-            Log.w(TAG, "event=preprocessor_availability_failed " +
+            logWarn("event=preprocessor_availability_failed " +
                 "effect=noiseSuppressor " +
                 "error=${error.javaClass.simpleName}")
             false
