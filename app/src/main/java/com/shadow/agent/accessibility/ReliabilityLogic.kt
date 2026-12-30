@@ -1408,7 +1408,7 @@ object VerifiedContract {
      * Floor of 5 so 0% can never black the screen out.
      */
     fun percentToBrightness(percent: Int): Int =
-        (percent.coerceIn(0, 100) * 255 + 50) / 100
+        ((percent.coerceIn(0, 100) * 255 + 50) / 100)
             .coerceIn(5, 255)
 
     /** Plausible single email address (draft compose only). */
