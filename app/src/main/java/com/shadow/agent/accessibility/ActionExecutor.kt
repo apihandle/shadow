@@ -1637,7 +1637,8 @@ class ActionExecutor(
             "show_on_screen" -> {
                 val performed = performNodeAction(
                     target,
-                    AccessibilityNodeInfo.ACTION_SHOW_ON_SCREEN
+                    AccessibilityNodeInfo.AccessibilityAction
+                        .ACTION_SHOW_ON_SCREEN.id
                 )
                 if (!performed) {
                     TapResult(
@@ -1729,7 +1730,9 @@ class ActionExecutor(
             }
             val performed = runCatching {
                 node.performAction(
-                    AccessibilityNodeInfo.ACTION_SET_PROGRESS, args
+                    AccessibilityNodeInfo.AccessibilityAction
+                        .ACTION_SET_PROGRESS.id,
+                    args
                 )
             }.getOrDefault(false)
             if (!performed) {
