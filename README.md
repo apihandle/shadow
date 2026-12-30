@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.18 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.20 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -346,3 +346,52 @@ thread never blocks in a streaming write and barge-in flush
 never waits behind one. Message, pending-text and playback
 queues are all capped; native effect/record/track handles are
 released exactly once on every path.
+
+## v1.5.20 — Control tools (65 tools)
+
+Nine new tools (56 -> 65), each SafetyMatrix-classified before
+execution (existing SafetyGate still applies inside it; the matrix
+can only escalate) and returning verified receipts
+(`VERIFIED_SUCCESS`, `ALREADY_IN_DESIRED_STATE`,
+`NEEDS_USER_CONFIRMATION`, `FAILED_NO_EFFECT`,
+`BLOCKED_BY_SAFETY_GATE`, `PERMISSION_MISSING`):
+
+- `device_settings` — settings deep links, read-before-toggle
+  switches/QS tiles (already-desired = no tap), volume/brightness/
+  ringer read-back, battery/storage/RAM health.
+- `alarm_control` — set/list/next/toggle/delete/dismiss/snooze
+  alarms, timers, stopwatch; list parsed from the clock app and
+  re-read after toggle/delete.
+- `contacts_comms` — contact resolve with disambiguation (never
+  guesses a recipient), call/dial, SMS composer draft (never sent),
+  contact editor draft (user saves), masked call log, in-call
+  speaker/mute/end/answer. Optional on-demand permissions:
+  `READ_CONTACTS`, `READ_CALL_LOG`, `CALL_PHONE`,
+  `ANSWER_PHONE_CALLS` (checklist rows, never blocking).
+  `READ_SMS`/`SEND_SMS`/`WRITE_CONTACTS` are deliberately not
+  declared.
+- `notification_control` — grouped summary/list, open, reply,
+  dismiss/mark-read via the notification listener, share text,
+  explicit clipboard read with secret refusal.
+- `social_control` — WhatsApp/Telegram/Instagram/Facebook/
+  Messenger open/tab/search, header-verified draft/send,
+  explicit-only engagement, WhatsApp/Telegram draft links.
+- `browser_control` — open/search, tabs/navigation, find in page,
+  read page, verified-page click and form fill (password/OTP
+  fields and submit never touched).
+- `everyday_control` — YouTube/music search-play, playback
+  (incl. skip-ad only when visible), Maps navigate/search,
+  calendar editor drafts + confirmed delete, note drafts, file
+  open/share/delete/rename on accessible paths, shopping search
+  with a hard stop at checkout/payment/OTP — final order taps are
+  always the user's.
+- `edit_text` / `select_text` — precision whole-word/sentence
+  editing and selection on the focused field with undo/redo,
+  copy/cut, long-press and multi-select; password fields refused;
+  every edit verified by re-read.
+
+Offline router gained exact phrases only: alarm list/next,
+notification summary, wifi/bluetooth on/off. Draft-only flows
+(SMS, contact/calendar/note editors, share sheet) never claim
+sent/saved; success is claimed only on verified read-back,
+foreground or state proof.

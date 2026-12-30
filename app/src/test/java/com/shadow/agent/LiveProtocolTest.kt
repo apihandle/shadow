@@ -86,11 +86,16 @@ class LiveProtocolTest {
                 "device_control", "toggle_connectivity",
                 "prepare_email", "create_calendar_event",
                 // v1.5.19 lock/unlock/sleep (53 -> 56).
-                "lock_phone", "unlock_phone", "nova_sleep"
+                "lock_phone", "unlock_phone", "nova_sleep",
+                // v1.5.20 control tools (56 -> 65).
+                "device_settings", "alarm_control",
+                "contacts_comms", "notification_control",
+                "social_control", "browser_control",
+                "everyday_control", "edit_text", "select_text"
             ),
             names
         )
-        assertEquals(56, names.size)
+        assertEquals(65, names.size)
     }
 
     @Test

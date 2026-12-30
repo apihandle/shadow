@@ -36,7 +36,8 @@ class NovaNotificationService : NotificationListenerService() {
         val postTimeMs: Long,
         val isClearable: Boolean,
         val hasReplyAction: Boolean,
-        val isSensitive: Boolean
+        val isSensitive: Boolean,
+        val hasContentIntent: Boolean = true
     )
 
     override fun onListenerConnected() {
@@ -110,7 +111,8 @@ class NovaNotificationService : NotificationListenerService() {
             postTimeMs = postTime,
             isClearable = isClearable,
             hasReplyAction = replyAction(notification) != null,
-            isSensitive = sensitive
+            isSensitive = sensitive,
+            hasContentIntent = notification.contentIntent != null
         )
     }
 
@@ -171,6 +173,23 @@ class NovaNotificationService : NotificationListenerService() {
                 )
             }
             action.actionIntent.send(this, 0, intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Opens one notification by system [key] via its content
+     * intent (v1.5.20 notification_control). True only when the
+     * PendingIntent was sent; the caller foreground-verifies.
+     */
+    fun openByKey(key: String): Boolean {
+        val target = runCatching { activeNotifications }
+            .getOrNull().orEmpty()
+            .firstOrNull { it.key == key } ?: return false
+        val pending = target.notification.contentIntent
+            ?: return false
+        return runCatching {
+            pending.send()
             true
         }.getOrDefault(false)
     }

@@ -2160,6 +2160,232 @@ class ActionExecutor(
         return null
     }
 
+
+    // ---- v1.5.20 precision text editing ---------------------------
+
+    /**
+     * Live focused/targeted field as a [FocusedTextState] for
+     * PrecisionTextEditor. Resolution order: explicit snapshot
+     * [index], editable matching [query] hint, focused editable,
+     * first editable. Password fields report isPassword=true
+     * with empty text (their content is never read out).
+     * Null when no editable/selectable node exists.
+     */
+    fun readFocusedTextState(
+        index: Int? = null,
+        query: String? = null
+    ): FocusedTextState? {
+        val node = resolveTextNode(index, query) ?: return null
+        try {
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            val showingHint = Build.VERSION.SDK_INT >= 26 &&
+                runCatching { node.isShowingHintText }
+                    .getOrDefault(false)
+            val text = if (node.isPassword || showingHint) {
+                ""
+            } else {
+                node.text?.toString().orEmpty()
+            }
+            val selectable = runCatching {
+                node.actionList.any {
+                    it.id == AccessibilityNodeInfo
+                        .ACTION_SET_SELECTION
+                }
+            }.getOrDefault(node.isEditable)
+            val label = listOf(
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        node.hintText?.toString().orEmpty()
+                    } else {
+                        ""
+                    }
+                }.getOrDefault(""),
+                node.contentDescription?.toString().orEmpty(),
+                node.viewIdResourceName.orEmpty()
+            ).firstOrNull { it.isNotBlank() }.orEmpty()
+            val pkg = node.packageName?.toString().orEmpty()
+            return FocusedTextState.fromRaw(
+                fieldKey = pkg + "|" +
+                    node.viewIdResourceName.orEmpty() + "|" +
+                    bounds.left + "," + bounds.top + "-" +
+                    bounds.right + "," + bounds.bottom,
+                text = text,
+                rawSelectionStart = runCatching {
+                    node.textSelectionStart
+                }.getOrDefault(-1),
+                rawSelectionEnd = runCatching {
+                    node.textSelectionEnd
+                }.getOrDefault(-1),
+                isEditable = node.isEditable,
+                isPassword = node.isPassword,
+                isFocused = node.isFocused,
+                isSelectable = selectable || node.isEditable,
+                label = label,
+                packageName = pkg
+            )
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+        }
+    }
+
+    /** Live node for readFocusedTextState; caller recycles. */
+    private fun resolveTextNode(
+        index: Int?,
+        query: String?
+    ): AccessibilityNodeInfo? {
+        val snapshot = service.captureSnapshot()
+        val raw = snapshot.elements.map { it.toRawNode() }
+        if (index != null) {
+            val element = snapshot.elementById(index)
+                ?: AgentLogic.resolveIndexedOrQuery(
+                    service.indexedCache, raw, index, null
+                )?.let { snapshot.elementById(it.index) }
+            if (element != null) {
+                findLiveNodeFor(element.toRawNode()) { true }
+                    ?.let { return it }
+            }
+        }
+        if (!query.isNullOrBlank()) {
+            ScreenLogic.matchEditable(raw, query)?.let { match ->
+                findLiveNodeFor(match) { true }?.let { return it }
+            }
+            ScreenLogic.matchTapTarget(raw, query)?.let { match ->
+                findLiveNodeFor(match) { true }?.let { return it }
+            }
+        }
+        return findLiveNode { it.isEditable && it.isFocused }
+            ?: findLiveNode { it.isEditable }
+    }
+
+    /**
+     * Executes PrecisionAccessibilityPlanner /
+     * TextSelectionPlanner steps on freshly resolved nodes.
+     * SET_TEXT goes through the verified injectText path
+     * (SET_TEXT -> re-read -> paste fallback); CUT/COPY use the
+     * native node actions; LONG_CLICK/CLICK steps with an
+     * itemId tap that snapshot element. READ_BACK is a no-op
+     * here: the caller re-reads and verifies. Returns
+     * (allStepsPerformed, detail); stops at the first failure.
+     */
+    suspend fun applyPrecisionSteps(
+        steps: List<AccessibilityStep>,
+        index: Int? = null,
+        query: String? = null
+    ): Pair<Boolean, String> {
+        for (step in steps) {
+            val performed = when (step.kind) {
+                AccessibilityStepKind.READ_BACK -> true
+                AccessibilityStepKind.WAIT_FOR_SELECTION_UI -> {
+                    waitForUiQuiet(maxMs = 900L, debounceMs = 150L)
+                    true
+                }
+                AccessibilityStepKind.CLICK,
+                AccessibilityStepKind.LONG_CLICK -> {
+                    val elementId = step.itemId.toIntOrNull()
+                    val snapshot = service.captureSnapshot()
+                    val element = elementId?.let {
+                        snapshot.elementById(it)
+                    }
+                    if (element == null || element.isPassword) {
+                        false
+                    } else if (
+                        step.kind ==
+                        AccessibilityStepKind.LONG_CLICK
+                    ) {
+                        tap(element, longPress = true)
+                    } else {
+                        tapElement(
+                            element,
+                            snapshot.elements.map {
+                                it.toRawNode()
+                            }
+                        )
+                    }
+                }
+                else -> {
+                    val node = resolveTextNode(index, query)
+                        ?: return false to
+                            "field vanished before ${step.kind}"
+                    try {
+                        if (node.isPassword) {
+                            false
+                        } else {
+                            when (step.kind) {
+                                AccessibilityStepKind.FOCUS ->
+                                    runCatching {
+                                        node.performAction(
+                                            AccessibilityNodeInfo
+                                                .ACTION_FOCUS
+                                        )
+                                    }.getOrDefault(false)
+                                AccessibilityStepKind.SET_TEXT ->
+                                    injectText(node, step.text)
+                                AccessibilityStepKind
+                                    .SET_SELECTION -> {
+                                    val args = Bundle().apply {
+                                        putInt(
+                                            AccessibilityNodeInfo
+                                                .ACTION_ARGUMENT_SELECTION_START_INT,
+                                            step.selectionStart
+                                        )
+                                        putInt(
+                                            AccessibilityNodeInfo
+                                                .ACTION_ARGUMENT_SELECTION_END_INT,
+                                            step.selectionEnd
+                                        )
+                                    }
+                                    runCatching {
+                                        node.performAction(
+                                            AccessibilityNodeInfo
+                                                .ACTION_SET_SELECTION,
+                                            args
+                                        )
+                                    }.getOrDefault(false)
+                                }
+                                AccessibilityStepKind.CUT ->
+                                    runCatching {
+                                        node.performAction(
+                                            AccessibilityNodeInfo
+                                                .ACTION_CUT
+                                        )
+                                    }.getOrDefault(false)
+                                AccessibilityStepKind.COPY ->
+                                    runCatching {
+                                        node.performAction(
+                                            AccessibilityNodeInfo
+                                                .ACTION_COPY
+                                        )
+                                    }.getOrDefault(false)
+                                AccessibilityStepKind.PASTE ->
+                                    runCatching {
+                                        node.performAction(
+                                            AccessibilityNodeInfo
+                                                .ACTION_PASTE
+                                        )
+                                    }.getOrDefault(false)
+                                else -> false
+                            }
+                        }
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        runCatching { node.recycle() }
+                    }
+                }
+            }
+            if (!performed) {
+                return false to "step ${step.kind} refused" +
+                    if (step.detail.isNotBlank()) {
+                        " (${step.detail})"
+                    } else {
+                        ""
+                    }
+            }
+        }
+        return true to "all ${steps.size} step(s) performed"
+    }
+
     companion object {
         private val TARGETED_ACTIONS = setOf(
             AgentActionType.TAP,

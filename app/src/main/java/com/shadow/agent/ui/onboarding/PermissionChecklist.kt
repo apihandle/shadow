@@ -159,6 +159,57 @@ fun PermissionChecklistScreen(
         refresh()
     }
 
+    // v1.5.20 optional contacts/calls rows share one launcher.
+    var optionalRequested by remember {
+        mutableStateOf<Set<PermissionKind>>(emptySet())
+    }
+    var pendingOptional by remember {
+        mutableStateOf<PermissionKind?>(null)
+    }
+    val optionalLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        pendingOptional?.let {
+            optionalRequested = optionalRequested + it
+        }
+        pendingOptional = null
+        refresh()
+    }
+
+    fun optionalPermission(kind: PermissionKind): String? =
+        when (kind) {
+            PermissionKind.CONTACTS ->
+                Manifest.permission.READ_CONTACTS
+            PermissionKind.CALL_LOG ->
+                Manifest.permission.READ_CALL_LOG
+            PermissionKind.CALL_PHONE ->
+                Manifest.permission.CALL_PHONE
+            PermissionKind.ANSWER_PHONE_CALLS ->
+                Manifest.permission.ANSWER_PHONE_CALLS
+            else -> null
+        }
+
+    fun onOptionalRowAction(kind: PermissionKind) {
+        val permission = optionalPermission(kind) ?: return
+        when (
+            PermissionLogic.runtimeAction(
+                granted = state.row(kind).granted,
+                hasRequested = kind in optionalRequested,
+                shouldShowRationale = shouldShowRationale(
+                    context, permission
+                )
+            )
+        ) {
+            RuntimePermissionAction.GRANTED -> Unit
+            RuntimePermissionAction.REQUEST -> {
+                pendingOptional = kind
+                optionalLauncher.launch(permission)
+            }
+            RuntimePermissionAction.OPEN_APP_SETTINGS ->
+                openAppSettings(context)
+        }
+    }
+
     // Live badges: re-check on every foreground return (e.g. back
     // from Accessibility / Overlay / App Settings).
     DisposableEffect(lifecycleOwner) {
@@ -210,6 +261,11 @@ fun PermissionChecklistScreen(
             PermissionKind.WRITE_SETTINGS ->
                 openWriteSettings(context)
             PermissionKind.DND_POLICY -> openDndPolicySettings(context)
+            PermissionKind.CONTACTS,
+            PermissionKind.CALL_LOG,
+            PermissionKind.CALL_PHONE,
+            PermissionKind.ANSWER_PHONE_CALLS ->
+                onOptionalRowAction(kind)
         }
     }
 
@@ -236,6 +292,22 @@ fun PermissionChecklistScreen(
         PermissionKind.ACCESSIBILITY -> "Enable Accessibility"
         PermissionKind.WRITE_SETTINGS -> "Allow (Optional)"
         PermissionKind.DND_POLICY -> "Allow (Optional)"
+        PermissionKind.CONTACTS,
+        PermissionKind.CALL_LOG,
+        PermissionKind.CALL_PHONE,
+        PermissionKind.ANSWER_PHONE_CALLS ->
+            if (PermissionLogic.runtimeAction(
+                    row.granted,
+                    row.kind in optionalRequested,
+                    optionalPermission(row.kind)?.let {
+                        shouldShowRationale(context, it)
+                    } ?: false
+                ) == RuntimePermissionAction.OPEN_APP_SETTINGS
+            ) {
+                "Open App Settings"
+            } else {
+                "Allow (Optional)"
+            }
     }
 
     ShadowBackdrop {
@@ -467,6 +539,24 @@ private fun rowCopy(
         "Focus/Study time par DND lagane ke liye. " +
             "Optional hai, kabhi block nahi karega."
     )
+    PermissionKind.CONTACTS -> Triple(
+        Icons.Filled.Notifications, "Contacts (Optional)",
+        "Naam se call/message draft ke liye. Optional hai."
+    )
+    PermissionKind.CALL_LOG -> Triple(
+        Icons.Filled.Notifications, "Call log (Optional)",
+        "Recent calls batane ke liye. Optional hai."
+    )
+    PermissionKind.CALL_PHONE -> Triple(
+        Icons.Filled.Notifications, "Call phone (Optional)",
+        "'Call karo' par seedha call lagane ke liye. " +
+            "Optional hai."
+    )
+    PermissionKind.ANSWER_PHONE_CALLS -> Triple(
+        Icons.Filled.Notifications,
+        "Answer phone calls (Optional)",
+        "Call answer/end karne ke liye. Optional hai."
+    )
 }
 
 /**
@@ -494,6 +584,26 @@ fun readPermissionGrants(
     PermissionKind.DND_POLICY to (
         context.getSystemService(NotificationManager::class.java)
             ?.isNotificationPolicyAccessGranted == true
+        ),
+    PermissionKind.CONTACTS to (
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        ),
+    PermissionKind.CALL_LOG to (
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.READ_CALL_LOG
+        ) == PackageManager.PERMISSION_GRANTED
+        ),
+    PermissionKind.CALL_PHONE to (
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+        ),
+    PermissionKind.ANSWER_PHONE_CALLS to (
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ANSWER_PHONE_CALLS
+        ) == PackageManager.PERMISSION_GRANTED
         )
 )
 

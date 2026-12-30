@@ -466,18 +466,19 @@ class V1518ContractTest {
     // ---- Tool list + SafetyGate tiers -------------------------
 
     @Test
-    fun `56 tools new ones mapped with safety tiers`() {
+    fun `65 tools new ones mapped with safety tiers`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(56, names.size)
+        assertEquals(65, names.size)
         assertEquals(names.size, names.distinct().size)
         val newTools = listOf(
             "global_action", "element_action", "gesture",
             "device_control", "toggle_connectivity",
             "prepare_email", "create_calendar_event"
         )
-        assertEquals(newTools, names.takeLast(7))
+        // v1.5.20 appended 9 control tools after these.
+        assertTrue(names.containsAll(newTools))
         for (name in newTools) {
             assertNotNull(
                 name,

@@ -478,7 +478,7 @@ class AdminSyncManager(
     // ---- Opt-in anonymous telemetry -----------------------------------
 
     private suspend fun maybeSendTelemetry() {
-        val optedIn = runCatching {
+        val optedIn: Boolean = runCatching {
             preferencesStore.preferences.first().telemetryOptIn
         }.getOrDefault(false)
         if (!optedIn) return

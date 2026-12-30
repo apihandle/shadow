@@ -497,14 +497,25 @@ class V1519SoftWakeSleepLockHealthTest {
     // ---- Tools -------------------------------------------------
 
     @Test
-    fun `56 tools lock unlock sleep mapped safety tiers`() {
+    fun `65 tools lock unlock sleep mapped safety tiers`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(56, names.size)
+        assertEquals(65, names.size)
+        // v1.5.20 appended 9 control tools after these.
+        assertTrue(
+            names.containsAll(
+                listOf("lock_phone", "unlock_phone", "nova_sleep")
+            )
+        )
         assertEquals(
-            listOf("lock_phone", "unlock_phone", "nova_sleep"),
-            names.takeLast(3)
+            listOf(
+                "device_settings", "alarm_control",
+                "contacts_comms", "notification_control",
+                "social_control", "browser_control",
+                "everyday_control", "edit_text", "select_text"
+            ),
+            names.takeLast(9)
         )
         val gate = SafetyGate()
         for (name in listOf("lock_phone", "unlock_phone", "nova_sleep")) {

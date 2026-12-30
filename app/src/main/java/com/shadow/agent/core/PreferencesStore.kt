@@ -79,7 +79,13 @@ data class ShadowPreferences(
      */
     val softVoiceBoost:
         com.shadow.agent.invocation.SoftVoiceBoost =
-        com.shadow.agent.invocation.SoftVoiceBoost.DEFAULT
+        com.shadow.agent.invocation.SoftVoiceBoost.DEFAULT,
+    /**
+     * Anonymous telemetry opt-in (v1.5.19): heartbeat +
+     * sanitized crash reports to Admin backend. OFF by
+     * default; zero PII when ON.
+     */
+    val telemetryOptIn: Boolean = false
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -119,7 +125,8 @@ class PreferencesStore(
             permissionChecklistAcknowledged =
                 stored[KEY_PERMISSION_CHECKLIST_ACK] ?: false,
             softVoiceBoost = com.shadow.agent.invocation
-                .SoftVoiceBoost.decode(stored[KEY_SOFT_VOICE_BOOST])
+                .SoftVoiceBoost.decode(stored[KEY_SOFT_VOICE_BOOST]),
+            telemetryOptIn = stored[KEY_TELEMETRY_OPT_IN] ?: false
         )
     }
 
@@ -309,5 +316,7 @@ class PreferencesStore(
             booleanPreferencesKey("permission_checklist_acknowledged")
         private val KEY_SOFT_VOICE_BOOST =
             stringPreferencesKey("soft_voice_boost")
+        private val KEY_TELEMETRY_OPT_IN =
+            booleanPreferencesKey("telemetry_opt_in")
     }
 }

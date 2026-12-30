@@ -1460,7 +1460,16 @@ private fun ToolsContent(
         "create_calendar_event" to "Calendar event draft kholo",
         "lock_phone" to "Phone lock karo (verified)",
         "unlock_phone" to "Saved PIN/pattern se phone unlock karo",
-        "nova_sleep" to "Nova ko standby me bhejo (so jao)"
+        "nova_sleep" to "Nova ko standby me bhejo (so jao)",
+        "device_settings" to "Settings toggle/volume/brightness/health (read-before-toggle)",
+        "alarm_control" to "Alarm/timer list, on/off, delete, snooze",
+        "contacts_comms" to "Contact dhundho, call/dial/SMS draft, call log",
+        "notification_control" to "Notifications summary/reply/dismiss/share",
+        "social_control" to "WhatsApp/Telegram/Instagram draft/send (header verified)",
+        "browser_control" to "Browser open/search/tabs/find/read/click/fill",
+        "everyday_control" to "YouTube/music/maps/calendar/notes/files/shopping guard",
+        "edit_text" to "Focused field me exact word/sentence edit, undo/redo",
+        "select_text" to "Word/phrase/all select, copy/cut, multi-select"
     )
     Column(
         modifier = Modifier

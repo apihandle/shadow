@@ -17,7 +17,12 @@ enum class PermissionKind {
     OVERLAY,
     ACCESSIBILITY,
     WRITE_SETTINGS,
-    DND_POLICY
+    DND_POLICY,
+    // v1.5.20 contacts/calls: optional, on-demand, never block.
+    CONTACTS,
+    CALL_LOG,
+    CALL_PHONE,
+    ANSWER_PHONE_CALLS
 }
 
 /** Live badge shown on a checklist row. */

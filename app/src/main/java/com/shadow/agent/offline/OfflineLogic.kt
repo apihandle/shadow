@@ -66,6 +66,7 @@ object LocalCommandRouter {
         flashlight(text, words)?.let { return it }
         volume(text, words)?.let { return it }
         battery(text)?.let { return it }
+        v1520(text, words)?.let { return it }
         alarm(text)?.let { return it }
         timer(text)?.let { return it }
         panel(text, words)?.let { return it }
@@ -215,6 +216,70 @@ object LocalCommandRouter {
         // (that is a panel/settings request, handled elsewhere).
         if (text.contains("saver")) return null
         return LocalCommand("get_device_context")
+    }
+
+    // v1.5.20 exact routes: alarm list/next, notification
+    // summary, wifi/bluetooth toggle (read-before-toggle in
+    // device_settings). No offline call/send/delete routes:
+    // ambiguity + confirmation keep those on the model path.
+    private fun v1520(
+        text: String,
+        words: List<String>
+    ): LocalCommand? {
+        if (text in setOf(
+                "alarm list dikhao", "mere alarm batao",
+                "alarms dikhao", "alarm dikhao",
+                "alarm list", "show alarms"
+            )
+        ) {
+            return LocalCommand(
+                "alarm_control", mapOf("action" to "list")
+            )
+        }
+        if (text in setOf(
+                "next alarm kab hai", "next alarm batao",
+                "agla alarm kab hai", "next alarm"
+            )
+        ) {
+            return LocalCommand(
+                "alarm_control", mapOf("action" to "next")
+            )
+        }
+        if (text in setOf(
+                "notifications dikhao",
+                "notification summary",
+                "notifications batao",
+                "notification dikhao"
+            )
+        ) {
+            return LocalCommand(
+                "notification_control",
+                mapOf("action" to "summary")
+            )
+        }
+        val toggleKind = when {
+            words.any { it == "wifi" } -> "wifi"
+            text.contains("bluetooth") -> "bluetooth"
+            else -> null
+        }
+        if (toggleKind != null &&
+            !text.contains("panel") &&
+            !text.contains("settings")
+        ) {
+            val on = hasOnOff(words)
+            if (on != null && words.size <= 5) {
+                return LocalCommand(
+                    "device_settings",
+                    mapOf(
+                        "action" to "toggle",
+                        "kind" to toggleKind,
+                        "enable" to on.toString(),
+                        "confirmed" to "true"
+                    )
+                )
+            }
+        }
+        return null
     }
 
     // "alarm 7 baje", "7:30 ka alarm lagao", "set alarm for 6 am",

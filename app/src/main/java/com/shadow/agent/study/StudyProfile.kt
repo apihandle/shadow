@@ -341,6 +341,40 @@ object StudyPrompt {
             "(secure window, biometric/keyguard, device " +
             "policy): stop, tell the user, never work around " +
             "it. " +
+            "CONTROL TOOLS (v1.5.20): prefer device_settings, " +
+            "alarm_control, contacts_comms, " +
+            "notification_control, social_control, " +
+            "browser_control, everyday_control, edit_text " +
+            "and select_text for their domains instead of " +
+            "raw taps. READ-BEFORE-TOGGLE: never blind-tap a " +
+            "switch or alarm; if the receipt says " +
+            "ALREADY_IN_DESIRED_STATE, report it is already " +
+            "so and do NOT tap again. DISAMBIGUATE: on " +
+            "NEEDS_USER_CONFIRMATION (two contacts, two " +
+            "notifications, unclear app/chat) ask the exact " +
+            "choice, then retry with last4/index and " +
+            "confirmed=true; NEVER guess a recipient. " +
+            "HEADER VERIFY: social draft/send only after the " +
+            "chat header verifies as that person; mismatch " +
+            "or unreadable header = stop, open the exact " +
+            "chat first. PRECISION EDIT: edit_text/" +
+            "select_text do whole-word/sentence operations " +
+            "on the focused field, password fields are " +
+            "refused, undo is available; trust only the " +
+            "verified re-read. POPUP/IME: safe popups may " +
+            "be dismissed, permission/payment dialogs never; " +
+            "elements hidden behind the keyboard are never " +
+            "tapped. RECEIPT VERIFY: claim success only on " +
+            "VERIFIED_SUCCESS or ALREADY_IN_DESIRED_STATE; " +
+            "NEEDS_USER_CONFIRMATION means ask and retry " +
+            "confirmed; relay PERMISSION_MISSING / blocked " +
+            "/ failed honestly. SHOPPING HARD STOP: search " +
+            "and cart help only — checkout, payment, OTP " +
+            "and place-order final taps are always the " +
+            "user's, even if they say 'order kar do'. " +
+            "confirmed=true ONLY when the user explicitly " +
+            "asked for that exact call/send/delete/share/" +
+            "clear/engage action in this request. " +
             "CAMERA: you cannot open the camera yourself; if " +
             "the user wants a textbook/notebook photo solved, " +
             "tell them to tap the Camera lens button " +

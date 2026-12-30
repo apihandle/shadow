@@ -128,6 +128,10 @@ fun SettingsScreen(
     val updateState by container.appUpdateManager.uiState.collectAsState()
     val adminSyncState by container.adminSyncManager.state
         .collectAsState()
+    // Categorized hub (v1.5.19): null = hub list, else sub-screen.
+    var category by remember {
+        mutableStateOf<SettingsCategory?>(null)
+    }
     var healthTick by remember { mutableStateOf(0) }
     var accessibilityHealth by remember {
         mutableStateOf(
@@ -157,10 +161,6 @@ fun SettingsScreen(
     var studyResetConfirmOpen by remember { mutableStateOf(false) }
     var shownKey by remember { mutableStateOf<String?>(null) }
     var biometricMessage by remember { mutableStateOf<String?>(null) }
-    // Categorized hub (v1.5.19): null = hub list, else sub-screen.
-    var category by remember {
-        mutableStateOf<SettingsCategory?>(null)
-    }
     BackHandler(enabled = category != null) { category = null }
     // Phone Lock UI state. Real core API (v1.5.19):
     // LockCredentialStore(context) + LockCredentialAdmin

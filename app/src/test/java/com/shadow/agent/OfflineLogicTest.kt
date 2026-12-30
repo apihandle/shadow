@@ -97,7 +97,20 @@ class OfflineLogicTest {
         assertEquals("open_system_panel", panel?.toolName)
         assertEquals("wifi", panel?.args?.get("panel"))
         // Toggle requests are not panel opens.
-        assertNull(parse("wifi on karo"))
+        // v1.5.20: exact toggle phrasing routes to
+        // device_settings (read-before-toggle).
+        val wifiOn = parse("wifi on karo")
+        assertEquals("device_settings", wifiOn?.toolName)
+        assertEquals("wifi", wifiOn?.args?.get("kind"))
+        assertEquals("true", wifiOn?.args?.get("enable"))
+        assertEquals(
+            "alarm_control",
+            parse("alarm list dikhao")?.toolName
+        )
+        assertEquals(
+            "notification_control",
+            parse("notifications dikhao")?.toolName
+        )
     }
 
     @Test

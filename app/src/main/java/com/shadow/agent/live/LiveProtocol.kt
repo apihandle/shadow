@@ -832,6 +832,386 @@ object LiveProtocol {
                 "similar. Say nothing after calling it.",
             emptyMap()
         ))
+        // ---- v1.5.20: device/alarm/contacts/notifications/
+        // social/browser/everyday/precision-edit (56 -> 65).
+        // Compact action+args schemas; every action is
+        // SafetyMatrix-classified in ToolExecutor before it
+        // runs and returns an ExecutionReceipt (receiptStatus
+        // VERIFIED_SUCCESS / ALREADY_IN_DESIRED_STATE /
+        // NEEDS_USER_CONFIRMATION / FAILED_NO_EFFECT /
+        // BLOCKED_BY_SAFETY_GATE / PERMISSION_MISSING).
+        // confirmed=true ONLY when the user explicitly asked
+        // for that exact action in this request; otherwise
+        // call once, relay NEEDS_USER_CONFIRMATION, ask, and
+        // retry with confirmed=true on their yes.
+        add(typedDeclaration(
+            "device_settings",
+            "Device settings control, read-before-toggle: " +
+                "action=open (category: wifi, bluetooth, " +
+                "display, sound, battery, apps, accessibility, " +
+                "security, privacy, language, storage, dnd, " +
+                "hotspot, location, nfc, airplane_mode, vpn, " +
+                "developer, wallpaper, app_details+packageName, " +
+                "...), toggle (kind wifi|mobile_data|bluetooth|" +
+                "hotspot|location|nfc|airplane_mode|dnd|" +
+                "battery_saver|dark_theme|auto_rotate, " +
+                "enable/desired on|off; already-desired = " +
+                "ALREADY_IN_DESIRED_STATE, never blind-tap), " +
+                "read_volume/set_volume (stream, percent), " +
+                "read_brightness/set_brightness (percent), " +
+                "set_ringer/read_ringer (mode silent|vibrate|" +
+                "normal), health (battery/storage/RAM).",
+            listOf(
+                Triple("action", "STRING",
+                    "open|toggle|read_volume|set_volume|" +
+                        "read_brightness|set_brightness|" +
+                        "set_ringer|read_ringer|health"),
+                Triple("category", "STRING",
+                    "open: settings category."),
+                Triple("kind", "STRING", "toggle: switch kind."),
+                Triple("enable", "BOOLEAN",
+                    "toggle: true=on, false=off."),
+                Triple("desired", "STRING",
+                    "toggle alias: on|off."),
+                Triple("stream", "STRING",
+                    "volume stream, default music."),
+                Triple("percent", "INTEGER",
+                    "set_volume/set_brightness 0..100."),
+                Triple("mode", "STRING",
+                    "set_ringer: silent|vibrate|normal."),
+                Triple("packageName", "STRING",
+                    "open app_details/overlay etc: app package."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved this exact change.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "alarm_control",
+            "Alarms/timers/stopwatch: action=set (hour,minute," +
+                "label,days mon,tue..), list, next, toggle " +
+                "(time/hour+minute,label,enable; read-before-" +
+                "toggle), delete (time,label; confirmed only), " +
+                "dismiss (label/time/all), snooze " +
+                "(durationMinutes), show_alarms, set_timer " +
+                "(seconds,label), show_timers, dismiss_timer " +
+                "(label/all), stopwatch (mode start|pause|" +
+                "reset|lap). List/toggle/delete verify by " +
+                "re-reading the clock app list.",
+            listOf(
+                Triple("action", "STRING",
+                    "set|list|next|toggle|delete|dismiss|" +
+                        "snooze|show_alarms|set_timer|" +
+                        "show_timers|dismiss_timer|stopwatch"),
+                Triple("hour", "INTEGER", "Hour 0..23."),
+                Triple("minute", "INTEGER", "Minute 0..59."),
+                Triple("time", "STRING",
+                    "Alternative: '6:00 AM' / '18:30'."),
+                Triple("label", "STRING", "Alarm/timer label."),
+                Triple("enable", "BOOLEAN",
+                    "toggle: true=on, false=off."),
+                Triple("seconds", "INTEGER",
+                    "set_timer duration seconds."),
+                Triple("days", "STRING",
+                    "set: repeat days, e.g. mon,tue,wed."),
+                Triple("durationMinutes", "INTEGER",
+                    "snooze minutes 1..60."),
+                Triple("all", "BOOLEAN",
+                    "dismiss/dismiss_timer: all of them."),
+                Triple("mode", "STRING",
+                    "stopwatch: start|pause|reset|lap."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved (delete/dismiss).")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "contacts_comms",
+            "Contacts + calls: action=resolve (query name/" +
+                "relation like 'mummy'/'bhai', optional last4; " +
+                "ambiguous = NEEDS_USER_CONFIRMATION with " +
+                "candidates, never guess), call (query or " +
+                "number; confirmed=true only on explicit " +
+                "'call karo'), dial (dialler draft, no call), " +
+                "sms_draft (query/number + message; composer " +
+                "only, never sends), save_contact (name,phone," +
+                "email; editor opens, user saves), edit_contact " +
+                "(query/contactId, phone/name), call_log " +
+                "(limit), call_control (mode speaker_on|" +
+                "speaker_off|mute|unmute|end_call|answer|" +
+                "reject). Numbers are masked in results.",
+            listOf(
+                Triple("action", "STRING",
+                    "resolve|call|dial|sms_draft|save_contact|" +
+                        "edit_contact|call_log|call_control"),
+                Triple("query", "STRING",
+                    "Contact name or relation."),
+                Triple("number", "STRING", "Phone number."),
+                Triple("name", "STRING",
+                    "save/edit: contact name."),
+                Triple("phone", "STRING",
+                    "save/edit: phone number."),
+                Triple("message", "STRING", "sms_draft text."),
+                Triple("email", "STRING", "save_contact email."),
+                Triple("contactId", "STRING",
+                    "edit_contact id from resolve."),
+                Triple("last4", "STRING",
+                    "Disambiguation: last 4 digits user chose."),
+                Triple("limit", "INTEGER", "call_log max rows."),
+                Triple("mode", "STRING",
+                    "call_control mode."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved call/end/save.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "notification_control",
+            "Notifications + share/clipboard: action=summary " +
+                "(grouped by app, sensitive withheld), list " +
+                "(app filter optional), open/reply/dismiss/" +
+                "mark_read (app or index; reply needs text; " +
+                "confirmed=true only on explicit approval; " +
+                "ambiguous app = ask which), share_text " +
+                "(text,subject; share sheet, secrets blocked), " +
+                "clipboard (only when user asks about copied " +
+                "text; secrets refused).",
+            listOf(
+                Triple("action", "STRING",
+                    "summary|list|open|reply|dismiss|" +
+                        "mark_read|share_text|clipboard"),
+                Triple("app", "STRING",
+                    "App name filter, e.g. WhatsApp."),
+                Triple("index", "INTEGER",
+                    "Notification index from list."),
+                Triple("text", "STRING",
+                    "reply/share exact text."),
+                Triple("subject", "STRING", "share subject."),
+                Triple("limit", "INTEGER", "list max rows."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved reply/dismiss/share.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "social_control",
+            "WhatsApp/Telegram/Instagram/Facebook/Messenger: " +
+                "action=open (app), tab (app,tab), search " +
+                "(app,query; results read, no chat opened), " +
+                "draft_message (app,name,message; chat header " +
+                "verified before typing, draft only), send " +
+                "(app,name; confirmed=true only on explicit " +
+                "'bhej do', header re-verified), engage " +
+                "(app,engagement like|comment|follow|share|" +
+                "post|react,text,userWording=the user's exact " +
+                "words; only when they named the action), " +
+                "whatsapp_draft (number,message), " +
+                "telegram_draft (username,message).",
+            listOf(
+                Triple("action", "STRING",
+                    "open|tab|search|draft_message|send|" +
+                        "engage|whatsapp_draft|telegram_draft"),
+                Triple("app", "STRING", "Social app name."),
+                Triple("tab", "STRING", "Tab/section name."),
+                Triple("query", "STRING", "In-app search query."),
+                Triple("name", "STRING",
+                    "Chat person name (header verified)."),
+                Triple("message", "STRING", "Message draft text."),
+                Triple("text", "STRING",
+                    "engage comment/post text."),
+                Triple("engagement", "STRING",
+                    "like|comment|follow|share|post|react."),
+                Triple("userWording", "STRING",
+                    "User's exact words naming the action."),
+                Triple("number", "STRING",
+                    "whatsapp_draft phone with country code."),
+                Triple("username", "STRING",
+                    "telegram_draft @username."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved send/engage.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "browser_control",
+            "Browser control: action=open (url or search " +
+                "words), search (query), back, forward, " +
+                "reload, new_tab, close_tab (confirmed), " +
+                "next_tab, previous_tab, address_bar, " +
+                "find_in_page (query), read_page, click " +
+                "(label, expectedUrl; page host verified " +
+                "first; checkout/payment labels refused), " +
+                "fill_form (fieldLabel, fieldValue, " +
+                "expectedUrl; password/OTP fields never " +
+                "filled, never submitted).",
+            listOf(
+                Triple("action", "STRING",
+                    "open|search|back|forward|reload|new_tab|" +
+                        "close_tab|next_tab|previous_tab|" +
+                        "address_bar|find_in_page|read_page|" +
+                        "click|fill_form"),
+                Triple("url", "STRING", "URL or bare domain."),
+                Triple("query", "STRING",
+                    "search/find_in_page text."),
+                Triple("label", "STRING",
+                    "click: visible link/button label."),
+                Triple("expectedUrl", "STRING",
+                    "click/fill: page URL that must be open."),
+                Triple("fieldLabel", "STRING",
+                    "fill_form field label."),
+                Triple("fieldValue", "STRING",
+                    "fill_form value (never a secret)."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved close/fill.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "everyday_control",
+            "Everyday apps: action=youtube_search|youtube_play" +
+                " (query), music_play (query, appPackage " +
+                "optional), playback (mode play|pause|next|" +
+                "previous|seek_forward|seek_back|skip_ad, " +
+                "seekSeconds), maps_navigate (destination," +
+                "mode driving|walking|transit|bicycling), " +
+                "maps_search (query), calendar_create (title," +
+                "beginIso,durationMinutes,description," +
+                "location; editor draft, user saves), " +
+                "calendar_edit/calendar_delete (eventId,title;" +
+                " delete confirmed only, never silent), " +
+                "note_draft (title,body), file (fileAction " +
+                "open|share|delete|rename, fileName; delete/" +
+                "share/rename confirmed only), " +
+                "shopping_search (appPackage,query; search " +
+                "only), shopping_guard (check current screen; " +
+                "checkout/payment/OTP = hard stop, user taps " +
+                "final buttons themselves).",
+            listOf(
+                Triple("action", "STRING",
+                    "youtube_search|youtube_play|music_play|" +
+                        "playback|maps_navigate|maps_search|" +
+                        "calendar_create|calendar_edit|" +
+                        "calendar_delete|note_draft|file|" +
+                        "shopping_search|shopping_guard"),
+                Triple("query", "STRING",
+                    "Search/place/product query."),
+                Triple("destination", "STRING",
+                    "maps_navigate destination."),
+                Triple("mode", "STRING",
+                    "playback mode or travel mode."),
+                Triple("seekSeconds", "INTEGER",
+                    "playback seek seconds."),
+                Triple("appPackage", "STRING",
+                    "music/shopping app package."),
+                Triple("title", "STRING",
+                    "calendar/note title."),
+                Triple("beginIso", "STRING",
+                    "calendar begin: 2026-12-31T10:00."),
+                Triple("durationMinutes", "INTEGER",
+                    "calendar duration, default 60."),
+                Triple("description", "STRING",
+                    "calendar description."),
+                Triple("location", "STRING",
+                    "calendar location."),
+                Triple("eventId", "STRING",
+                    "calendar_edit/delete event id."),
+                Triple("body", "STRING", "note body."),
+                Triple("fileAction", "STRING",
+                    "open|share|delete|rename."),
+                Triple("fileName", "STRING", "File name/path."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved delete/share/save.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "edit_text",
+            "Precision edit of the focused text field " +
+                "(whole-word, never substring; password fields " +
+                "refused; verified by re-read): action=read, " +
+                "delete_word|cut_word (word, occurrence " +
+                "first|last|all|index, index), replace_word " +
+                "(word,replacement,occurrence), " +
+                "delete_last_words (count), " +
+                "delete_sentence (index 1-based), " +
+                "delete_sentence_at_cursor, " +
+                "delete_sentence_containing (phrase), clear, " +
+                "cut_all, insert (text, position start|end|" +
+                "cursor|before_anchor|after_anchor, anchor), " +
+                "cleanup_spaces, undo, redo. Optional index/" +
+                "target picks the field; default focused field.",
+            listOf(
+                Triple("action", "STRING",
+                    "read|delete_word|cut_word|replace_word|" +
+                        "delete_last_words|delete_sentence|" +
+                        "delete_sentence_at_cursor|" +
+                        "delete_sentence_containing|clear|" +
+                        "cut_all|insert|cleanup_spaces|undo|redo"),
+                Triple("word", "STRING", "Exact whole word."),
+                Triple("replacement", "STRING",
+                    "replace_word new word."),
+                Triple("occurrence", "STRING",
+                    "first|last|all|index (default first)."),
+                Triple("index", "INTEGER",
+                    "Occurrence/sentence index (1-based) or " +
+                        "field element index with target=field."),
+                Triple("count", "INTEGER",
+                    "delete_last_words count."),
+                Triple("phrase", "STRING",
+                    "delete_sentence_containing phrase."),
+                Triple("text", "STRING", "insert text."),
+                Triple("position", "STRING",
+                    "start|end|cursor|before_anchor|after_anchor."),
+                Triple("anchor", "STRING",
+                    "insert anchor word/phrase."),
+                Triple("target", "STRING",
+                    "Field hint/label if not focused field."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved clear/cut_all.")
+            ),
+            required = listOf("action")
+        ))
+        add(typedDeclaration(
+            "select_text",
+            "Select text/items, verified by re-read: " +
+                "action=select_word (word,occurrence), " +
+                "select_phrase (phrase), select_from_to " +
+                "(from,to), select_all, word_at_cursor, " +
+                "sentence_at_cursor, copy_selection, " +
+                "cut_selection (confirmed), long_press_select " +
+                "(query label of item, phrase optional, " +
+                "thenCopy), multi_select (indexes comma list " +
+                "from snapshot; already-checked never " +
+                "re-tapped), deselect_all. Password content " +
+                "is never selected.",
+            listOf(
+                Triple("action", "STRING",
+                    "select_word|select_phrase|select_from_to|" +
+                        "select_all|word_at_cursor|" +
+                        "sentence_at_cursor|copy_selection|" +
+                        "cut_selection|long_press_select|" +
+                        "multi_select|deselect_all"),
+                Triple("word", "STRING", "Exact whole word."),
+                Triple("phrase", "STRING", "Phrase to select."),
+                Triple("from", "STRING", "select_from_to start."),
+                Triple("to", "STRING", "select_from_to end."),
+                Triple("occurrence", "STRING",
+                    "first|last|index (default first)."),
+                Triple("index", "INTEGER",
+                    "Occurrence index (1-based)."),
+                Triple("query", "STRING",
+                    "long_press_select item label."),
+                Triple("indexes", "STRING",
+                    "multi_select snapshot indexes, comma list."),
+                Triple("thenCopy", "BOOLEAN",
+                    "Copy after selecting."),
+                Triple("target", "STRING",
+                    "Field hint/label if not focused field."),
+                Triple("confirmed", "BOOLEAN",
+                    "User explicitly approved cut.")
+            ),
+            required = listOf("action")
+        ))
     }
 
     private fun typedDeclaration(
@@ -1282,6 +1662,41 @@ object LiveProtocol {
         "nova_sleep" -> PlannedAction(
             AgentActionType.WAIT, text = "nova sleep standby"
         )
+        // v1.5.20 tools: neutral planned text here (the real
+        // per-action SafetyMatrix + SafetyGate classification
+        // runs in ToolExecutor with the live screen, where a
+        // confirmed=true can satisfy CONFIRM_REQUIRED).
+        // edit_text carries the inserted/replacement text so
+        // code-entry phrases still block at this layer too.
+        "device_settings" -> PlannedAction(
+            AgentActionType.WAIT, text = "device settings control"
+        )
+        "alarm_control" -> PlannedAction(
+            AgentActionType.WAIT, text = "alarm timer control"
+        )
+        "contacts_comms" -> PlannedAction(
+            AgentActionType.WAIT, text = "contacts comms control"
+        )
+        "notification_control" -> PlannedAction(
+            AgentActionType.WAIT, text = "notification control"
+        )
+        "social_control" -> PlannedAction(
+            AgentActionType.WAIT, text = "social app control"
+        )
+        "browser_control" -> PlannedAction(
+            AgentActionType.WAIT, text = "browser control"
+        )
+        "everyday_control" -> PlannedAction(
+            AgentActionType.WAIT, text = "everyday apps control"
+        )
+        "edit_text" -> PlannedAction(
+            AgentActionType.TYPE,
+            text = call.args["replacement"]
+                ?: call.args["text"].orEmpty()
+        )
+        "select_text" -> PlannedAction(
+            AgentActionType.WAIT, text = "select text control"
+        )
         else -> null
     }
 
@@ -1352,7 +1767,15 @@ object LiveProtocol {
         // v1.5.19: sleep needs no accessibility (it stops
         // audio/session/overlay). lock_phone/unlock_phone DO
         // need the service and are deliberately NOT optional.
-        "nova_sleep"
+        "nova_sleep",
+        // v1.5.20: intent/reader halves work without
+        // accessibility (foreground/list verification then
+        // honestly reports PERMISSION_MISSING); screen halves
+        // check inside the executor. edit_text/select_text
+        // need the service and are deliberately NOT optional.
+        "device_settings", "alarm_control", "contacts_comms",
+        "notification_control", "social_control",
+        "browser_control", "everyday_control"
     )
 
     /** Parses one server text frame into zero or more events. */
