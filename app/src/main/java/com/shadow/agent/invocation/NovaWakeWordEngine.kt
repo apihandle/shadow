@@ -1381,8 +1381,7 @@ class NovaWakeWordEngine(
                     )
                 ) {
                     Log.w(TAG, "VOICE_RECOGNITION zero RMS for " +
-                        "${WakeAudioSourceLogic" +
-                        ".ZERO_RMS_FRAMES_TO_FALLBACK} frames; " +
+                        "${WakeAudioSourceLogic.ZERO_RMS_FRAMES_TO_FALLBACK} frames; " +
                         "falling back to MIC")
                     val replacement = switchToMicFallback(
                         currentRecord
