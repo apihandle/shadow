@@ -14,9 +14,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v1.5.18 PART1: wake hard-pause / echo cooldown / 2-hit 0.80
- * trigger / 3.5 s cooldown / constant-noise gate / overlay
- * foreground block. Pure logic only, no Android stubs.
+ * Wake hard-pause / echo cooldown / trigger / 3.5 s cooldown
+ * / constant-noise gate / overlay foreground block, updated
+ * to v1.5.21 constants (800 ms echo, 0.58 default, 1-strong /
+ * 2-hit). Pure logic only, no Android stubs.
  */
 class WakeWordV1518Test {
 
@@ -59,9 +60,9 @@ class WakeWordV1518Test {
     }
 
     @Test
-    fun pause_echoCooldown1200msBoundary() {
+    fun pause_echoCooldown800msBoundary() {
         val ended = 10_000L
-        // Inside the 1200 ms echo tail: paused.
+        // Inside the 800 ms echo tail: paused.
         assertEquals(
             WakePauseLogic.Reason.ECHO_COOLDOWN,
             WakePauseLogic.reason(
@@ -74,16 +75,16 @@ class WakeWordV1518Test {
             WakePauseLogic.Reason.ECHO_COOLDOWN,
             WakePauseLogic.reason(
                 sessionActive = false, speaking = false,
-                overlayVisible = false, nowMs = ended + 1199L,
+                overlayVisible = false, nowMs = ended + 799L,
                 speechEndedAtMs = ended
             )
         )
-        // At/after 1200 ms: listening resumes.
+        // At/after 800 ms: listening resumes.
         assertEquals(
             WakePauseLogic.Reason.NONE,
             WakePauseLogic.reason(
                 sessionActive = false, speaking = false,
-                overlayVisible = false, nowMs = ended + 1200L,
+                overlayVisible = false, nowMs = ended + 800L,
                 speechEndedAtMs = ended
             )
         )
@@ -108,73 +109,87 @@ class WakeWordV1518Test {
         )
     }
 
-    // ---- Trigger: 2 consecutive >= 0.80, 3.5 s cooldown --------
+    // ---- Trigger: 1 strong / 2 consecutive, 3.5 s cooldown ---
 
     @Test
-    fun trigger_twoHitsAt080Single099Never() {
+    fun trigger_strongSingleOrTwoHitsAt058() {
         val tracker = WakeHitTracker()
-        assertEquals(0.80f, tracker.threshold)
-        assertFalse(tracker.feed(0.99f, 0L))
-        assertFalse(tracker.feed(0.79f, 100L)) // resets run
-        assertFalse(tracker.feed(0.80f, 200L))
-        assertTrue(tracker.feed(0.80f, 300L))
+        assertEquals(0.58f, tracker.threshold)
+        assertFalse(tracker.feed(0.67f, 0L)) // non-strong hit 1
+        assertFalse(tracker.feed(0.57f, 100L)) // resets run
+        assertFalse(tracker.feed(0.58f, 200L))
+        assertTrue(tracker.feed(0.58f, 300L))
+        // After cooldown a strong hit triggers alone.
+        assertTrue(tracker.feed(0.68f, 3900L))
     }
 
     @Test
     fun trigger_cooldown3500msBoundary() {
         val tracker = WakeHitTracker()
-        assertFalse(tracker.feed(0.90f, 0L))
-        assertTrue(tracker.feed(0.90f, 100L))
-        // 3.5 s cooldown from the trigger at t=100.
-        assertFalse(tracker.feed(0.99f, 3599L))
-        assertFalse(tracker.feed(0.99f, 3600L)) // hit 1 after
-        assertTrue(tracker.feed(0.99f, 3700L)) // hit 2 triggers
+        assertTrue(tracker.feed(0.90f, 0L)) // strong, triggers
+        // 3.5 s cooldown from the trigger at t=0.
+        assertFalse(tracker.feed(0.99f, 3499L))
+        assertTrue(tracker.feed(0.99f, 3500L)) // strong after
     }
 
     @Test
-    fun trigger_requiredHitsFlooredAtTwo() {
-        // Even a config asking for 1 hit cannot re-enable the
-        // single-hit trigger.
+    fun trigger_requiredHitsConfigCannotChangePolicy() {
+        // Config hits=1 does not make every hit single: a
+        // non-strong hit still needs a second consecutive.
         val tracker = WakeHitTracker(
-            threshold = 0.80f, requiredHits = 1
+            threshold = 0.58f, requiredHits = 1
         )
-        assertFalse(tracker.feed(0.99f, 0L))
-        assertTrue(tracker.feed(0.99f, 100L))
+        assertFalse(tracker.feed(0.60f, 0L))
+        assertTrue(tracker.feed(0.60f, 100L))
     }
 
     @Test
-    fun threshold_sliderRange055To095() {
+    fun threshold_sliderRange035To090() {
         assertEquals(
-            0.55f, WakeWordConstants.clampThreshold(0.30f), 0f
+            0.35f, WakeWordConstants.clampThreshold(0.30f), 0f
         )
         assertEquals(
-            0.95f, WakeWordConstants.clampThreshold(1.20f), 0f
+            0.90f, WakeWordConstants.clampThreshold(1.20f), 0f
         )
         val tracker = WakeHitTracker(threshold = 0.30f)
-        assertEquals(0.55f, tracker.threshold)
+        assertEquals(0.35f, tracker.threshold)
         tracker.threshold = 0.99f
-        assertEquals(0.95f, tracker.threshold)
+        assertEquals(0.90f, tracker.threshold)
     }
 
     // ---- Threshold preference default / migration --------------
 
     @Test
-    fun prefs_default080Legacy072Migrates() {
+    fun prefs_default058LegacyDefaultsMigrate() {
         assertEquals(
-            0.80f, PreferencesStore.sanitizeWakeThreshold(null)
+            0.58f, PreferencesStore.sanitizeWakeThreshold(null)
+        )
+        // Stored old defaults migrate to the new default.
+        assertEquals(
+            0.58f, PreferencesStore.sanitizeWakeThreshold(0.80f)
         )
         assertEquals(
-            0.80f, PreferencesStore.sanitizeWakeThreshold(0.72f)
+            0.58f, PreferencesStore.sanitizeWakeThreshold(0.72f)
         )
-        // A real user choice is preserved, clamped to range.
+        // An explicit post-v1.5.21 choice is preserved.
+        assertEquals(
+            0.80f,
+            PreferencesStore.sanitizeWakeThreshold(
+                0.80f, userSet = true
+            )
+        )
+        // Other user choices preserved, clamped to range.
         assertEquals(
             0.65f, PreferencesStore.sanitizeWakeThreshold(0.65f)
         )
         assertEquals(
-            0.55f, PreferencesStore.sanitizeWakeThreshold(0.50f)
+            0.40f, PreferencesStore.sanitizeWakeThreshold(0.40f)
         )
         assertEquals(
-            0.95f, PreferencesStore.sanitizeWakeThreshold(0.99f)
+            0.35f, PreferencesStore.sanitizeWakeThreshold(0.20f)
+        )
+        assertEquals(
+            0.90f, PreferencesStore.sanitizeWakeThreshold(0.99f)
         )
     }
 

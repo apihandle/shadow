@@ -497,7 +497,7 @@ fun StudyScreen(
                         .clip(RoundedCornerShape(50))
                         .background(palette.card)
                         .clickable { exitStudy() }
-                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -510,7 +510,9 @@ fun StudyScreen(
                         "  Exit",
                         color = palette.textPrimary,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }

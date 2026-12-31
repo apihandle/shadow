@@ -76,6 +76,7 @@ import com.shadow.agent.security.LockCredentialType
 import com.shadow.agent.live.ApiKeyVerification
 import com.shadow.agent.live.ApiKeyVerifier
 import com.shadow.agent.live.LiveProtocol
+import com.shadow.agent.ui.chat.ChatLogic
 import com.shadow.agent.overlay.CursorTheme
 import com.shadow.agent.study.StudyProfileStore
 import com.shadow.agent.ui.common.ShadowBackdrop
@@ -1453,6 +1454,38 @@ fun SettingsScreen(
             }
             if (category == SettingsCategory.GEMINI_VOICE) {
             Spacer(Modifier.height(16.dp))
+            SectionCard("Chat Model") {
+                ChoiceRow(
+                    label = ChatLogic.CHAT_MODEL +
+                        " · Default (fast)",
+                    selected = (prefs?.chatModel
+                        ?: ChatLogic.CHAT_MODEL) ==
+                        ChatLogic.CHAT_MODEL
+                ) {
+                    scope.launch {
+                        container.preferencesStore.setChatModel(
+                            ChatLogic.CHAT_MODEL
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                ChoiceRow(
+                    label = ChatLogic.CHAT_MODEL_OPTIONAL +
+                        " · Optional",
+                    selected = prefs?.chatModel ==
+                        ChatLogic.CHAT_MODEL_OPTIONAL
+                ) {
+                    scope.launch {
+                        container.preferencesStore.setChatModel(
+                            ChatLogic.CHAT_MODEL_OPTIONAL
+                        )
+                    }
+                }
+            }
+
+            }
+            if (category == SettingsCategory.GEMINI_VOICE) {
+            Spacer(Modifier.height(16.dp))
             SectionCard("Voice Preset") {
                 LiveProtocol.VOICE_PRESETS.forEach { voice ->
                     ChoiceRow(
@@ -1466,6 +1499,40 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                 }
+            }
+
+            }
+            if (category == SettingsCategory.GEMINI_VOICE) {
+            Spacer(Modifier.height(16.dp))
+            // Live Vision frame rate (v1.5.21): moved here
+            // from the Camera screen. UI-only preference
+            // (CameraFpsPreference); Camera reads it on open.
+            SectionCard("Live Vision Frame Rate") {
+                Text(
+                    "Camera tab se Nova ko frame kitni tez " +
+                        "bheje. Zyada FPS = zyada data/battery.",
+                    color = ShadowTextSecondary, fontSize = 14.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                var cameraFps by remember {
+                    mutableStateOf(
+                        com.shadow.agent.ui.common
+                            .CameraFpsPreference.load(context)
+                    )
+                }
+                com.shadow.agent.ui.common.CameraFpsPreference
+                    .OPTIONS.forEach { option ->
+                        ChoiceRow(
+                            label = "$option FPS",
+                            selected = cameraFps == option
+                        ) {
+                            cameraFps = option
+                            com.shadow.agent.ui.common
+                                .CameraFpsPreference
+                                .save(context, option)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
             }
 
             }
@@ -1757,12 +1824,12 @@ fun SettingsScreen(
                 )
                 Text(
                     "Sensitivity threshold: " +
-                        String.format("%.2f", prefs?.wakeThreshold ?: 0.80f) +
-                        " (kam = zyada sensitive; trigger ke liye 2 lagatar hit)",
+                        String.format("%.2f", prefs?.wakeThreshold ?: 0.58f) +
+                        " (kam = zyada sensitive; 1 strong hit (+0.10) ya 2 lagatar hit)",
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Slider(
-                    value = prefs?.wakeThreshold ?: 0.80f,
+                    value = prefs?.wakeThreshold ?: 0.58f,
                     onValueChange = { v ->
                         wakeTestEngine.value?.threshold = v
                         scope.launch {
@@ -1770,7 +1837,7 @@ fun SettingsScreen(
                                 .setWakeThreshold(v)
                         }
                     },
-                    valueRange = 0.55f..0.95f
+                    valueRange = 0.35f..0.90f
                 )
                 Text(
                     "Raw RMS (mic): " +
@@ -1790,9 +1857,9 @@ fun SettingsScreen(
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
-                    // Full bar = AGC target RMS 0.06.
+                    // Full bar = AGC target RMS 0.25 (v1.5.21).
                     progress = {
-                        (wakeTestNormalizedEnergy / 0.06f)
+                        (wakeTestNormalizedEnergy / 0.25f)
                             .coerceIn(0f, 1f)
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -1942,7 +2009,7 @@ fun SettingsScreen(
                                     "Wake word suna gaya!"
                             }
                         engine.threshold =
-                            prefs?.wakeThreshold ?: 0.80f
+                            prefs?.wakeThreshold ?: 0.58f
                         engine.softVoiceBoost =
                             prefs?.softVoiceBoost
                                 ?: SoftVoiceBoost.DEFAULT

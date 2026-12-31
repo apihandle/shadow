@@ -1,10 +1,8 @@
 package com.shadow.agent.ui.chat
 
-import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -24,6 +22,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -33,18 +33,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Send
-import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -52,7 +51,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,7 +73,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import com.shadow.agent.AppContainer
 import com.shadow.agent.brain.NovaBrainRepository
 import com.shadow.agent.ui.theme.LocalShadowPalette
@@ -84,13 +81,17 @@ import java.io.File
 import java.util.UUID
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Chat tab (v1.5.19): text + voice dictation, Photo/Document
- * picker (images/PDF/TXT/CSV/DOCX/audio) with preview chips,
- * streaming Gemini replies (streamGenerateContent SSE),
+ * Chat tab (v1.5.21 UI cleanup): no mic icon in the composer
+ * (and no centre Mic FAB on this tab); one "+" attach button
+ * opening a Photo/Gallery, PDF/Document, Audio menu; wide
+ * expandable rounded input + Send. Sent photos show as a
+ * RAM-only thumbnail chip in the turn, never placeholder
+ * attachment text. Streaming Gemini replies (streamGenerateContent SSE),
  * markdown + code-block rendering with copy, save-to-Brain,
  * and temp-cache cleanup after every request. Picked files are
  * copied into cacheDir/chat_tmp only for the request and are
@@ -100,7 +101,10 @@ private data class ChatTurnUi(
     val id: String = UUID.randomUUID().toString(),
     val fromUser: Boolean,
     val text: String,
+    /** Non-photo attachment names; photos show as thumbnails. */
     val attachmentNames: List<String> = emptyList(),
+    /** RAM-only photo thumbnails, owned by this turn. */
+    val thumbnails: List<Bitmap> = emptyList(),
     val isError: Boolean = false
 )
 
@@ -130,7 +134,6 @@ fun ChatScreen(
     var sending by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     var savedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val dictating by container.offlineStt.isListening.collectAsState()
     val brainRepository = remember(context) {
         NovaBrainRepository.create(context)
     }
@@ -149,11 +152,17 @@ fun ChatScreen(
         }
     }
     val latestAttachments = rememberUpdatedState(attachments)
+    val latestTurns = rememberUpdatedState(turns)
     DisposableEffect(Unit) {
         onDispose {
             latestAttachments.value.forEach {
                 it.thumbnail?.recycle()
                 it.file.delete()
+            }
+            // Sent-photo thumbnails are RAM-only and owned by
+            // their turn; recycle them when Chat leaves.
+            latestTurns.value.forEach { turn ->
+                turn.thumbnails.forEach { it.recycle() }
             }
         }
     }
@@ -199,28 +208,9 @@ fun ChatScreen(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris -> addAttachments(uris) }
 
-    fun startDictation() {
-        val base = input.trim()
-        container.offlineStt.start(
-            onPartial = { partial ->
-                input = listOf(base, partial)
-                    .filter { it.isNotBlank() }.joinToString(" ")
-            },
-            onFinal = { transcript ->
-                input = listOf(base, transcript.trim())
-                    .filter { it.isNotBlank() }.joinToString(" ")
-            },
-            onError = { message -> status = message },
-            onReady = {}
-        )
-    }
-
-    val micLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) startDictation()
-        else status = "Mic permission nahi mili — type karke bhejo."
-    }
+    val audioLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> addAttachments(uris) }
 
     fun send() {
         val text = input.trim()
@@ -233,12 +223,22 @@ fun ChatScreen(
         }
         val sentAttachments = attachments
         val history = turns.filter { !it.isError }.map {
-            ChatLogic.Turn(it.fromUser, it.text)
+            ChatLogic.Turn(
+                it.fromUser,
+                it.text.ifBlank { "Attachment bheja tha." }
+            )
         }
         val userTurn = ChatTurnUi(
             fromUser = true,
-            text = text.ifEmpty { "(attachment)" },
-            attachmentNames = sentAttachments.map { it.name }
+            text = text,
+            attachmentNames = sentAttachments
+                .filter {
+                    it.kind != ChatLogic.AttachmentKind.IMAGE
+                }
+                .map { it.name },
+            thumbnails = sentAttachments.mapNotNull {
+                it.thumbnail
+            }
         )
         val assistantId = UUID.randomUUID().toString()
         turns = turns + userTurn + ChatTurnUi(
@@ -252,10 +252,15 @@ fun ChatScreen(
                 val parts = withContext(Dispatchers.IO) {
                     buildParts(text, sentAttachments)
                 }
+                // Persisted Chat model (migrated on read in
+                // PreferencesStore); no layout change.
+                val chatModel = container.preferencesStore
+                    .preferences.first().chatModel
                 when (val result = GeminiChatClient.stream(
                     apiKey = apiKey,
                     history = history,
                     parts = parts,
+                    model = chatModel,
                     onDelta = { delta ->
                         scope.launch(Dispatchers.Main) {
                             turns = turns.map { turn ->
@@ -308,7 +313,9 @@ fun ChatScreen(
                 withContext(Dispatchers.IO) {
                     sentAttachments.forEach { it.file.delete() }
                 }
-                sentAttachments.forEach { it.thumbnail?.recycle() }
+                // Photo thumbnails now belong to the sent
+                // turn (RAM chip); do not recycle them here.
+                // DisposableEffect recycles them on exit.
                 attachments = attachments.filterNot {
                     attachment -> sentAttachments.any {
                         it.id == attachment.id
@@ -426,26 +433,87 @@ fun ChatScreen(
         Spacer(Modifier.height(10.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            ChatIconButton(
-                palette, Icons.Filled.PhotoLibrary, "Photo"
-            ) {
-                photoLauncher.launch(
-                    PickVisualMediaRequest(
-                        ActivityResultContracts
-                            .PickVisualMedia.ImageOnly
+            // Single "+" attach button + menu (v1.5.21):
+            // Photo/Gallery, PDF/Document, Audio. No mic icon.
+            var attachMenuOpen by remember {
+                mutableStateOf(false)
+            }
+            Box {
+                ChatIconButton(
+                    palette, Icons.Filled.Add, "Attach"
+                ) {
+                    attachMenuOpen = true
+                }
+                DropdownMenu(
+                    expanded = attachMenuOpen,
+                    onDismissRequest = {
+                        attachMenuOpen = false
+                    }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Photo/Gallery") },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Filled.Image,
+                                contentDescription = null
+                            )
+                        },
+                        onClick = {
+                            attachMenuOpen = false
+                            photoLauncher.launch(
+                                PickVisualMediaRequest(
+                                    ActivityResultContracts
+                                        .PickVisualMedia
+                                        .ImageOnly
+                                )
+                            )
+                        }
                     )
-                )
+                    DropdownMenuItem(
+                        text = { Text("PDF/Document") },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Filled.PictureAsPdf,
+                                contentDescription = null
+                            )
+                        },
+                        onClick = {
+                            attachMenuOpen = false
+                            documentLauncher.launch(
+                                arrayOf(
+                                    "application/pdf",
+                                    "text/plain",
+                                    "text/csv",
+                                    "text/comma-separated-values",
+                                    "application/vnd.openxml" +
+                                        "formats-officedocument" +
+                                        ".wordprocessingml" +
+                                        ".document"
+                                )
+                            )
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Audio") },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Filled.AudioFile,
+                                contentDescription = null
+                            )
+                        },
+                        onClick = {
+                            attachMenuOpen = false
+                            audioLauncher.launch(
+                                arrayOf("audio/*")
+                            )
+                        }
+                    )
+                }
             }
-            ChatIconButton(
-                palette, Icons.Filled.AttachFile, "Document"
-            ) {
-                documentLauncher.launch(
-                    ChatLogic.DOCUMENT_MIME_TYPES
-                )
-            }
+            // Wide expandable rounded input.
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
@@ -456,6 +524,7 @@ fun ChatScreen(
                     )
                 },
                 shape = RoundedCornerShape(24.dp),
+                maxLines = 5,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = palette.textPrimary,
                     unfocusedTextColor = palette.textPrimary,
@@ -465,26 +534,10 @@ fun ChatScreen(
                     unfocusedContainerColor = palette.input,
                     cursorColor = palette.accent
                 ),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 52.dp)
             )
-            ChatIconButton(
-                palette,
-                if (dictating) Icons.Filled.Stop
-                else Icons.Filled.Mic,
-                if (dictating) "Dictation band karo" else "Bolo"
-            ) {
-                if (dictating) {
-                    container.offlineStt.cancel()
-                } else if (
-                    ContextCompat.checkSelfPermission(
-                        context, Manifest.permission.RECORD_AUDIO
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    startDictation()
-                } else {
-                    micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }
             Box(
                 modifier = Modifier
                     .size(52.dp)
@@ -640,6 +693,34 @@ private fun ChatTurnBubble(
                 )
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
+            if (turn.thumbnails.isNotEmpty()) {
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(
+                        rememberScrollState()
+                    )
+                ) {
+                    turn.thumbnails.forEach { thumb ->
+                        if (!thumb.isRecycled) {
+                            Image(
+                                bitmap = thumb.asImageBitmap(),
+                                contentDescription =
+                                    "Bheji gayi photo",
+                                contentScale =
+                                    ContentScale.Crop,
+                                modifier = Modifier
+                                    .width(96.dp)
+                                    .height(96.dp)
+                                    .clip(
+                                        RoundedCornerShape(14.dp)
+                                    )
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
             if (turn.attachmentNames.isNotEmpty()) {
                 Text(
                     turn.attachmentNames.joinToString(", "),
@@ -654,6 +735,10 @@ private fun ChatTurnBubble(
                     color = palette.textSecondary,
                     fontSize = 14.sp
                 )
+            } else if (turn.text.isBlank()) {
+                // Photo/attachment-only turn: the thumbnail
+                // chip above is the message; no placeholder
+                // text is shown.
             } else if (turn.fromUser || turn.isError) {
                 Text(
                     turn.text,

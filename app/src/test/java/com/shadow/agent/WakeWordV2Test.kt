@@ -23,35 +23,35 @@ class WakeWordV2Test {
     @Test
     fun gate_shortSpikeFlushedNeverOpens() {
         val gate = EnergyGate()
-        // 3 loud frames (300 ms spike), then quiet: flushed.
-        repeat(3) { assertFalse(gate.feed(0.05).open) }
-        assertEquals(3, gate.framesAbove)
+        // 2 loud frames (200 ms spike), then quiet: flushed.
+        repeat(2) { assertFalse(gate.feed(0.05).open) }
+        assertEquals(2, gate.framesAbove)
         val quiet = gate.feed(0.001)
         assertFalse(quiet.open)
         assertEquals(0, quiet.framesAbove)
-        // A later 3-frame spike still cannot open it.
-        repeat(3) { gate.feed(0.05) }
+        // A later 2-frame spike still cannot open it.
+        repeat(2) { gate.feed(0.05) }
         assertFalse(gate.isOpen)
     }
 
     @Test
-    fun gate_opensOnFourthConsecutiveFrame() {
+    fun gate_opensOnThirdConsecutiveFrame() {
         val gate = EnergyGate()
-        repeat(3) { i ->
+        repeat(2) { i ->
             val s = gate.feed(0.05)
             assertFalse(s.open)
             assertEquals(i + 1, s.framesAbove)
-            assertEquals(4, s.requiredFrames)
+            assertEquals(3, s.requiredFrames)
         }
         val opened = gate.feed(0.05)
         assertTrue(opened.open)
-        assertEquals(4, opened.framesAbove)
+        assertEquals(3, opened.framesAbove)
     }
 
     @Test
     fun gate_hangoverToleratesPauseThenCloses() {
         val gate = EnergyGate()
-        repeat(4) { gate.feed(0.05) }
+        repeat(3) { gate.feed(0.05) }
         assertTrue(gate.isOpen)
         // 800 ms hangover: pause between "Hey" and "Nova".
         repeat(8) { assertTrue(gate.feed(0.001).open) }
@@ -85,14 +85,15 @@ class WakeWordV2Test {
             WakeWordConstants.RMS_GATE_THRESHOLD,
             gate.gateThreshold(), 1e-9
         )
-        assertFalse(gate.feed(0.005).open)
+        // Below the lowered 0.0035 floor: still flushed.
+        assertFalse(gate.feed(0.002).open)
         assertEquals(0, gate.framesAbove)
     }
 
     @Test
     fun gate_resetRestoresInitialState() {
         val gate = EnergyGate()
-        repeat(4) { gate.feed(0.05) }
+        repeat(3) { gate.feed(0.05) }
         assertTrue(gate.isOpen)
         gate.reset()
         assertFalse(gate.isOpen)
@@ -105,37 +106,35 @@ class WakeWordV2Test {
     // ---- Trigger logic ------------------------------------------
 
     @Test
-    fun trigger_noSingleHitEvenAt099() {
-        // v1.5.18: the old >= 0.88 single-hit trigger is gone.
+    fun trigger_singleStrongHitTriggers() {
+        // v1.5.21: >= threshold + 0.10 triggers on one hit.
         val tracker = WakeHitTracker()
-        assertFalse(tracker.feed(0.99f, 0L))
-        assertEquals(1, tracker.consecutiveRun)
-        assertTrue(tracker.feed(0.99f, 100L))
+        assertTrue(tracker.feed(0.99f, 0L))
+        assertEquals(0, tracker.consecutiveRun)
     }
 
     @Test
-    fun trigger_twoConsecutiveAtDefault080() {
+    fun trigger_twoConsecutiveAtDefault058() {
         val tracker = WakeHitTracker()
-        assertFalse(tracker.feed(0.79f, 0L))
-        assertFalse(tracker.feed(0.80f, 100L))
+        assertFalse(tracker.feed(0.57f, 0L)) // below threshold
+        assertFalse(tracker.feed(0.58f, 100L)) // hit 1
         assertEquals(1, tracker.consecutiveRun)
-        assertTrue(tracker.feed(0.80f, 200L))
+        assertTrue(tracker.feed(0.58f, 200L)) // hit 2
         assertEquals(0, tracker.consecutiveRun)
     }
 
     @Test
     fun trigger_subThresholdResetsAndCooldownBlocks() {
         val tracker = WakeHitTracker()
-        assertFalse(tracker.feed(0.85f, 0L))
-        assertFalse(tracker.feed(0.79f, 100L))
-        assertFalse(tracker.feed(0.85f, 200L))
-        assertTrue(tracker.feed(0.85f, 300L))
-        // 3.5 s cooldown: hits inside it are ignored, and the
-        // first hit after it still needs a second consecutive.
+        assertFalse(tracker.feed(0.60f, 0L))
+        assertFalse(tracker.feed(0.57f, 100L)) // resets run
+        assertFalse(tracker.feed(0.60f, 200L))
+        assertTrue(tracker.feed(0.60f, 300L))
+        // 3.5 s cooldown: even strong hits inside it are
+        // ignored; the first strong hit after it triggers.
         assertFalse(tracker.feed(0.99f, 1000L))
         assertFalse(tracker.feed(0.99f, 3799L))
-        assertFalse(tracker.feed(0.99f, 3800L))
-        assertTrue(tracker.feed(0.99f, 3900L))
+        assertTrue(tracker.feed(0.99f, 3800L))
     }
 
     @Test
@@ -235,18 +234,18 @@ class WakeWordV2Test {
     // ---- Defaults / config / battery -----------------------------
 
     @Test
-    fun defaults_threshold080Step100ms() {
-        assertEquals(0.80f, WakeWordConstants.THRESHOLD)
-        assertEquals(0.55f, WakeWordConstants.MIN_THRESHOLD)
-        assertEquals(0.95f, WakeWordConstants.MAX_THRESHOLD)
+    fun defaults_threshold058Step100ms() {
+        assertEquals(0.58f, WakeWordConstants.THRESHOLD)
+        assertEquals(0.35f, WakeWordConstants.MIN_THRESHOLD)
+        assertEquals(0.90f, WakeWordConstants.MAX_THRESHOLD)
         assertEquals(3500L, WakeWordConstants.COOLDOWN_MS)
-        assertEquals(1200L, WakeWordConstants.ECHO_COOLDOWN_MS)
+        assertEquals(800L, WakeWordConstants.ECHO_COOLDOWN_MS)
         assertEquals(2, WakeWordConstants.CONSECUTIVE_HITS)
-        assertEquals(4, WakeWordConstants.ENERGY_GATE_FRAMES)
+        assertEquals(3, WakeWordConstants.ENERGY_GATE_FRAMES)
         val stepMs = WakeWordConstants.STEP_SAMPLES * 1000 /
             WakeWordConstants.SAMPLE_RATE
         assertTrue(stepMs in 80..160)
-        assertEquals(0.80f, WakeWordConfig().threshold)
+        assertEquals(0.58f, WakeWordConfig().threshold)
         assertEquals(1600, WakeWordConfig().stepSamples)
         val prefs = ShadowPreferences(
             cursorTheme = "MINIMAL_WHITE",
@@ -255,27 +254,28 @@ class WakeWordV2Test {
             voicePreset = "Kore",
             liveModel = "gemini-live-1"
         )
-        assertEquals(0.80f, prefs.wakeThreshold)
+        assertEquals(0.58f, prefs.wakeThreshold)
     }
 
     @Test
-    fun config_staleStepFallsBackThresholdFloored() {
+    fun config_staleStepFallsBackThresholdPolicy() {
         val stale = WakeWordConfig.parse(
             """{"step_samples": 4000, "threshold": 0.72}"""
         )
         assertEquals(1600, stale.stepSamples)
-        // v1.5.18: stale config threshold floored to 0.80.
-        assertEquals(0.80f, stale.threshold)
+        // v1.5.21: config threshold never overrides 0.58.
+        assertEquals(0.58f, stale.threshold)
         val inRange = WakeWordConfig.parse(
             """{"step_samples": 2560, "threshold": 0.30}"""
         )
         assertEquals(2560, inRange.stepSamples)
-        assertEquals(0.80f, inRange.threshold)
-        // A stricter config threshold is honoured.
+        assertEquals(0.58f, inRange.threshold)
+        // Even a stricter bundled config (0.80/0.90) does not
+        // restore the old default; the user slider governs.
         val stricter = WakeWordConfig.parse(
             """{"threshold": 0.90}"""
         )
-        assertEquals(0.90f, stricter.threshold)
+        assertEquals(0.58f, stricter.threshold)
     }
 
     @Test

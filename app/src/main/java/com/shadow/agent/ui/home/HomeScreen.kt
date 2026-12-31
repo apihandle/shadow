@@ -34,10 +34,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.CenterFocusStrong
-import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PhotoCamera
@@ -45,15 +41,11 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.School
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -87,19 +79,16 @@ import com.shadow.agent.live.ChatMessage
 import com.shadow.agent.live.ChatRole
 import com.shadow.agent.live.ConnectionState
 import com.shadow.agent.camera.CameraScreen
-import com.shadow.agent.shortcuts.NovaShortcuts
 import com.shadow.agent.ui.brain.BrainScreen
 import com.shadow.agent.ui.chat.ChatScreen
 import com.shadow.agent.ui.nav.NovaNavLogic
 import com.shadow.agent.ui.nav.NovaTab
-import com.shadow.agent.superassistant.RoutinesStore
 import com.shadow.agent.ui.common.ShadowBackdrop
+import com.shadow.agent.ui.common.openAccessibilitySettings
 import com.shadow.agent.ui.common.SoftCard
-import com.shadow.agent.ui.onboarding.ensureAccessibilityForScreenControl
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowAmber
 import com.shadow.agent.ui.theme.ShadowBackground
-import com.shadow.agent.ui.theme.ShadowCoral
 import com.shadow.agent.ui.theme.ShadowOfflineGreen
 import com.shadow.agent.ui.theme.ShadowPalette
 import com.shadow.agent.ui.update.UpdateBannerPill
@@ -111,12 +100,14 @@ import kotlinx.coroutines.delay
 
 
 /**
- * Nova Home (v1.4.0): Nova header + Live Ready pill, greeting, living
- * obsidian sphere with golden orbital rings and peach aura, Study /
- * Apps / Focus pills, Voice / Control / Study cards, floating input,
- * transcript sheet and the 5-slot dock with raised center mic.
- * Light appearance is the default; dark keeps matte black + amber.
- * All v1.3 callbacks (mic, text send, update pill/sheet, tabs) remain.
+ * Nova Home (v1.5.21 UI cleanup): top bar (Nova branding +
+ * Live Ready/Listening/Sleeping status pill + settings gear),
+ * greeting, centre living orb with dynamic status text, a
+ * single Study Mode pill below the orb, a tiny dismissible
+ * warning pill only while accessibility is OFF, transcript
+ * sheet, and the dock (raised centre mic, flat 4-tab bar on
+ * Chat). No Apps/Focus chips, no Voice/Control/Tools cards,
+ * no Tools list screen, no duplicate bottom text input.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -136,7 +127,6 @@ fun HomeScreen(
     val messages by client.messages.collectAsState()
     val error by client.errorMessage.collectAsState()
     val micActive by client.micActive.collectAsState()
-    val accessibilityNeeded by client.accessibilityNeeded.collectAsState()
     val confirmation by client.confirmationNeeded.collectAsState()
     // Accessibility health (v1.5.19): real-time 3-check
     // status, never a cached boolean. The flow recomposes
@@ -144,9 +134,6 @@ fun HomeScreen(
     // + AccessibilityManager periodically while Home shows.
     val accessibilityHealth by com.shadow.agent.accessibility
         .AccessibilityHealthChecker.health.collectAsState()
-    val reconnectBanner by com.shadow.agent.accessibility
-        .AccessibilityHealthChecker.reconnectBanner
-        .collectAsState()
     val accessibilityHealthy = accessibilityHealth?.isHealthy
         ?: com.shadow.agent.accessibility
             .AccessibilityHealthChecker.check(context).isHealthy
@@ -163,7 +150,6 @@ fun HomeScreen(
     val playbackAmplitude by container.audioEngine.playbackAmplitude
         .collectAsState()
     val speaking by container.audioEngine.isSpeaking.collectAsState()
-    val safetyLog by container.toolExecutor.safetyLog.collectAsState()
     val updateState by container.appUpdateManager.uiState.collectAsState()
     // Broadcast / maintenance banner (v1.5.19): signed AdminSync
     // state; null renders nothing on Home.
@@ -171,8 +157,13 @@ fun HomeScreen(
         .collectAsState()
 
     var tab by remember { mutableStateOf(NovaTab.HOME) }
-    var toolsOpen by remember { mutableStateOf(false) }
-    var input by remember { mutableStateOf("") }
+    val standby by com.shadow.agent.invocation.NovaStandby
+        .standby.collectAsState()
+    // Accessibility warning pill dismissal; resets whenever
+    // accessibility health flips, so a fresh OFF warns again.
+    var accessibilityWarningDismissed by remember(
+        accessibilityHealthy
+    ) { mutableStateOf(false) }
     // Offline push-to-talk STT state (v1.5.11).
     val sttListening by container.offlineStt.isListening
         .collectAsState()
@@ -196,14 +187,12 @@ fun HomeScreen(
     // offline, honest offline reply otherwise, TTS confirm).
     fun startOfflineStt() {
         container.offlineStt.start(
-            onPartial = { partial -> input = partial },
+            onPartial = { },
             onFinal = { transcript ->
-                input = ""
                 sheetOpen = true
                 container.handleUserText(transcript)
             },
             onError = { message ->
-                input = ""
                 sheetOpen = true
                 client.appendLocalExchange(
                     "Offline voice", message
@@ -212,7 +201,7 @@ fun HomeScreen(
                     message, flush = true
                 )
             },
-            onReady = { input = "" }
+            onReady = { }
         )
     }
 
@@ -249,7 +238,6 @@ fun HomeScreen(
         // runs before the key prompt when offline.
         if (sttListening) {
             container.offlineStt.cancel()
-            input = ""
             return
         }
         if (container.shouldUseOfflineStt(hasKey)) {
@@ -279,33 +267,6 @@ fun HomeScreen(
         }
     }
 
-    fun sendInput() {
-        val text = input.trim()
-        if (text.isEmpty()) return
-        // Offline local commands need no API key (v1.5.4).
-        if (!container.isLocalCommand(text) &&
-            OnboardingLogic.needsApiKeyPrompt(hasKey)
-        ) {
-            keyPrompt = true
-            return
-        }
-        input = ""
-        sheetOpen = true
-        container.handleUserText(text)
-    }
-
-    fun sendQuickPrompt(text: String) {
-        if (OnboardingLogic.needsApiKeyPrompt(hasKey)) {
-            keyPrompt = true
-            return
-        }
-        sheetOpen = true
-        if (connection != ConnectionState.CONNECTED) {
-            container.connectLive()
-        }
-        client.sendText(text)
-    }
-
     ShadowBackdrop {
         Column(
             modifier = Modifier
@@ -314,8 +275,9 @@ fun HomeScreen(
         ) {
             TopBar(
                 palette = palette,
-                connection = connection,
-                hasKey = hasKey,
+                standby = standby,
+                micActive = micActive || sttListening,
+                wakeRunning = wakeStatus.running,
                 onStatusPill = {
                     if (!hasKey) onOpenApiKeySettings()
                     else toggleVoice()
@@ -324,14 +286,6 @@ fun HomeScreen(
             )
             Box(modifier = Modifier.weight(1f)) {
                 when {
-                    toolsOpen -> ToolsContent(
-                        palette = palette,
-                        accessibilityActive = accessibilityHealthy,
-                        accessibilityStatusText =
-                            accessibilityHealth?.statusText(),
-                        reconnectBanner = reconnectBanner,
-                        safetyLog = safetyLog
-                    )
                     tab == NovaTab.HOME -> HomeContent(
                         palette = palette,
                         greeting = OnboardingLogic.greeting(
@@ -339,58 +293,45 @@ fun HomeScreen(
                                 .get(Calendar.HOUR_OF_DAY)
                         ),
                         connection = connection,
+                        hasKey = hasKey,
+                        standby = standby,
                         wakeStatus = wakeStatus,
-                        accessibilityActive = accessibilityHealthy,
+                        accessibilityHealthy =
+                            accessibilityHealthy,
+                        accessibilityWarningDismissed =
+                            accessibilityWarningDismissed,
+                        onDismissAccessibilityWarning = {
+                            accessibilityWarningDismissed = true
+                        },
+                        onOpenAccessibilitySettings = {
+                            openAccessibilitySettings(context)
+                        },
                         micActive = micActive,
                         speaking = speaking,
-                        amplitude = maxOf(micAmplitude, playbackAmplitude),
+                        amplitude = maxOf(
+                            micAmplitude, playbackAmplitude
+                        ),
                         error = error,
-                        accessibilityNeeded = accessibilityNeeded,
                         confirmation = confirmation,
                         keyPrompt = keyPrompt,
                         onStudy = onOpenStudy,
-                        onTools = { toolsOpen = true },
-                        onApps = {
-                            sendQuickPrompt(
-                                "Mere phone ke main apps batao, " +
-                                    "aur poochho kaunsa kholun."
-                            )
-                        },
-                        onFocus = {
-                            sendQuickPrompt(
-                                "Focus mode: mujhe ek kaam par focus " +
-                                    "karne me madad karo. Pehle poochho " +
-                                    "kaunsa kaam hai, phir chhota sa " +
-                                    "plan aur pehla step batao."
-                            )
-                        },
-                        onVoiceCard = { toggleVoice() },
-                        // Control card (Setup/Active) opens the
-                        // permission checklist: live badges for
-                        // every required/optional permission,
-                        // Accessibility row leads to Settings.
-                        onControlCard = { onOpenPermissions() },
                         onDismissError = { client.clearError() },
                         onRetryError = {
                             client.clearError()
                             container.connectLive()
                             client.retry()
                         },
-                        onDismissAccessibility = {
-                            client.clearAccessibilityBanner()
-                            // Pre-flight guard: informs the user
-                            // and opens Accessibility Settings
-                            // when screen control is unavailable.
-                            ensureAccessibilityForScreenControl(context)
-                        },
                         onDismissConfirmation = {
                             client.clearConfirmation()
                         },
                         broadcastBanner = adminSyncState.banner,
                         onDismissBroadcastBanner = {
-                            container.adminSyncManager.dismissBanner()
+                            container.adminSyncManager
+                                .dismissBanner()
                         },
-                        onDismissKeyPrompt = { keyPrompt = false },
+                        onDismissKeyPrompt = {
+                            keyPrompt = false
+                        },
                         onAddKey = {
                             keyPrompt = false
                             onOpenApiKeySettings()
@@ -406,7 +347,7 @@ fun HomeScreen(
                     )
                 }
             }
-            if (tab == NovaTab.HOME && !toolsOpen) {
+            if (tab == NovaTab.HOME) {
                 // Update pill keeps its dark styling; the dark backing
                 // keeps its white text readable on the light gradient.
                 Box(
@@ -422,29 +363,12 @@ fun HomeScreen(
                     )
                 }
             }
-            // Quick input on Home only; Chat has its own input,
-            // Settings opens from the top-bar icon.
-            if (NovaNavLogic.showHomeInput(tab, toolsOpen)) {
-                InputBar(
-                    palette = palette,
-                    value = input,
-                    onValueChange = {
-                        input = it
-                        if (it.isNotEmpty()) sheetOpen = true
-                    },
-                    onSend = { sendInput() }
-                )
-            }
             BottomDock(
                 palette = palette,
                 tab = tab,
                 micActive = micActive,
                 speaking = speaking,
-                onSelect = { selected ->
-                    tab = selected
-                    toolsOpen =
-                        NovaNavLogic.toolsOpenAfterSelect(selected)
-                },
+                onSelect = { selected -> tab = selected },
                 onMic = { toggleVoice() }
             )
         }
@@ -496,8 +420,9 @@ fun HomeScreen(
 @Composable
 private fun TopBar(
     palette: ShadowPalette,
-    connection: ConnectionState,
-    hasKey: Boolean,
+    standby: Boolean,
+    micActive: Boolean,
+    wakeRunning: Boolean,
     onStatusPill: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -527,7 +452,10 @@ private fun TopBar(
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            StatusPill(palette, connection, hasKey, onStatusPill)
+            StatusPill(
+                palette, standby, micActive, wakeRunning,
+                onStatusPill
+            )
             Spacer(Modifier.size(10.dp))
             Box(
                 modifier = Modifier
@@ -553,26 +481,24 @@ private fun HomeContent(
     palette: ShadowPalette,
     greeting: String,
     connection: ConnectionState,
+    hasKey: Boolean,
+    standby: Boolean,
     wakeStatus: com.shadow.agent.invocation.WakeWordRuntime.Status,
-    accessibilityActive: Boolean,
+    accessibilityHealthy: Boolean,
+    accessibilityWarningDismissed: Boolean,
+    onDismissAccessibilityWarning: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     micActive: Boolean,
     speaking: Boolean,
     amplitude: Float,
     error: String?,
-    accessibilityNeeded: Boolean,
     confirmation: String?,
     keyPrompt: Boolean,
     broadcastBanner: BroadcastBanner? = null,
     onDismissBroadcastBanner: () -> Unit = {},
     onStudy: () -> Unit,
-    onTools: () -> Unit,
-    onApps: () -> Unit,
-    onFocus: () -> Unit,
-    onVoiceCard: () -> Unit,
-    onControlCard: () -> Unit,
     onDismissError: () -> Unit,
     onRetryError: () -> Unit,
-    onDismissAccessibility: () -> Unit,
     onDismissConfirmation: () -> Unit,
     onDismissKeyPrompt: () -> Unit,
     onAddKey: () -> Unit
@@ -590,13 +516,15 @@ private fun HomeContent(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 22.dp)
+            .padding(horizontal = 22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
             greeting,
             color = palette.textPrimary,
             fontSize = 21.sp,
-            fontWeight = FontWeight.SemiBold
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.align(Alignment.Start)
         )
         // Broadcast / maintenance banner (v1.5.19): nothing
         // at all (no spacer) when AdminSync has no banner.
@@ -622,163 +550,83 @@ private fun HomeContent(
                 .fillMaxWidth()
                 .height(225.dp)
         )
+        // Dynamic status text under the orb.
         Text(
             when {
+                standby ->
+                    "Nova so raha hai. \"Hey Nova\" bolo " +
+                        "ya mic dabao."
                 wakePulse -> "Hey Nova suna gaya!"
                 speaking -> "Nova bol raha hai..."
                 micActive -> "Sun raha hun, bolo..."
+                !hasKey ->
+                    "Pehle Gemini API key add karo, phir " +
+                        "mic dabao."
                 connection == ConnectionState.CONNECTED ->
                     "Live connected. Mic dabao aur baat karo."
+                connection == ConnectionState.CONNECTING ->
+                    "Live connect ho raha hai..."
                 else -> "Mic dabao, Nova se baat karo."
             },
             color = palette.textSecondary,
             fontSize = 14.sp,
-            modifier = Modifier.align(Alignment.CenterHorizontally)
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
         Spacer(Modifier.height(16.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        // Single Study Mode pill below the orb.
+        QuickPill(
+            palette, Icons.Filled.School, "Study Mode",
+            Modifier, onStudy
+        )
+        // Tiny dismissible 1-line warning pill, only while
+        // accessibility is OFF; tap opens Accessibility
+        // Settings, X dismisses it for this OFF spell.
+        if (NovaNavLogic.showAccessibilityWarning(
+                accessibilityHealthy,
+                accessibilityWarningDismissed
+            )
         ) {
-            QuickPill(
-                palette, Icons.Filled.School, "Study",
-                Modifier.weight(1f), onStudy
-            )
-            QuickPill(
-                palette, Icons.Filled.Apps, "Apps",
-                Modifier.weight(1f), onApps
-            )
-            QuickPill(
-                palette, Icons.Filled.CenterFocusStrong, "Focus",
-                Modifier.weight(1f), onFocus
-            )
-        }
-        Spacer(Modifier.height(14.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            StatusCard(
-                palette = palette,
-                icon = Icons.Filled.Mic,
-                title = "Voice",
-                value = when {
-                    connection == ConnectionState.CONNECTED -> "Live"
-                    wakeStatus.running -> "Listening"
-                    else -> "Standby"
-                },
-                detail = when {
-                    connection == ConnectionState.CONNECTED ->
-                        "Gemini"
-                    wakeStatus.running -> "Hey Nova"
-                    else -> wakeStatus.reason
-                },
-                modifier = Modifier.weight(1f),
-                onClick = onVoiceCard
-            )
-            StatusCard(
-                palette = palette,
-                icon = Icons.Filled.TouchApp,
-                title = "Control",
-                value = if (accessibilityActive) "Active" else "Setup",
-                detail = "Hands-free",
-                modifier = Modifier.weight(1f),
-                onClick = onControlCard
-            )
-        }
-        Spacer(Modifier.height(12.dp))
-        SoftCard(
-            modifier = Modifier.fillMaxWidth(),
-            onClick = onStudy
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier
+                    .shadow(6.dp, RoundedCornerShape(50))
+                    .clip(RoundedCornerShape(50))
+                    .background(palette.card)
+                    .clickable {
+                        onOpenAccessibilitySettings()
+                    }
+                    .padding(
+                        start = 14.dp, end = 8.dp,
+                        top = 7.dp, bottom = 7.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(palette.accent.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        Icons.Filled.School,
-                        contentDescription = null,
-                        tint = palette.accent
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(start = 14.dp)
-                ) {
-                    Text(
-                        "Study",
-                        color = palette.textSecondary,
-                        fontSize = 12.sp
-                    )
-                    Text(
-                        "Teacher AI",
-                        color = palette.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        "Ready",
-                        color = palette.textSecondary,
-                        fontSize = 12.sp
-                    )
-                }
-                Icon(
-                    Icons.Filled.ChevronRight,
-                    contentDescription = "Open Study Mode",
-                    tint = palette.textSecondary
+                    Modifier.size(7.dp).clip(CircleShape)
+                        .background(ShadowAmber)
                 )
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        SoftCard(
-            modifier = Modifier.fillMaxWidth(),
-            onClick = onTools
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(palette.accent.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        Icons.Filled.Build,
-                        contentDescription = null,
-                        tint = palette.accent
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(start = 14.dp)
-                ) {
-                    Text(
-                        "Tools",
-                        color = palette.textSecondary,
-                        fontSize = 12.sp
-                    )
-                    Text(
-                        "Nova ke saare tools",
-                        color = palette.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        "History ab Brain tab me hai",
-                        color = palette.textSecondary,
-                        fontSize = 12.sp
-                    )
-                }
+                Text(
+                    "  Accessibility off hai — screen " +
+                        "control ke liye on karo",
+                    color = palette.textPrimary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Icon(
-                    Icons.Filled.ChevronRight,
-                    contentDescription = "Open Tools",
-                    tint = palette.textSecondary
+                    Icons.Filled.Close,
+                    contentDescription =
+                        "Accessibility warning band karo",
+                    tint = palette.textSecondary,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable {
+                            onDismissAccessibilityWarning()
+                        }
+                        .padding(2.dp)
                 )
             }
         }
@@ -797,16 +645,6 @@ private fun HomeContent(
             Spacer(Modifier.height(16.dp))
             BannerCard(palette, it, "Retry", onRetryError, onDismissError)
         }
-        if (accessibilityNeeded) {
-            Spacer(Modifier.height(16.dp))
-            BannerCard(
-                palette = palette,
-                text = "Screen control ke liye Accessibility on karo.",
-                actionLabel = "Open Settings",
-                onAction = onDismissAccessibility,
-                onDismiss = onDismissAccessibility
-            )
-        }
         confirmation?.let {
             Spacer(Modifier.height(16.dp))
             BannerCard(
@@ -817,8 +655,7 @@ private fun HomeContent(
                 onDismiss = onDismissConfirmation
             )
         }
-        // Bottom clearance; content scrolls free above input + dock,
-        // which sit below this area and never overlay the cards.
+        // Bottom clearance above the dock.
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -826,19 +663,20 @@ private fun HomeContent(
 @Composable
 private fun StatusPill(
     palette: ShadowPalette,
-    connection: ConnectionState,
-    hasKey: Boolean,
+    standby: Boolean,
+    micActive: Boolean,
+    wakeRunning: Boolean,
     onClick: () -> Unit
 ) {
-    val (label, dot) = when {
-        !hasKey -> "Add API Key" to ShadowAmber
-        connection == ConnectionState.CONNECTED ->
-            "Live Ready" to ShadowOfflineGreen
-        connection == ConnectionState.CONNECTING ->
-            "Connecting..." to ShadowAmber
-        connection == ConnectionState.ERROR ->
-            "Error — Retry" to ShadowCoral
-        else -> "Live Ready" to palette.textSecondary
+    val label = NovaNavLogic.homeStatusLabel(
+        standby = standby,
+        micActive = micActive,
+        wakeRunning = wakeRunning
+    )
+    val dot = when (label) {
+        "Listening" -> ShadowOfflineGreen
+        "Sleeping" -> palette.textSecondary
+        else -> ShadowAmber
     }
     Row(
         modifier = Modifier
@@ -856,7 +694,9 @@ private fun StatusPill(
             "  $label",
             color = palette.textPrimary,
             fontSize = 13.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -875,7 +715,7 @@ private fun QuickPill(
             .clip(RoundedCornerShape(50))
             .background(palette.card)
             .clickable { onClick() }
-            .padding(vertical = 13.dp),
+            .padding(horizontal = 22.dp, vertical = 13.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -891,58 +731,6 @@ private fun QuickPill(
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium
         )
-    }
-}
-
-@Composable
-private fun StatusCard(
-    palette: ShadowPalette,
-    icon: ImageVector,
-    title: String,
-    value: String,
-    detail: String,
-    modifier: Modifier,
-    onClick: () -> Unit
-) {
-    SoftCard(modifier = modifier, onClick = onClick) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(palette.accent.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    icon,
-                    contentDescription = null,
-                    tint = palette.accent,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            Text(title, color = palette.textSecondary, fontSize = 12.sp)
-            Spacer(Modifier.height(3.dp))
-            // Value/detail wrap or ellipsize cleanly — never
-            // hard-clipped mid-glyph ("Listening" / "Hey Nova"
-            // tag and long standby reasons stay readable).
-            Text(
-                value,
-                color = palette.textPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                detail,
-                color = palette.textSecondary,
-                fontSize = 12.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
     }
 }
 
@@ -1170,62 +958,6 @@ private fun LivingOrb(
 }
 
 @Composable
-private fun InputBar(
-    palette: ShadowPalette,
-    value: String,
-    onValueChange: (String) -> Unit,
-    onSend: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            placeholder = {
-                Text(
-                    "Nova se kuch bhi poocho...",
-                    color = palette.textSecondary
-                )
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(50),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = palette.textPrimary,
-                unfocusedTextColor = palette.textPrimary,
-                focusedBorderColor = Color.Transparent,
-                unfocusedBorderColor = Color.Transparent,
-                focusedContainerColor = palette.input,
-                unfocusedContainerColor = palette.input,
-                cursorColor = palette.accent
-            ),
-            modifier = Modifier
-                .weight(1f)
-                .shadow(8.dp, RoundedCornerShape(50))
-        )
-        Spacer(Modifier.size(10.dp))
-        Box(
-            modifier = Modifier
-                .size(52.dp)
-                .shadow(10.dp, CircleShape)
-                .clip(CircleShape)
-                .background(palette.accent)
-                .clickable { onSend() },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                Icons.Filled.Send,
-                contentDescription = "Send",
-                tint = palette.onAccent
-            )
-        }
-    }
-}
-
-@Composable
 private fun BottomDock(
     palette: ShadowPalette,
     tab: NovaTab,
@@ -1234,6 +966,8 @@ private fun BottomDock(
     onSelect: (NovaTab) -> Unit,
     onMic: () -> Unit
 ) {
+    // Chat tab: flat 4-tab bar, no centre Mic FAB (v1.5.21).
+    val micVisible = NovaNavLogic.micVisible(tab)
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1252,51 +986,82 @@ private fun BottomDock(
         ) {
             DockItem(
                 palette, Icons.Filled.Home, NovaTab.HOME.label,
-                NovaNavLogic.isSelected(tab, NovaTab.HOME)
+                NovaNavLogic.isSelected(tab, NovaTab.HOME),
+                modifier = if (micVisible) {
+                    Modifier
+                } else {
+                    Modifier.weight(1f)
+                }
             ) { onSelect(NovaTab.HOME) }
             DockItem(
                 palette, Icons.Filled.PhotoCamera,
                 NovaTab.CAMERA.label,
-                NovaNavLogic.isSelected(tab, NovaTab.CAMERA)
+                NovaNavLogic.isSelected(tab, NovaTab.CAMERA),
+                modifier = if (micVisible) {
+                    Modifier
+                } else {
+                    Modifier.weight(1f)
+                }
             ) { onSelect(NovaTab.CAMERA) }
-            Spacer(Modifier.size(64.dp))
+            if (micVisible) {
+                Spacer(Modifier.size(64.dp))
+            }
             DockItem(
                 palette, Icons.Filled.Psychology,
                 NovaTab.BRAIN.label,
-                NovaNavLogic.isSelected(tab, NovaTab.BRAIN)
+                NovaNavLogic.isSelected(tab, NovaTab.BRAIN),
+                modifier = if (micVisible) {
+                    Modifier
+                } else {
+                    Modifier.weight(1f)
+                }
             ) { onSelect(NovaTab.BRAIN) }
             DockItem(
                 palette, Icons.Filled.Chat, NovaTab.CHAT.label,
-                NovaNavLogic.isSelected(tab, NovaTab.CHAT)
+                NovaNavLogic.isSelected(tab, NovaTab.CHAT),
+                modifier = if (micVisible) {
+                    Modifier
+                } else {
+                    Modifier.weight(1f)
+                }
             ) { onSelect(NovaTab.CHAT) }
         }
-        // Raised center mic: blue in light, amber/coral in dark.
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .offset(y = (-18).dp)
-                .size(68.dp)
-                .shadow(
-                    18.dp, CircleShape,
-                    ambientColor = palette.accent,
-                    spotColor = palette.accentDeep
-                )
-                .clip(CircleShape)
-                .background(
-                    Brush.radialGradient(
-                        listOf(palette.accent, palette.accentDeep)
+        if (micVisible) {
+            // Raised center mic: blue in light, amber/coral
+            // in dark. Hidden entirely on the Chat tab.
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .offset(y = (-18).dp)
+                    .size(68.dp)
+                    .shadow(
+                        18.dp, CircleShape,
+                        ambientColor = palette.accent,
+                        spotColor = palette.accentDeep
                     )
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(
+                                palette.accent,
+                                palette.accentDeep
+                            )
+                        )
+                    )
+                    .clickable { onMic() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    if (micActive || speaking) {
+                        Icons.Filled.Stop
+                    } else {
+                        Icons.Filled.Mic
+                    },
+                    contentDescription = "Voice",
+                    tint = palette.onAccent,
+                    modifier = Modifier.size(30.dp)
                 )
-                .clickable { onMic() },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                if (micActive || speaking) Icons.Filled.Stop
-                else Icons.Filled.Mic,
-                contentDescription = "Voice",
-                tint = palette.onAccent,
-                modifier = Modifier.size(30.dp)
-            )
+            }
         }
     }
 }
@@ -1307,11 +1072,12 @@ private fun DockItem(
     icon: ImageVector,
     label: String,
     selected: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
+        modifier = modifier
             .clip(RoundedCornerShape(16.dp))
             .clickable { onClick() }
             .padding(horizontal = 10.dp, vertical = 4.dp)
@@ -1393,235 +1159,5 @@ private fun ChatBubble(palette: ShadowPalette, message: ChatMessage) {
                 lineHeight = 21.sp
             )
         }
-    }
-}
-
-@Composable
-private fun ToolsContent(
-    palette: ShadowPalette,
-    accessibilityActive: Boolean,
-    safetyLog: List<String>,
-    accessibilityStatusText: String? = null,
-    reconnectBanner: Boolean = false
-) {
-    val tools = listOf(
-        "open_app" to "Naam se app kholo",
-        "go_home" to "Home screen par jao",
-        "go_back" to "Back dabao",
-        "scroll" to "Screen scroll karo",
-        "tap_element" to "Button ya item tap karo",
-        "type_text" to "Text type karke search/submit karo",
-        "get_screen_elements" to "Screen par kya hai, khud dekho",
-        "press_enter" to "Enter/Search dabao",
-        "scroll_and_find" to "Scroll karke item dhundho",
-        "web_search" to "Web par search karo",
-        "see_screen" to "Screen ko visually dekho",
-        "tap_coordinates" to "Exact jagah tap karo",
-        "long_press" to "Item long-press karo",
-        "swipe_gesture" to "Swipe gesture karo",
-        "system_action" to "Flashlight, volume, notifications",
-        "set_alarm" to "Alarm lagao",
-        "set_timer" to "Timer lagao",
-        "open_url" to "Link browser me kholo",
-        "open_settings" to "Settings kholo",
-        "toggle_mobile_data" to "Mobile data on/off (verified)",
-        "toggle_hotspot" to "Hotspot on/off (verified)",
-        "youtube_search" to "YouTube par seedha search",
-        "maps_navigate" to "Maps navigation shuru karo",
-        "prepare_call" to "Call draft (khud call nahi karta)",
-        "prepare_sms" to "SMS draft (khud send nahi karta)",
-        "prepare_whatsapp" to "WhatsApp draft (khud send nahi)",
-        "open_system_panel" to "Wi-Fi/volume panel kholo",
-        "save_study_profile" to "Study profile yaad rakho",
-        "get_unread_notifications" to "Notifications padho (redacted)",
-        "reply_notification" to "Notification ka reply (confirm karke)",
-        "media_control" to "Music play/pause/next",
-        "run_routine" to "Routine chalao (Study Time...)",
-        "create_routine" to "Apni routine banao",
-        "get_device_context" to "Battery/network haal",
-        "read_clipboard_for_user" to "Copy kiya text padho (bolne par)",
-        "submit_active_input" to "Send/Post button dabao",
-        "save_study_flashcard" to "Revision flashcard save karo",
-        "start_revision_quiz" to "SM-2 revision quiz lo",
-        "extract_text_from_image" to "Photo/screen se text nikalo (OCR)",
-        "get_focus_stats" to "Aaj ka screen time / focus",
-        "scan_qr_code" to "QR scan karo (bina camera permission)",
-        "set_nova_language" to "Language badlo (Hinglish/Hindi/English)",
-        "set_study_dnd" to "Study Focus DND on/off (priority only)",
-        "pomodoro_timer" to "Study Pomodoro focus timer (25/5, 50/10)",
-        "type_and_submit" to "Type karke ek hi step me submit karo",
-        "open_app_and_wait" to "App kholo aur screen ready hone tak ruko",
-        "global_action" to "Home/back/recents/notifications/lock screen",
-        "element_action" to "Double-tap, slider, expand/collapse, dismiss",
-        "gesture" to "Drag, swipe, pinch zoom gesture",
-        "device_control" to "Volume, brightness, auto-rotate, flashlight",
-        "toggle_connectivity" to "Wi-Fi/data/Bluetooth/hotspot/location toggle",
-        "prepare_email" to "Email draft banao (send nahi hota)",
-        "create_calendar_event" to "Calendar event draft kholo",
-        "lock_phone" to "Phone lock karo (verified)",
-        "unlock_phone" to "Saved PIN/pattern se phone unlock karo",
-        "nova_sleep" to "Nova ko standby me bhejo (so jao)",
-        "device_settings" to "Settings toggle/volume/brightness/health (read-before-toggle)",
-        "alarm_control" to "Alarm/timer list, on/off, delete, snooze",
-        "contacts_comms" to "Contact dhundho, call/dial/SMS draft, call log",
-        "notification_control" to "Notifications summary/reply/dismiss/share",
-        "social_control" to "WhatsApp/Telegram/Instagram draft/send (header verified)",
-        "browser_control" to "Browser open/search/tabs/find/read/click/fill",
-        "everyday_control" to "YouTube/music/maps/calendar/notes/files/shopping guard",
-        "edit_text" to "Focused field me exact word/sentence edit, undo/redo",
-        "select_text" to "Word/phrase/all select, copy/cut, multi-select"
-    )
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 22.dp)
-    ) {
-        Text(
-            "Tools",
-            color = palette.textPrimary,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            accessibilityStatusText ?: if (accessibilityActive) {
-                "Accessibility Active hai — saare tools ready hain."
-            } else {
-                "Accessibility off hai — voice chalega, screen " +
-                    "control ke liye Settings se on karo."
-            },
-            color = palette.textSecondary,
-            fontSize = 14.sp
-        )
-        if (reconnectBanner) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Update ke baad Accessibility reconnect chahiye: " +
-                    "Settings > Accessibility me Nova ko OFF " +
-                    "karke dobara ON karo.",
-                color = palette.accent,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-        Spacer(Modifier.height(16.dp))
-        tools.forEach { (name, desc) ->
-            SoftCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Filled.Build,
-                        contentDescription = null,
-                        tint = palette.accent
-                    )
-                    Column(modifier = Modifier.padding(start = 12.dp)) {
-                        Text(
-                            name,
-                            color = palette.textPrimary,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            desc,
-                            color = palette.textSecondary,
-                            fontSize = 13.sp
-                        )
-                    }
-                }
-            }
-        }
-        // Routines + pin-to-home (v1.5.5)
-        val pinContext = LocalContext.current
-        val routines = remember(pinContext) {
-            runCatching {
-                RoutinesStore(pinContext).loadAll()
-            }.getOrDefault(emptyList())
-        }
-        var pinMessage by remember { mutableStateOf<String?>(null) }
-        if (routines.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "Routines",
-                color = palette.textPrimary,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.height(8.dp))
-            routines.forEach { routine ->
-                SoftCard(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp)
-                ) {
-                    Row(
-                        verticalAlignment =
-                            Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                routine.name,
-                                color = palette.textPrimary,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                routine.steps.joinToString(", ") {
-                                    it.tool
-                                },
-                                color = palette.textSecondary,
-                                fontSize = 13.sp
-                            )
-                        }
-                        Text(
-                            "Pin to Home",
-                            color = palette.accent,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable {
-                                pinMessage = if (
-                                    NovaShortcuts
-                                        .requestPinRoutine(
-                                            pinContext,
-                                            routine.name
-                                        )
-                                ) {
-                                    "Launcher se pin confirm karo."
-                                } else {
-                                    "Is launcher par pin " +
-                                        "support nahi hai."
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-            pinMessage?.let { msg ->
-                Text(
-                    msg,
-                    color = palette.textSecondary,
-                    fontSize = 13.sp
-                )
-                Spacer(Modifier.height(8.dp))
-            }
-        }
-        if (safetyLog.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "SafetyGate recent decisions",
-                color = palette.textPrimary,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.height(8.dp))
-            safetyLog.take(10).forEach { entry ->
-                Text(
-                    entry,
-                    color = palette.textSecondary,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(bottom = 6.dp)
-                )
-            }
-        }
-        // Clearance above the bottom dock; every card scrolls free.
-        Spacer(Modifier.height(24.dp))
     }
 }

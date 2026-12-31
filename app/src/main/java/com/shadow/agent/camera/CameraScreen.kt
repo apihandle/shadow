@@ -18,6 +18,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -44,7 +46,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,6 +59,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -66,6 +68,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.shadow.agent.AppContainer
 import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.ui.common.CameraFpsPreference
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -74,14 +77,16 @@ import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.launch
 
 /**
- * Camera tab (v1.5.19): CameraX preview (front/back switch,
- * torch toggle, freeze frame) streaming RAM-only JPEG frames
- * (<=720 px, ~60% quality, 0.5-1 FPS configurable) into the
- * existing Gemini Live session via sendScreenImage
- * (realtimeInput video path). No ImageCapture use case, no
- * Gallery writes, no disk writes. Every Bitmap is recycled and
- * every ImageProxy closed in finally (see captureJpeg /
- * captureFrozenBitmap). Unbinds on dispose / ON_STOP / severe
+ * Camera tab (v1.5.21 UI cleanup): large vertical 4:3
+ * viewfinder, at most one tiny badge, Flip/Flash/Freeze row
+ * and a Start Live Vision / Stop primary button. The FPS
+ * selector lives in Settings -> Gemini API & Voice
+ * (CameraFpsPreference); no FPS buttons or dev text here.
+ * CameraX preview streaming RAM-only JPEG frames (<=720 px,
+ * ~60% quality) into the existing Gemini Live session via
+ * sendScreenImage. No ImageCapture use case, no Gallery or
+ * disk writes. Every Bitmap is recycled and every ImageProxy
+ * closed in finally. Unbinds on dispose / ON_STOP / severe
  * thermal tier.
  */
 @Composable
@@ -106,20 +111,23 @@ fun CameraScreen(container: AppContainer) {
     var streaming by remember { mutableStateOf(false) }
     var frozen by remember { mutableStateOf(false) }
     var frozenBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var fps by remember { mutableStateOf(1.0f) }
-    var framesSent by remember { mutableIntStateOf(0) }
-    var status by remember {
-        mutableStateOf(
-            "Preview RAM-only hai. Streaming on karne par frame " +
-                "Gemini Live ko jayega, Gallery me kuch nahi jayega."
+    // FPS chosen in Settings; read once when Camera opens.
+    val fps = remember(context) {
+        CameraFrameLogic.clampFps(
+            CameraFpsPreference.load(context)
         )
     }
+    // One tiny badge only: an important short message, or
+    // null when there is nothing to say (no dev text).
+    var status by remember { mutableStateOf<String?>(null) }
 
     // Analyzer-thread view of UI state (volatile, never stale).
     val holder = remember {
         object {
             @Volatile var streaming = false
             @Volatile var frozen = false
+            // Set from the Settings value by the effect below
+            // before streaming can start.
             @Volatile var fps = 1.0f
             @Volatile var provider: ProcessCameraProvider? = null
             @Volatile var camera: Camera? = null
@@ -236,12 +244,10 @@ fun CameraScreen(container: AppContainer) {
                                         frozenBitmap = bitmap
                                         frozen = true
                                         holder.frozen = true
-                                        status = "Frame freeze ho " +
-                                            "gaya — streaming ruki " +
-                                            "hui hai."
+                                        status = null
                                     } else {
-                                        status = "Freeze nahi ho " +
-                                            "paya, dobara try karo."
+                                        status =
+                                            "Freeze nahi hua"
                                     }
                                 }
                             }
@@ -262,13 +268,9 @@ fun CameraScreen(container: AppContainer) {
                                         ?: CameraFrameLogic
                                             .MAX_DIMENSION_PX
                                 )
-                                if (jpeg != null &&
+                                if (jpeg != null) {
                                     container.geminiLiveClient
                                         .sendScreenImage(jpeg)
-                                ) {
-                                    scope.launch(Dispatchers.Main) {
-                                        framesSent++
-                                    }
                                 }
                             }
                             else -> imageProxy.close()
@@ -319,71 +321,103 @@ fun CameraScreen(container: AppContainer) {
             .fillMaxSize()
             .padding(horizontal = 20.dp, vertical = 12.dp)
     ) {
-        Text(
-            "Camera",
-            color = palette.textPrimary,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(status, color = palette.textSecondary, fontSize = 13.sp)
-        Spacer(Modifier.height(12.dp))
-
-        Box(
+        // Large vertical 4:3 viewfinder, sized to the space
+        // left above the controls (never pushes them off).
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .clip(RoundedCornerShape(24.dp))
-                .background(Color.Black),
+                .weight(1f),
             contentAlignment = Alignment.Center
         ) {
-            if (permissionGranted && activity != null) {
-                AndroidView(
-                    factory = { previewView },
-                    modifier = Modifier.fillMaxSize()
-                )
-                frozenBitmap?.let { bitmap ->
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "Frozen frame",
-                        contentScale = ContentScale.Crop,
+            val viewfinderWidth = minOf(
+                maxWidth, maxHeight * 0.75f
+            )
+            Box(
+                modifier = Modifier
+                    .width(viewfinderWidth)
+                    .height(viewfinderWidth * (4f / 3f))
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                if (permissionGranted && activity != null) {
+                    AndroidView(
+                        factory = { previewView },
                         modifier = Modifier.fillMaxSize()
                     )
-                }
-                if (streaming) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(12.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.Black.copy(alpha = 0.55f))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            Modifier.size(8.dp).clip(CircleShape)
-                                .background(Color(0xFFFF4D4D))
-                        )
-                        Text(
-                            "  Live frame ${fps} FPS · $framesSent bheje",
-                            color = Color.White,
-                            fontSize = 12.sp
+                    frozenBitmap?.let { bitmap ->
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = "Frozen frame",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
-                }
-            } else {
-                Text(
-                    "Camera permission chahiye — tap karke do",
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clickable {
-                            permissionLauncher.launch(
-                                Manifest.permission.CAMERA
+                    // At most one tiny badge: Live while
+                    // streaming, else a short status if any.
+                    val badge = when {
+                        streaming -> "Live Vision"
+                        frozen -> "Frozen"
+                        else -> status
+                    }
+                    if (badge != null) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(12.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    Color.Black.copy(
+                                        alpha = 0.55f
+                                    )
+                                )
+                                .padding(
+                                    horizontal = 10.dp,
+                                    vertical = 5.dp
+                                ),
+                            verticalAlignment =
+                                Alignment.CenterVertically
+                        ) {
+                            if (streaming) {
+                                Box(
+                                    Modifier.size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            Color(0xFFFF4D4D)
+                                        )
+                                )
+                                Text(
+                                    "  ",
+                                    color = Color.White,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Text(
+                                badge,
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow =
+                                    TextOverflow.Ellipsis
                             )
                         }
-                        .padding(20.dp)
-                )
+                    }
+                } else {
+                    Text(
+                        "Camera permission chahiye — " +
+                            "tap karke do",
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clickable {
+                                permissionLauncher.launch(
+                                    Manifest.permission.CAMERA
+                                )
+                            }
+                            .padding(20.dp)
+                    )
+                }
             }
         }
 
@@ -395,11 +429,7 @@ fun CameraScreen(container: AppContainer) {
         ) {
             CameraControl(
                 icon = Icons.Filled.Cameraswitch,
-                label = if (lens == CameraFrameLogic.Lens.BACK) {
-                    "Front"
-                } else {
-                    "Back"
-                },
+                label = "Flip",
                 active = false
             ) {
                 lens = CameraFrameLogic.toggled(lens)
@@ -423,6 +453,7 @@ fun CameraScreen(container: AppContainer) {
                     flashOn = false
                 } else {
                     flashOn = !flashOn
+                    status = null
                 }
             }
             CameraControl(
@@ -439,50 +470,10 @@ fun CameraScreen(container: AppContainer) {
                     frozenBitmap = null
                     frozen = false
                     holder.frozen = false
-                    status = "Freeze hat gaya."
+                    status = null
                 } else {
                     holder.freezeRequested.set(true)
                 }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                "Frame rate:  ",
-                color = palette.textSecondary,
-                fontSize = 13.sp
-            )
-            CameraFrameLogic.FPS_OPTIONS.forEach { option ->
-                val selected = fps == option
-                Text(
-                    "$option FPS",
-                    color = if (selected) {
-                        palette.onAccent
-                    } else {
-                        palette.textSecondary
-                    },
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(
-                            if (selected) {
-                                palette.accent
-                            } else {
-                                palette.surfaceRaised
-                            }
-                        )
-                        .clickable {
-                            fps = CameraFrameLogic.clampFps(option)
-                        }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                )
             }
         }
 
@@ -490,7 +481,8 @@ fun CameraScreen(container: AppContainer) {
         Button(
             onClick = {
                 if (streaming) {
-                    stopStreaming("Streaming band kar di.")
+                    stopStreaming()
+                    status = null
                 } else {
                     if (!permissionGranted) {
                         permissionLauncher.launch(
@@ -498,12 +490,13 @@ fun CameraScreen(container: AppContainer) {
                         )
                         return@Button
                     }
-                    if (connection != ConnectionState.CONNECTED) {
+                    if (connection !=
+                        ConnectionState.CONNECTED
+                    ) {
                         container.connectLive()
-                        status = "Nova Live connect ho raha hai — " +
-                            "connected hote hi frame jane lagenge."
+                        status = "Live connect ho raha hai..."
                     } else {
-                        status = "Frame Gemini Live ko ja rahe hain."
+                        status = null
                     }
                     holder.lastAttemptMs.set(-1L)
                     streaming = true
@@ -528,21 +521,15 @@ fun CameraScreen(container: AppContainer) {
             )
             Text(
                 if (streaming) {
-                    "  Streaming band karo"
+                    "  Stop"
                 } else {
-                    "  Nova ko dikhana shuru karo"
+                    "  Start Live Vision"
                 },
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
             )
         }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "Frame sirf RAM me banta hai (max 720px JPEG), " +
-                "Gallery/disk par kabhi save nahi hota.",
-            color = palette.textSecondary,
-            fontSize = 12.sp,
-            modifier = Modifier.align(Alignment.CenterHorizontally)
-        )
     }
 }
 

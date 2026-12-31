@@ -76,12 +76,21 @@ object InvocationLogic {
         val charging: Boolean,
         val batterySaverOn: Boolean,
         val inCall: Boolean,
-        val screenOn: Boolean
+        val screenOn: Boolean,
+        /**
+         * True when the microphone foreground service is
+         * actually running (v1.5.21): screen-off/locked then
+         * keeps listening instead of pausing. Callers without
+         * an FGS (test meter) leave this false.
+         */
+        val foregroundServiceEnabled: Boolean = false
     )
 
     /**
-     * Zero-Harm wake-word guards, in priority order. Default mode
-     * is screen-ON or charging only; auto-pause at/below 15%
+     * Zero-Harm wake-word guards, in priority order. Screen-off
+     * listening needs charging OR the microphone foreground
+     * service (v1.5.21: FGS enabled = keep listening with the
+     * screen off/locked); auto-pause at/below 15%
      * battery (charging or not, v2 battery guard), on Battery
      * Saver, and during calls. With no model
      * bundled the answer is always MODEL_NOT_BUNDLED once the user
@@ -94,7 +103,8 @@ object InvocationLogic {
         env.batterySaverOn -> WakeDecision.BATTERY_SAVER
         isLowBattery(env.batteryPercent) ->
             WakeDecision.LOW_BATTERY
-        !env.screenOn && !env.charging ->
+        !env.screenOn && !env.charging &&
+            !env.foregroundServiceEnabled ->
             WakeDecision.SCREEN_OFF_NOT_CHARGING
         else -> WakeDecision.READY
     }
@@ -114,7 +124,8 @@ object InvocationLogic {
         WakeDecision.IN_CALL ->
             "Call ke dauran wake word pause rahega."
         WakeDecision.SCREEN_OFF_NOT_CHARGING ->
-            "Wake word sirf screen on ya charging par chalega."
+            "Wake word screen off par sirf charging ya " +
+                "foreground service ke saath chalega."
     }
 
     /**

@@ -8,12 +8,14 @@ import kotlin.math.min
  * preset plus the AGC/RMS normalization that runs on the
  * analysis window BEFORE the log-mel extractor.
  *
- * Why: the wake model was trained near [WakeWordConstants]
- * .NORMALIZE_TARGET_RMS and log-mel has no level invariance, so
- * a whispered / far-away "Hey Nova" scores far below the same
- * phrase spoken normally. The legacy normalization capped gain
- * at +18 dB and the energy gate floor sat at RMS 0.008, which
- * together rejected genuinely soft speech in a quiet room.
+ * Why: log-mel has no level invariance, so a whispered /
+ * far-away "Hey Nova" scores far below the same phrase spoken
+ * normally. v1.5.21 retune: peak/RMS AGC toward RMS ~0.25
+ * ([WakeWordConstants.NORMALIZE_TARGET_RMS]; parity risk vs
+ * the old training-RMS 0.06 target is documented there),
+ * lower gate floors, and higher gain caps — the legacy +18 dB
+ * cap and RMS 0.008 gate together rejected genuinely soft
+ * speech in a quiet room.
  *
  * The preset lowers the energy-gate floor and raises the AGC
  * gain cap, but the gain is always clamped by the learned
@@ -31,17 +33,17 @@ enum class SoftVoiceBoost(
     /** RMS the AGC normalizes speech toward. */
     val targetRms: Double = WakeWordConstants.NORMALIZE_TARGET_RMS
 ) {
-    /** Legacy behaviour: gate 0.008, gain capped at +18 dB. */
+    /** Gate 0.0035, gain capped at +24 dB. */
     OFF(
         gateFloorRms = WakeWordConstants.RMS_GATE_THRESHOLD,
-        maxGain = WakeWordConstants.NORMALIZE_MAX_GAIN
+        maxGain = 15.85
     ),
 
-    /** Default: gate 0.0035, gain capped at +24 dB. */
-    SOFT(gateFloorRms = 0.0035, maxGain = 15.85),
+    /** Default: gate 0.0020, gain capped at +30 dB. */
+    SOFT(gateFloorRms = 0.0020, maxGain = 31.62),
 
-    /** Whisper / far mic: gate 0.002, gain capped at +30 dB. */
-    EXTRA_SOFT(gateFloorRms = 0.0020, maxGain = 31.62);
+    /** Whisper / far mic: gate 0.0012, gain capped at +36 dB. */
+    EXTRA_SOFT(gateFloorRms = 0.0012, maxGain = 63.10);
 
     companion object {
         val DEFAULT: SoftVoiceBoost = SOFT
@@ -60,15 +62,16 @@ enum class SoftVoiceBoost(
 object SoftVoiceAgc {
 
     /**
-     * Amplified noise floor may never exceed this RMS. With a
-     * quiet room (floor ~0.001) soft speech gets the full
-     * preset gain; with a loud fan (floor ~0.008) gain is
-     * clamped to ~2.5x so the bed stays background.
+     * Amplified noise floor may never exceed this RMS (the
+     * silence-floor clamp). With a quiet room (floor ~0.001)
+     * soft speech gets the full preset gain toward 0.25; with
+     * a loud fan (floor ~0.008) gain is clamped to 5x so the
+     * bed stays well below the speech target.
      */
-    const val NOISE_CEILING_RMS = 0.020
+    const val NOISE_CEILING_RMS = 0.040
 
     /** Peak ceiling after gain; avoids hard-clipping speech. */
-    const val PEAK_CEILING = 0.98
+    const val PEAK_CEILING = WakeWordConstants.PEAK_CEILING
 
     data class Result(
         val samples: FloatArray,
@@ -114,6 +117,11 @@ object SoftVoiceAgc {
         preset: SoftVoiceBoost
     ): Pair<Double, Boolean> {
         if (rawRms <= 0.0) return 1.0 to false
+        // Silence floor: a window this quiet is room silence,
+        // never speech — boosting it only amplifies the bed.
+        if (rawRms <= WakeWordConstants.SILENCE_FLOOR_RMS) {
+            return 1.0 to true
+        }
         val desired = preset.targetRms / rawRms
         if (desired <= 1.0) {
             // Loud speech: scale down, no clamp needed.

@@ -28,9 +28,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -190,6 +192,23 @@ private fun ShadowRoot(container: AppContainer) {
             }
         }
         screen = RootScreen.HOME
+    }
+
+    // Wake dispatch (v1.5.21): "Hey Nova" while Nova is
+    // foreground routes to Home (service starts Live there,
+    // no external overlay). Onboarding/permissions/splash are
+    // never skipped by a wake.
+    val currentScreen by rememberUpdatedState(screen)
+    LaunchedEffect(container) {
+        com.shadow.agent.invocation.WakeDispatch
+            .homeLiveRequests.collect {
+                if (currentScreen == RootScreen.HOME ||
+                    currentScreen == RootScreen.SETTINGS ||
+                    currentScreen == RootScreen.STUDY
+                ) {
+                    goHome()
+                }
+            }
     }
 
     ShadowTheme(

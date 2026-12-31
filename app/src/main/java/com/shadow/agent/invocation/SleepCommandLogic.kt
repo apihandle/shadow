@@ -68,11 +68,12 @@ object SleepCommandLogic {
         matchedPhrase(raw) != null
 
     /**
-     * Cooldown before the wake word re-arms after sleep: long
-     * enough that the sleep chime / echo tail (>= the 1200 ms
-     * echo cooldown) can never re-trigger "Hey Nova".
+     * Cooldown before the wake word re-arms after sleep
+     * (v1.5.21): covers the sleep chime plus the 800 ms echo
+     * cooldown, so neither can re-trigger "Hey Nova", then
+     * listening resumes promptly for the next wake.
      */
-    const val REARM_COOLDOWN_MS = 2_000L
+    const val REARM_COOLDOWN_MS = 1_000L
 
     const val STANDBY_REASON =
         "Standby — \"Hey Nova\" bolne par Nova jaag jayegi"

@@ -77,6 +77,7 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyWakeLockScreenFlags(intent)
         val container = (application as ShadowApplication).container
         val route = InvocationLogic.assistRoute(
             intent?.action, container.apiKeyStore.hasApiKey()
@@ -164,7 +165,35 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        applyWakeLockScreenFlags(intent)
         handleWidgetAction(intent)
+    }
+
+    /**
+     * Wake-word entry only (v1.5.21): show the compact orb
+     * over the lock screen and turn the display on, pairing
+     * with the service's 2 s ACQUIRE_CAUSES_WAKEUP lock.
+     * Assist/widget entries keep normal lock behaviour.
+     */
+    private fun applyWakeLockScreenFlags(intent: Intent?) {
+        if (intent?.getBooleanExtra(
+                NovaWakeWordService.EXTRA_WAKE, false
+            ) != true
+        ) {
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window?.addFlags(
+                android.view.WindowManager.LayoutParams
+                    .FLAG_SHOW_WHEN_LOCKED or
+                    android.view.WindowManager.LayoutParams
+                    .FLAG_TURN_SCREEN_ON
+            )
+        }
     }
 
     /**

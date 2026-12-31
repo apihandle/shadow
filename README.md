@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.20 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.21 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -395,3 +395,26 @@ notification summary, wifi/bluetooth on/off. Draft-only flows
 (SMS, contact/calendar/note editors, share sheet) never claim
 sent/saved; success is claimed only on verified read-back,
 foreground or state proof.
+
+## v1.5.21 — UI cleanup
+
+- Home: Apps/Focus chips, Voice/Listening and Control/Setup/
+  Hands-free cards, the Tools card and raw tools list screen,
+  and the duplicate bottom text input are removed (all 65
+  tools stay in the engine, run by voice/chat). Top bar is
+  Nova branding + Live Ready/Listening/Sleeping status pill +
+  settings gear; centre orb with dynamic status text; a
+  single Study Mode pill below the orb; a tiny dismissible
+  1-line warning pill only while accessibility is OFF, which
+  opens Accessibility Settings.
+- Chat: no mic icon in the composer and no centre Mic FAB on
+  the Chat tab (flat 4-tab bar); one "+" attach button with a
+  Photo/Gallery, PDF/Document, Audio menu; wide expandable
+  rounded input + Send; sent photos show as a RAM-only
+  thumbnail chip instead of placeholder attachment text.
+- Camera: large vertical 4:3 viewfinder, at most one tiny
+  badge, no FPS selector buttons (frame rate now lives in
+  Settings -> Gemini API & Voice -> Live Vision Frame Rate),
+  Flip/Flash/Freeze row + Start Live Vision/Stop primary.
+- Study Mode Exit button is single-line (maxLines=1,
+  softWrap=false).

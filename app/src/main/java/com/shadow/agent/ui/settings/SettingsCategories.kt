@@ -14,10 +14,11 @@ enum class SettingsCategory(
 ) {
     GEMINI_VOICE(
         "Gemini API & Voice",
-        "API key, Live model, voice preset, language",
+        "API key, Live model, voice preset, language, " +
+            "camera frame rate",
         listOf(
             "Gemini API Key", "Live Model", "Voice Preset",
-            "Language & Voice"
+            "Language & Voice", "Live Vision Frame Rate"
         )
     ),
     WAKE_AUDIO(

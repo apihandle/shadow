@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.shadow.agent.language.NovaLanguage
 import com.shadow.agent.live.LiveProtocol
+import com.shadow.agent.ui.chat.ChatLogic
 import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.ThemeLogic
 import kotlinx.coroutines.flow.Flow
@@ -29,11 +30,13 @@ data class ShadowPreferences(
     val appearanceMode: AppearanceMode = ThemeLogic.DEFAULT,
     /** Wake-word opt-in (v1.5.3). OFF by default; no model bundled yet. */
     val wakeWordOptIn: Boolean = false,
-    /** Wake sensitivity: 0.55-0.95, default 0.80 (v1.5.18).
-     * A value the user stored is preserved (clamped to the new
-     * slider range); a stored old default 0.72 migrates to
-     * 0.80 — see [PreferencesStore.sanitizeWakeThreshold]. */
-    val wakeThreshold: Float = 0.80f,
+    /** Wake sensitivity: 0.35-0.90, default 0.58 (v1.5.21).
+     * A stored old default (0.80 / 0.72) migrates to 0.58
+     * unless the user explicitly set it after v1.5.21; any
+     * other stored choice is preserved, clamped to the new
+     * slider range — see
+     * [PreferencesStore.sanitizeWakeThreshold]. */
+    val wakeThreshold: Float = 0.58f,
     /**
      * Biometric lock opt-in (v1.5.6): gates API-key view and Tier-2
      * confirmed actions. OFF by default; can only turn on when
@@ -85,7 +88,13 @@ data class ShadowPreferences(
      * sanitized crash reports to Admin backend. OFF by
      * default; zero PII when ON.
      */
-    val telemetryOptIn: Boolean = false
+    val telemetryOptIn: Boolean = false,
+    /**
+     * Chat-tab text/multimodal model (v1.5.21): defaults to
+     * [ChatLogic.CHAT_MODEL]; a deprecated saved id auto-
+     * migrates to it on every read (see PreferencesStore).
+     */
+    val chatModel: String = ChatLogic.CHAT_MODEL
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -109,7 +118,9 @@ class PreferencesStore(
             ),
             wakeWordOptIn = stored[KEY_WAKE_WORD_OPT_IN] ?: false,
             wakeThreshold = sanitizeWakeThreshold(
-                stored[KEY_WAKE_THRESHOLD]
+                stored[KEY_WAKE_THRESHOLD],
+                userSet = stored[KEY_WAKE_THRESHOLD_USER_SET]
+                    ?: false
             ),
             biometricLockEnabled =
                 stored[KEY_BIOMETRIC_LOCK] ?: false,
@@ -126,7 +137,13 @@ class PreferencesStore(
                 stored[KEY_PERMISSION_CHECKLIST_ACK] ?: false,
             softVoiceBoost = com.shadow.agent.invocation
                 .SoftVoiceBoost.decode(stored[KEY_SOFT_VOICE_BOOST]),
-            telemetryOptIn = stored[KEY_TELEMETRY_OPT_IN] ?: false
+            telemetryOptIn = stored[KEY_TELEMETRY_OPT_IN] ?: false,
+            // Auto-migrate on read: a deprecated/unknown saved
+            // Chat model is exposed as the new default, never
+            // as the stale id.
+            chatModel = ChatLogic.migrateChatModel(
+                stored[KEY_CHAT_MODEL]
+            )
         )
     }
 
@@ -153,6 +170,35 @@ class PreferencesStore(
         dataStore.edit { it[KEY_LIVE_MODEL] = liveModel }
     }
 
+    /**
+     * Persists the Chat model, sanitized through the same
+     * migration as reads, so a deprecated id can never be
+     * (re-)saved.
+     */
+    suspend fun setChatModel(chatModel: String) {
+        dataStore.edit {
+            it[KEY_CHAT_MODEL] =
+                ChatLogic.migrateChatModel(chatModel)
+        }
+    }
+
+    /**
+     * One-shot launch migration: rewrites a deprecated/unknown
+     * saved Chat model in DataStore to the new default. Reads
+     * already migrate (see [preferences]); this also cleans the
+     * persisted value. Safe to call on every launch.
+     */
+    suspend fun migrateDeprecatedChatModel() {
+        dataStore.edit { stored ->
+            val saved = stored[KEY_CHAT_MODEL]
+            if (saved != null &&
+                ChatLogic.migrateChatModel(saved) != saved
+            ) {
+                stored[KEY_CHAT_MODEL] = ChatLogic.CHAT_MODEL
+            }
+        }
+    }
+
     suspend fun setLastUpdateCheckAtMs(atMs: Long) {
         dataStore.edit { it[KEY_LAST_UPDATE_CHECK] = atMs }
     }
@@ -174,6 +220,9 @@ class PreferencesStore(
                 threshold.coerceIn(
                     MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD
                 )
+            // Mark explicit (v1.5.21) so a deliberate 0.80 is
+            // preserved instead of migrating as an old default.
+            it[KEY_WAKE_THRESHOLD_USER_SET] = true
         }
     }
 
@@ -256,30 +305,40 @@ class PreferencesStore(
     companion object {
         const val DEFAULT_CURSOR_THEME = "MINIMAL_WHITE"
 
-        /** Wake slider range + default (v1.5.18). Keep in sync
+        /** Wake slider range + default (v1.5.21). Keep in sync
          * with WakeWordConstants MIN/MAX/THRESHOLD. */
-        const val MIN_WAKE_THRESHOLD = 0.55f
-        const val MAX_WAKE_THRESHOLD = 0.95f
-        const val DEFAULT_WAKE_THRESHOLD = 0.80f
-        /** Pre-v1.5.18 default; a stored copy migrates up. */
-        const val LEGACY_WAKE_THRESHOLD = 0.72f
+        const val MIN_WAKE_THRESHOLD = 0.35f
+        const val MAX_WAKE_THRESHOLD = 0.90f
+        const val DEFAULT_WAKE_THRESHOLD = 0.58f
+        /** v1.5.18 default; a stored copy migrates to 0.58. */
+        const val LEGACY_WAKE_THRESHOLD = 0.80f
+        /** Pre-v1.5.18 default; also migrates to 0.58. */
+        const val LEGACY_WAKE_THRESHOLD_OLD = 0.72f
 
         /**
-         * Pure wake-threshold sanitizer: unset -> 0.80; a
-         * stored legacy default (0.72, written by the old
-         * slider default) -> 0.80 so the stricter trigger
-         * actually reaches existing installs; any other stored
-         * user choice is preserved, clamped to 0.55-0.95.
+         * Pure wake-threshold sanitizer (v1.5.21): unset ->
+         * 0.58; a stored old default (0.80 or 0.72) -> 0.58 so
+         * the more sensitive trigger reaches existing installs;
+         * any other stored choice is preserved, clamped to
+         * 0.35-0.90. [userSet] (written by setWakeThreshold
+         * since v1.5.21) makes an explicit choice
+         * distinguishable: an explicit 0.80 is then preserved.
+         * A pre-v1.5.21 explicit 0.80 is indistinguishable
+         * from the old default and migrates — the slider can
+         * set it again, after which it sticks.
          */
-        fun sanitizeWakeThreshold(stored: Float?): Float =
-            when {
-                stored == null -> DEFAULT_WAKE_THRESHOLD
-                stored == LEGACY_WAKE_THRESHOLD ->
-                    DEFAULT_WAKE_THRESHOLD
-                else -> stored.coerceIn(
-                    MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD
-                )
-            }
+        fun sanitizeWakeThreshold(
+            stored: Float?,
+            userSet: Boolean = false
+        ): Float = when {
+            stored == null -> DEFAULT_WAKE_THRESHOLD
+            !userSet && (stored == LEGACY_WAKE_THRESHOLD ||
+                stored == LEGACY_WAKE_THRESHOLD_OLD) ->
+                DEFAULT_WAKE_THRESHOLD
+            else -> stored.coerceIn(
+                MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD
+            )
+        }
 
         private val KEY_CURSOR_THEME = stringPreferencesKey("cursor_theme")
         private val KEY_SAFETY_STRICT_MODE =
@@ -288,6 +347,7 @@ class PreferencesStore(
             booleanPreferencesKey("onboarding_completed")
         private val KEY_VOICE_PRESET = stringPreferencesKey("voice_preset")
         private val KEY_LIVE_MODEL = stringPreferencesKey("live_model")
+        private val KEY_CHAT_MODEL = stringPreferencesKey("chat_model")
         private val KEY_LAST_UPDATE_CHECK =
             longPreferencesKey("last_update_check_at_ms")
         private val KEY_DISMISSED_UPDATE =
@@ -298,6 +358,8 @@ class PreferencesStore(
             booleanPreferencesKey("wake_word_opt_in")
         private val KEY_WAKE_THRESHOLD =
             floatPreferencesKey("wake_threshold")
+        private val KEY_WAKE_THRESHOLD_USER_SET =
+            booleanPreferencesKey("wake_threshold_user_set")
         private val KEY_BIOMETRIC_LOCK =
             booleanPreferencesKey("biometric_lock_enabled")
         private val KEY_NOVA_LANGUAGE =

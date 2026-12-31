@@ -145,10 +145,12 @@ class V1519SoftWakeSleepLockHealthTest {
             window, noiseFloor = 0.001, SoftVoiceBoost.SOFT
         )
         assertEquals(0.004, result.rawRms, 1e-6)
-        assertTrue(result.gain > 10.0)
+        // v1.5.21: toward RMS 0.25; SOFT max gain 31.62 caps
+        // the 62.5x desired gain, so RMS lands ~0.126.
+        assertTrue(result.gain > 30.0)
         assertTrue(
-            result.normalizedRms > 0.05 &&
-                result.normalizedRms < 0.07
+            result.normalizedRms > 0.12 &&
+                result.normalizedRms < 0.13
         )
         assertFalse(result.noiseFloorClamped)
     }
@@ -156,13 +158,14 @@ class V1519SoftWakeSleepLockHealthTest {
     @Test
     fun `agc gain is clamped by loud noise floor`() {
         // Speech 0.016 over a fan floor 0.008: desired gain
-        // 3.75x would put the bed at 0.03; ceiling caps 2.5x.
+        // toward 0.25 is 15.6x; the 0.04 noise ceiling caps
+        // gain at 5x so the bed stays background.
         val (gain, clamped) = SoftVoiceAgc.gainFor(
             rawRms = 0.016, peak = 0.05, noiseFloor = 0.008,
             preset = SoftVoiceBoost.EXTRA_SOFT
         )
         assertTrue(clamped)
-        assertEquals(2.5, gain, 1e-9)
+        assertEquals(5.0, gain, 1e-9)
         assertTrue(gain * 0.008 <= SoftVoiceAgc.NOISE_CEILING_RMS)
     }
 
@@ -184,11 +187,11 @@ class V1519SoftWakeSleepLockHealthTest {
     @Test
     fun `agc scales loud speech down and respects peak`() {
         val loud = SoftVoiceAgc.normalize(
-            FloatArray(24000) { 0.12f },
+            FloatArray(24000) { 0.50f },
             noiseFloor = 0.001, SoftVoiceBoost.SOFT
         )
         assertTrue(loud.gain < 1.0)
-        assertTrue(loud.normalizedRms in 0.055..0.065)
+        assertTrue(loud.normalizedRms in 0.24..0.26)
         // High peak caps gain below the preset max.
         val (gain, _) = SoftVoiceAgc.gainFor(
             rawRms = 0.004, peak = 0.5, noiseFloor = 0.001,
@@ -207,9 +210,11 @@ class V1519SoftWakeSleepLockHealthTest {
         repeat(3) { state = soft.feed(0.004) }
         assertTrue(state.open)
 
-        val legacy = EnergyGate() // 0.008 floor
+        // OFF preset floor 0.0035 still rejects 0.003 speech
+        // that the SOFT floor (0.0020) accepts.
+        val legacy = EnergyGate()
         repeat(100) { legacy.feed(0.0005) }
-        repeat(4) { state = legacy.feed(0.004) }
+        repeat(4) { state = legacy.feed(0.003) }
         assertFalse(state.open)
     }
 

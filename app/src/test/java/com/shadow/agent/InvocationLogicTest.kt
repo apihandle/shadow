@@ -71,11 +71,13 @@ class InvocationLogicTest {
         charging: Boolean = false,
         saver: Boolean = false,
         call: Boolean = false,
-        screen: Boolean = true
+        screen: Boolean = true,
+        fgs: Boolean = false
     ) = WakeEnvironment(
         userOptIn = optIn, modelBundled = model,
         batteryPercent = battery, charging = charging,
-        batterySaverOn = saver, inCall = call, screenOn = screen
+        batterySaverOn = saver, inCall = call, screenOn = screen,
+        foregroundServiceEnabled = fgs
     )
 
     @Test
@@ -124,6 +126,21 @@ class InvocationLogicTest {
             WakeDecision.READY,
             InvocationLogic.wakeDecision(
                 env(screen = false, charging = true)
+            )
+        )
+        // v1.5.21: screen off/locked + microphone FGS keeps
+        // listening without charging.
+        assertEquals(
+            WakeDecision.READY,
+            InvocationLogic.wakeDecision(
+                env(screen = false, fgs = true)
+            )
+        )
+        // FGS does not override the battery guard.
+        assertEquals(
+            WakeDecision.LOW_BATTERY,
+            InvocationLogic.wakeDecision(
+                env(screen = false, fgs = true, battery = 10)
             )
         )
         assertEquals(

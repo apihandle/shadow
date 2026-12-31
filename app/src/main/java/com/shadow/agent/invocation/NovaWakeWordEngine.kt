@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import androidx.core.content.ContextCompat
 import org.tensorflow.lite.Interpreter
@@ -31,18 +30,20 @@ import android.util.Log
 /**
  * "Hey Nova" on-device wake-word engine.
  *
- * Signal flow (Wake Word v2, v1.5.18): AudioRecord 16 kHz mono
- * PCM16 (hardware AcousticEchoCanceler attached to the record
- * session when the OEM offers it) -> 100 ms frames (1,600-sample
- * step) -> 4-frame energy gate with a smoothly adapting noise
+ * Signal flow (Wake Word v2, v1.5.21): AudioRecord 16 kHz mono
+ * PCM16 from VOICE_RECOGNITION first (MIC fallback on init
+ * failure or sustained zero-RMS frames; hardware
+ * AcousticEchoCanceler attached to the record session when the
+ * OEM offers it) -> 100 ms frames (1,600-sample
+ * step) -> 3-frame energy gate with a smoothly adapting noise
  * floor (short spikes are flushed and never reach inference;
  * constant fan/TV is learned as floor and cannot hold the gate
  * open) -> 1.5 s sliding window (24,000 samples, RAM-only ring
  * buffer) -> 40-bin log-mel spectrogram (frame 640, hop 320,
  * FFT 1024, Hann window) -> DS-CNN .tflite classifier
- * (0 = background, 1 = hey_nova) -> 2 consecutive hits
- * >= threshold (default 0.80; NO single-hit trigger at any
- * confidence), plus 3.5 s cooldown -> [onWake] with the
+ * (0 = background, 1 = hey_nova) -> 1 strong hit
+ * >= threshold + 0.10 OR 2 consecutive hits >= threshold
+ * (default 0.58), plus 3.5 s cooldown -> [onWake] with the
  * trailing <= 3 s of
  * RAM-only PCM (see [PcmRingBuffer]) so a one-breath command
  * ("Hey Nova, kal alarm lagao") spoken during detection lag is
@@ -82,15 +83,17 @@ object WakeWordConstants {
     const val MEL_LOWER_HZ = 80.0
     const val MEL_UPPER_HZ = 7600.0
     const val LOG_EPSILON = 1e-6
-    /** Default sensitivity (v1.5.18: was 0.72). */
-    const val THRESHOLD = 0.80f
+    /** Default sensitivity (v1.5.21: was 0.80 in v1.5.18). */
+    const val THRESHOLD = 0.58f
+    /** A single hit this far above threshold triggers at once. */
+    const val STRONG_HIT_MARGIN = 0.10f
     /** Consecutive above-gate frames before any inference. */
-    const val ENERGY_GATE_FRAMES = 4
+    const val ENERGY_GATE_FRAMES = 3
     /** Below-gate frames tolerated before an open gate closes. */
     const val ENERGY_GATE_HANGOVER_FRAMES = 8
     /** 3 s of 16 kHz PCM16 kept in RAM for the wake handoff. */
     const val PCM_RING_SAMPLES = 3 * SAMPLE_RATE
-    /** Always at least 2: a single hit never triggers. */
+    /** Non-strong hits needed in a row (strong hit: 1). */
     const val CONSECUTIVE_HITS = 2
     /** Post-trigger cooldown (v1.5.18: was 2.5 s). */
     const val COOLDOWN_MS = 3500L
@@ -98,34 +101,55 @@ object WakeWordConstants {
      * Hard-pause tail after Nova stops speaking, so the echo /
      * reverb of her own voice cannot re-trigger the wake word.
      */
-    const val ECHO_COOLDOWN_MS = 1200L
-    const val RMS_GATE_THRESHOLD = 0.008
-    /** Settings slider range (v1.5.18: was 0.50-0.95). */
-    const val MIN_THRESHOLD = 0.55f
-    const val MAX_THRESHOLD = 0.95f
+    const val ECHO_COOLDOWN_MS = 800L
+    /** Absolute energy-gate floor (v1.5.21: was 0.008). The
+     * Soft Voice presets lower it further; the adaptive noise
+     * floor still applies on top. */
+    const val RMS_GATE_THRESHOLD = 0.0035
+    /** Settings slider range (v1.5.21: was 0.55-0.95). */
+    const val MIN_THRESHOLD = 0.35f
+    const val MAX_THRESHOLD = 0.90f
     fun clampThreshold(v: Float): Float =
         v.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
 
     /**
      * Phone-mic gain varies far more than the +/-6 dB the model
      * was augmented with, and log-mel has no level invariance:
-     * a quiet mic shifts every mel bin down and scores collapse
-     * (parity sweep: -18 dB raw max 0.97 but only 4 windows
-     * >= 0.85; normalized: 83 windows >= 0.85, negative max
-     * 0.41). Normalize each window toward the training RMS
-     * before inference, capping boost at +18 dB so silence /
-     * room noise is not amplified into speech.
+     * a quiet mic shifts every mel bin down and scores collapse.
+     * v1.5.21 peak/RMS AGC: normalize each analysis window
+     * toward RMS ~0.25 before mel/TFLite, peak-capped at 0.98
+     * and silence-floor clamped in [SoftVoiceAgc] (the live
+     * path) so silence / room noise is not amplified into
+     * speech. PARITY RISK: the previous target was the training
+     * RMS 0.06; 0.25 is +12.4 dB above it, which shifts every
+     * log-mel bin up by ~2.86. The mel math itself is unchanged
+     * (training parity), but scores at the new level MUST be
+     * re-verified on-device (Settings test meter / instrumented
+     * positive) — if they collapse, this one constant is the
+     * revert knob.
      */
-    const val NORMALIZE_TARGET_RMS = 0.06
-    const val NORMALIZE_MAX_GAIN = 7.94 // +18 dB
+    const val NORMALIZE_TARGET_RMS = 0.25
+    const val NORMALIZE_MAX_GAIN = 31.62 // +30 dB
+    /** Window RMS at/below this is silence: never boosted. */
+    const val SILENCE_FLOOR_RMS = 0.0006
+    /** Peak ceiling after AGC gain (no hard clipping). */
+    const val PEAK_CEILING = 0.98
 
     fun normalizeWindow(
         window: FloatArray,
         rms: Double = RmsGate.rms(window)
     ): FloatArray {
-        if (rms <= 0.0) return window
+        if (rms <= SILENCE_FLOOR_RMS) return window
+        var peak = 0.0
+        for (sample in window) {
+            val a = kotlin.math.abs(sample.toDouble())
+            if (a > peak) peak = a
+        }
+        val peakCap = if (peak > 0.0) PEAK_CEILING / peak
+            else Double.MAX_VALUE
         val gain = minOf(
-            NORMALIZE_TARGET_RMS / rms, NORMALIZE_MAX_GAIN
+            NORMALIZE_TARGET_RMS / rms,
+            NORMALIZE_MAX_GAIN, peakCap
         )
         if (gain == 1.0) return window
         return FloatArray(window.size) {
@@ -200,25 +224,27 @@ data class WakeWordConfig(
                 melLowerHz = num("mel_lower_hz") ?: d.melLowerHz,
                 melUpperHz = num("mel_upper_hz") ?: d.melUpperHz,
                 logEpsilon = num("log_epsilon") ?: d.logEpsilon,
-                // v1.5.18 policy floor: a stale bundled config
-                // (threshold 0.72 / cooldown 2.5 s / 1 hit) must
-                // never weaken the trigger. Config may only make
-                // it stricter; the user's slider preference is
-                // applied over this by the service / test meter.
-                threshold = num("threshold")?.toFloat()
-                    ?.let { WakeWordConstants.clampThreshold(it) }
-                    ?.takeIf { it >= WakeWordConstants.THRESHOLD }
-                    ?: d.threshold,
-                consecutiveHits = num("consecutive_hits")?.toInt()
-                    ?.coerceAtLeast(
-                        WakeWordConstants.CONSECUTIVE_HITS
-                    ) ?: d.consecutiveHits,
+                // v1.5.21: the bundled config is a model asset
+                // (threshold 0.80 / gate 0.008) and is NOT edited
+                // with the wake policy. Its threshold must not
+                // silently restore the old 0.80 default, so the
+                // compiled default wins here and the user's
+                // slider preference is applied over it by the
+                // service / test meter. Hits are fixed at the
+                // 1-strong / 2-consecutive policy.
+                threshold = d.threshold,
+                consecutiveHits =
+                    WakeWordConstants.CONSECUTIVE_HITS,
                 cooldownMs = num("cooldown_seconds")
                     ?.let { (it * 1000).toLong() }
                     ?.coerceAtLeast(WakeWordConstants.COOLDOWN_MS)
                     ?: d.cooldownMs,
-                rmsGateThreshold = num("rms_gate_threshold")
-                    ?: d.rmsGateThreshold
+                // A stale higher gate floor is capped at the
+                // v1.5.21 floor; a lower config value is kept.
+                rmsGateThreshold = minOf(
+                    num("rms_gate_threshold") ?: d.rmsGateThreshold,
+                    WakeWordConstants.RMS_GATE_THRESHOLD
+                )
             )
         }
 
@@ -247,7 +273,7 @@ object RmsGate {
 }
 
 /**
- * 4-frame energy gate with an adaptive noise floor (v2).
+ * 3-frame energy gate with an adaptive noise floor (v2).
  *
  * Inference runs only while the gate is OPEN, and the gate
  * opens only after [requiredFrames] CONSECUTIVE frames whose
@@ -446,7 +472,9 @@ data class WakeLevel(
     val noiseFloor: Float,
     val gateThreshold: Float,
     /** True only on the exact triggering frame. */
-    val triggered: Boolean = false
+    val triggered: Boolean = false,
+    /** AudioRecord source in use (6=VOICE_RECOGNITION, 1=MIC). */
+    val audioSource: Int = 0
 )
 
 /**
@@ -580,11 +608,12 @@ class WakeRingBuffer(private val capacity: Int) {
 }
 
 /**
- * 2-consecutive-hits + cooldown decision, pure and testable.
- * v1.5.18: there is NO single-hit trigger — even 0.99 needs a
- * second consecutive hit >= [threshold] (default 0.80). A
- * sub-threshold score resets the run; after a trigger, hits
- * are ignored for the 3.5 s cooldown.
+ * Trigger decision, pure and testable (v1.5.21): ONE strong
+ * hit >= threshold + [WakeWordConstants.STRONG_HIT_MARGIN]
+ * triggers immediately, otherwise TWO consecutive hits
+ * >= [threshold] (default 0.58) are needed. A sub-threshold
+ * score resets the run; after a trigger, hits are ignored
+ * for the 3.5 s cooldown.
  */
 class WakeHitTracker(
     threshold: Float = WakeWordConstants.THRESHOLD,
@@ -596,21 +625,34 @@ class WakeHitTracker(
         set(value) {
             field = WakeWordConstants.clampThreshold(value)
         }
-    /** Never below 2, whatever a stale config asked for. */
-    private val requiredHits: Int = requiredHits.coerceAtLeast(
+    /** Fixed policy: 2 consecutive non-strong hits. A stale
+     * config asking for 1 or 3+ hits does not change it; the
+     * only single-hit path is the strong-hit margin. */
+    @Suppress("UNUSED_PARAMETER")
+    private val requiredHits: Int =
         WakeWordConstants.CONSECUTIVE_HITS
-    )
+
+    /** Single-hit trigger level for the current threshold. */
+    val strongThreshold: Float
+        get() = minOf(
+            1f, threshold + WakeWordConstants.STRONG_HIT_MARGIN
+        )
     private var run = 0
     private var cooldownUntilMs = Long.MIN_VALUE
 
     /** Current consecutive-hit run (trigger badge/diagnostics). */
     val consecutiveRun: Int get() = run
 
-    /** Returns true exactly on the triggering (2nd+) hit. */
+    /** True on a strong hit, or on the 2nd consecutive hit. */
     fun feed(confidence: Float, nowMs: Long): Boolean {
         if (nowMs < cooldownUntilMs) {
             run = 0
             return false
+        }
+        if (confidence >= strongThreshold) {
+            run = 0
+            cooldownUntilMs = nowMs + cooldownMs
+            return true
         }
         if (confidence >= threshold) {
             run++
@@ -640,7 +682,7 @@ class WakeHitTracker(
  * Hard-pause decision (v1.5.18), pure and unit-tested. The
  * wake engine must not listen — and must never trigger — while
  * a Gemini Live session is active, while Nova herself is
- * speaking (Live playback or offline TTS), during the 1200 ms
+ * speaking (Live playback or offline TTS), during the 800 ms
  * echo tail after she stops, or while an external overlay
  * (confirmation sheet / cursor / Stop pill) is visible. The
  * service hard-stops the engine (mic released) on any reason
@@ -703,6 +745,130 @@ object WakeAecLogic {
         audioSessionId: Int
     ): Boolean = userEnabled && echoCancelerAvailable &&
         audioSessionId > 0
+}
+
+/**
+ * AudioRecord source policy (v1.5.21), pure and unit-tested.
+ * VOICE_RECOGNITION first (OEM tuning for speech pickup at
+ * 16 kHz mono PCM16), MIC as fallback when VOICE_RECOGNITION
+ * fails to initialise OR delivers sustained zero-RMS frames
+ * (a known OEM failure: record starts, reads return silence).
+ * Literal zero only: a merely quiet room (non-zero RMS) never
+ * forces a switch, so the primary source is not abandoned
+ * just because nobody is speaking.
+ */
+object WakeAudioSourceLogic {
+    /** MediaRecorder.AudioSource.VOICE_RECOGNITION. */
+    const val SOURCE_VOICE_RECOGNITION = 6
+    /** MediaRecorder.AudioSource.MIC. */
+    const val SOURCE_MIC = 1
+    /** Try order for init-failure fallback. */
+    val ORDERED_SOURCES: List<Int> =
+        listOf(SOURCE_VOICE_RECOGNITION, SOURCE_MIC)
+    /** 15 x 100 ms of exact silence = dead source. */
+    const val ZERO_RMS_FRAMES_TO_FALLBACK = 15
+    /** At/below this frame RMS the frame counts as zero. */
+    const val ZERO_RMS_EPSILON = 1e-6
+
+    fun sourceName(source: Int): String = when (source) {
+        SOURCE_VOICE_RECOGNITION -> "VOICE_RECOGNITION"
+        SOURCE_MIC -> "MIC"
+        else -> "source-$source"
+    }
+}
+
+/** Stateful zero-RMS detector for the source fallback. */
+class SilentSourceDetector(
+    private val requiredZeroFrames: Int =
+        WakeAudioSourceLogic.ZERO_RMS_FRAMES_TO_FALLBACK
+) {
+    private var zeroRun = 0
+    val consecutiveZeroFrames: Int get() = zeroRun
+
+    /**
+     * Feed one frame RMS. True exactly once the primary
+     * source has been exactly silent for [requiredZeroFrames]
+     * consecutive frames and no fallback has happened yet.
+     */
+    fun feed(
+        frameRms: Double,
+        currentSource: Int,
+        alreadyFellBack: Boolean
+    ): Boolean {
+        if (alreadyFellBack ||
+            currentSource !=
+                WakeAudioSourceLogic.SOURCE_VOICE_RECOGNITION
+        ) {
+            zeroRun = 0
+            return false
+        }
+        zeroRun = if (
+            frameRms <= WakeAudioSourceLogic.ZERO_RMS_EPSILON
+        ) zeroRun + 1 else 0
+        return zeroRun >= requiredZeroFrames
+    }
+
+    fun reset() { zeroRun = 0 }
+}
+
+/**
+ * Wake dispatch decision (v1.5.21), pure and unit-tested.
+ * MainActivity foreground (screen on, unlocked): start the
+ * Live session in Home, NO external overlay. Background /
+ * other app: compact Mini Orb overlay. Screen off or locked:
+ * compact overlay plus a brief ACQUIRE_CAUSES_WAKEUP lock
+ * (service side, 2 s on match only) so the sheet can show.
+ */
+object WakeDispatchLogic {
+    enum class Route { HOME_LIVE, COMPACT_OVERLAY }
+
+    data class Decision(
+        val route: Route,
+        val showExternalOverlay: Boolean,
+        val startLiveInHome: Boolean,
+        /** Screen off/locked: wake the display on match. */
+        val acquireWakeLock: Boolean
+    )
+
+    fun decide(
+        mainActivityForeground: Boolean,
+        screenOn: Boolean,
+        deviceLocked: Boolean
+    ): Decision =
+        if (mainActivityForeground && screenOn && !deviceLocked) {
+            Decision(
+                route = Route.HOME_LIVE,
+                showExternalOverlay = false,
+                startLiveInHome = true,
+                acquireWakeLock = false
+            )
+        } else {
+            Decision(
+                route = Route.COMPACT_OVERLAY,
+                showExternalOverlay = true,
+                startLiveInHome = false,
+                acquireWakeLock = !screenOn || deviceLocked
+            )
+        }
+}
+
+/**
+ * Process-wide "wake heard while Nova is foreground" signal:
+ * MainActivity collects it and routes to Home (the service
+ * starts the Live session itself). No replay: a stale wake
+ * must never yank the user Home on a later recomposition.
+ */
+object WakeDispatch {
+    private val _homeLiveRequests =
+        kotlinx.coroutines.flow.MutableSharedFlow<Long>(
+            replay = 0, extraBufferCapacity = 1
+        )
+    val homeLiveRequests:
+        kotlinx.coroutines.flow.SharedFlow<Long> =
+        _homeLiveRequests
+    fun requestHomeLive(nowMs: Long = System.currentTimeMillis()) {
+        _homeLiveRequests.tryEmit(nowMs)
+    }
 }
 
 /**
@@ -854,6 +1020,8 @@ object WakeWordRuntime {
         val normalizedEnergy: Float = 0f,
         /** Soft Voice Boost preset in effect (v1.5.19). */
         val softVoiceBoost: SoftVoiceBoost = SoftVoiceBoost.DEFAULT,
+        /** AudioRecord source in use (v1.5.21 meter/status). */
+        val audioSource: Int = 0,
         /** System.currentTimeMillis of last wake (orb pulse). */
         val wakePulseAtMs: Long = 0L
     )
@@ -967,6 +1135,10 @@ class NovaWakeWordEngine(
 
     private var interpreter: Interpreter? = null
     private var audioRecord: AudioRecord? = null
+    /** Source of the live AudioRecord (v1.5.21 fallback). */
+    @Volatile var currentAudioSource: Int =
+        WakeAudioSourceLogic.SOURCE_VOICE_RECOGNITION
+        private set
     private var echoCanceler: AcousticEchoCanceler? = null
     private var worker: Thread? = null
     private val extractor = LogMelExtractor(config)
@@ -1112,6 +1284,10 @@ class NovaWakeWordEngine(
     }
 
     private fun captureLoop(record: AudioRecord, model: Interpreter) {
+        var currentRecord = record
+        val silentDetector = SilentSourceDetector()
+        var fellBackToMic = currentAudioSource ==
+            WakeAudioSourceLogic.SOURCE_MIC
         val ring = WakeRingBuffer(config.windowSamples)
         val pcmRing = PcmRingBuffer()
         val gate = EnergyGate(
@@ -1142,7 +1318,8 @@ class NovaWakeWordEngine(
                     gateRequiredFrames = state.requiredFrames,
                     noiseFloor = state.noiseFloor.toFloat(),
                     gateThreshold = state.gateThreshold.toFloat(),
-                    triggered = triggered
+                    triggered = triggered,
+                    audioSource = currentAudioSource
                 )
             )
         }
@@ -1150,7 +1327,7 @@ class NovaWakeWordEngine(
             while (isRunning) {
                 var filled = 0
                 while (filled < step.size && isRunning) {
-                    val read = record.read(
+                    val read = currentRecord.read(
                         step, filled, step.size - filled
                     )
                     if (read < 0) {
@@ -1163,6 +1340,12 @@ class NovaWakeWordEngine(
                     filled += read
                 }
                 if (!isRunning || filled == 0) break
+                for (i in 0 until filled) {
+                    stepFloat[i] = step[i] / 32768f
+                }
+                val frame = if (filled == step.size) stepFloat
+                    else stepFloat.copyOf(filled)
+                val frameRms = RmsGate.rms(frame)
                 // Hard-pause race guard (v1.5.18): live session /
                 // Nova speaking / echo tail / overlay visible.
                 // No inference, no trigger, and the rings are
@@ -1177,18 +1360,54 @@ class NovaWakeWordEngine(
                     gate.closeGate()
                     ring.reset()
                     pcmRing.clear()
-                    for (i in 0 until filled) {
-                        stepFloat[i] = step[i] / 32768f
-                    }
-                    val pausedFrame =
-                        if (filled == step.size) stepFloat
-                        else stepFloat.copyOf(filled)
                     report(
-                        RmsGate.rms(pausedFrame).toFloat(), 0f,
+                        frameRms.toFloat(), 0f,
                         EnergyGate.State(
                             open = false, framesAbove = 0,
                             requiredFrames = gate.requiredFrames,
-                            rms = RmsGate.rms(pausedFrame),
+                            rms = frameRms,
+                            noiseFloor = gate.noiseFloor,
+                            gateThreshold = gate.gateThreshold()
+                        )
+                    )
+                    continue
+                }
+                // VOICE_RECOGNITION dead-source fallback
+                // (v1.5.21): sustained exact zero RMS means the
+                // OEM source is delivering silence; switch the
+                // live record to MIC once and keep listening.
+                if (silentDetector.feed(
+                        frameRms, currentAudioSource, fellBackToMic
+                    )
+                ) {
+                    Log.w(TAG, "VOICE_RECOGNITION zero RMS for " +
+                        "${WakeAudioSourceLogic" +
+                        ".ZERO_RMS_FRAMES_TO_FALLBACK} frames; " +
+                        "falling back to MIC")
+                    val replacement = switchToMicFallback(
+                        currentRecord
+                    )
+                    if (replacement == null) {
+                        if (!isRunning) break
+                        throw IllegalStateException(
+                            "VOICE_RECOGNITION silent and MIC " +
+                                "fallback failed: " +
+                                (lastFailureDetail ?: "unknown")
+                        )
+                    }
+                    currentRecord = replacement
+                    fellBackToMic = true
+                    silentDetector.reset()
+                    hitTracker.resetRun()
+                    gate.reset()
+                    ring.reset()
+                    pcmRing.clear()
+                    report(
+                        0f, 0f,
+                        EnergyGate.State(
+                            open = false, framesAbove = 0,
+                            requiredFrames = gate.requiredFrames,
+                            rms = 0.0,
                             noiseFloor = gate.noiseFloor,
                             gateThreshold = gate.gateThreshold()
                         )
@@ -1199,13 +1418,7 @@ class NovaWakeWordEngine(
                 // written for every frame, gate open or not, so
                 // a one-breath command is never clipped.
                 pcmRing.write(step, filled)
-                for (i in 0 until filled) {
-                    stepFloat[i] = step[i] / 32768f
-                }
-                val frame = if (filled == step.size) stepFloat
-                    else stepFloat.copyOf(filled)
                 ring.write(frame)
-                val frameRms = RmsGate.rms(frame)
                 // Preset may change live from Settings.
                 gate.minGateRms = minOf(
                     config.rmsGateThreshold,
@@ -1223,10 +1436,10 @@ class NovaWakeWordEngine(
                     continue
                 }
                 val window = ring.snapshot()
-                // Soft-voice AGC pre-extractor (v1.5.19):
-                // noise-floor-clamped gain toward the training
-                // RMS, so a soft "Hey Nova" reaches the model
-                // at the level it was trained on.
+                // Peak/RMS AGC pre-extractor (v1.5.21):
+                // silence-floor-clamped gain toward RMS ~0.25
+                // before mel/TFLite (parity risk noted on
+                // WakeWordConstants.NORMALIZE_TARGET_RMS).
                 val agc = SoftVoiceAgc.normalize(
                     window, gate.noiseFloor, softVoiceBoost
                 )
@@ -1375,43 +1588,91 @@ class NovaWakeWordEngine(
         }.getOrNull()
     }
 
+    /**
+     * Replace a silent VOICE_RECOGNITION record with MIC
+     * (v1.5.21). Synchronized with [stop]: if stop won the
+     * race, nothing is touched and null is returned with
+     * isRunning false. On MIC init/start failure the old
+     * record is already released and null is returned with
+     * isRunning true — the caller surfaces the failure.
+     */
+    private fun switchToMicFallback(
+        old: AudioRecord
+    ): AudioRecord? = synchronized(this) {
+        if (!isRunning) return null
+        releaseEchoCanceler()
+        runCatching { old.stop() }
+        runCatching { old.release() }
+        audioRecord = null
+        val replacement = createRecordForSource(
+            WakeAudioSourceLogic.SOURCE_MIC
+        ) ?: return null
+        val started = runCatching {
+            replacement.startRecording()
+            replacement.recordingState ==
+                AudioRecord.RECORDSTATE_RECORDING
+        }.onFailure {
+            lastFailureDetail = it.message ?: it.javaClass.simpleName
+        }.getOrDefault(false)
+        if (!started) {
+            if (lastFailureDetail == null) {
+                lastFailureDetail =
+                    "MIC fallback recordingState != RECORDING"
+            }
+            runCatching { replacement.release() }
+            return null
+        }
+        audioRecord = replacement
+        currentAudioSource = WakeAudioSourceLogic.SOURCE_MIC
+        attachEchoCanceler(replacement)
+        Log.i(TAG, "wake mic source now MIC (fallback)")
+        replacement
+    }
+
     @SuppressLint("MissingPermission")
     private fun createRecord(): AudioRecord? {
+        // VOICE_RECOGNITION first (v1.5.21), MIC on init
+        // failure; sustained zero RMS after start switches
+        // live in captureLoop. 16 kHz mono PCM16 either way.
+        for (source in WakeAudioSourceLogic.ORDERED_SOURCES) {
+            val record = createRecordForSource(source)
+                ?: continue
+            currentAudioSource = source
+            return record
+        }
+        return null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createRecordForSource(
+        source: Int
+    ): AudioRecord? {
         val minBuffer = AudioRecord.getMinBufferSize(
             config.sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuffer <= 0) return null
-        // MIC first: VOICE_RECOGNITION DSP (AGC / noise
-        // suppression / echo cancelling on many OEMs) alters
-        // level and spectrum vs the raw training recording.
-        // VOICE_RECOGNITION stays as the init-failure fallback.
-        for (source in intArrayOf(
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_RECOGNITION
-        )) {
-            val record = runCatching {
-                AudioRecord(
-                    source,
-                    config.sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuffer, config.stepSamples * 2 * 4)
-                )
-            }.onFailure {
-                lastFailureDetail =
-                    it.message ?: it.javaClass.simpleName
-                Log.w(TAG, "AudioRecord source $source failed", it)
-            }.getOrNull() ?: continue
-            if (record.state == AudioRecord.STATE_INITIALIZED) {
-                return record
-            }
+        val record = runCatching {
+            AudioRecord(
+                source,
+                config.sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuffer, config.stepSamples * 2 * 4)
+            )
+        }.onFailure {
             lastFailureDetail =
-                "AudioRecord state=${record.state} source=$source"
-            Log.w(TAG, lastFailureDetail!!)
-            runCatching { record.release() }
+                it.message ?: it.javaClass.simpleName
+            Log.w(TAG, "AudioRecord source $source failed", it)
+        }.getOrNull() ?: return null
+        if (record.state == AudioRecord.STATE_INITIALIZED) {
+            return record
         }
+        lastFailureDetail =
+            "AudioRecord state=${record.state} source=$source"
+        Log.w(TAG, lastFailureDetail!!)
+        runCatching { record.release() }
         return null
     }
 

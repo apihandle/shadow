@@ -1,6 +1,7 @@
 package com.shadow.agent.invocation
 
 import android.app.Notification
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -55,10 +56,19 @@ import kotlinx.coroutines.launch
  * CONNECTED, via GeminiLiveClient.connectionState), Nova is
  * speaking (AudioEngine.isSpeaking for Live playback OR
  * NovaOfflineTtsEngine.isSpeaking for offline TTS — existing
- * flows, read-only here), for 1200 ms after she stops (echo
- * cooldown), or while an external overlay is visible
+ * flows, read-only here), for 800 ms after she stops (echo
+ * cooldown, v1.5.21), or while an external overlay is visible
  * ([OverlayVisibility.visible]). Collectors resume listening
- * automatically when every pause reason clears.
+ * automatically when every pause reason clears — including
+ * session end and sleep-command re-arm.
+ *
+ * Dispatch (v1.5.21, [WakeDispatchLogic]): MainActivity
+ * foreground -> Live session in Home, no external overlay;
+ * background/other app -> compact Mini Orb overlay. Screen
+ * off/locked keeps listening while this microphone FGS runs;
+ * on a match only, a 2 s ACQUIRE_CAUSES_WAKEUP lock turns the
+ * display on for the overlay. Battery/saver/call guards still
+ * pause listening in every state.
  */
 class NovaWakeWordService : Service() {
 
@@ -205,7 +215,7 @@ class NovaWakeWordService : Service() {
     /**
      * Speaking edge handling: start = hard-pause now; end =
      * stamp the echo cooldown and schedule the resume check
-     * 1200 ms later (token-guarded against newer speech).
+     * 800 ms later (token-guarded against newer speech).
      */
     private fun onSpeakingChanged(wasSpeaking: Boolean) {
         val nowSpeaking = isSpeaking()
@@ -285,7 +295,7 @@ class NovaWakeWordService : Service() {
             return
         }
         // Hard-pause (v1.5.18): live session / Nova speaking /
-        // 1200 ms echo tail / overlay visible. Engine stopped
+        // 800 ms echo tail / overlay visible. Engine stopped
         // = mic released, so her own voice cannot re-trigger
         // wake and the mic never contends with Live. The
         // collectors above call refreshEngine() again the
@@ -333,6 +343,8 @@ class NovaWakeWordService : Service() {
                 val now = System.currentTimeMillis()
                 val throttled = !level.triggered &&
                     level.gateOpen == lastGateOpen &&
+                    level.confidence <=
+                        WakeWordRuntime.status.value.peakConfidence &&
                     now - lastLevelPublishMs < 250L
                 if (!throttled) {
                     lastLevelPublishMs = now
@@ -350,6 +362,7 @@ class NovaWakeWordService : Service() {
                             normalizedEnergy =
                                 level.normalizedEnergy,
                             softVoiceBoost = softVoiceBoost,
+                            audioSource = level.audioSource,
                             peakConfidence = maxOf(
                                 it.peakConfidence,
                                 level.confidence
@@ -448,20 +461,45 @@ class NovaWakeWordService : Service() {
             Log.i(TAG, "queued ${bytes.size} wake PCM bytes")
         }
         // Engine already stopped itself (mic handoff to Live).
-        // v1.5.18: never pop the external orb sheet over Nova
-        // itself; in-app wake connects the session directly.
-        if (OverlayVisibility.mainActivityForeground.value) {
+        // Dispatch (v1.5.21): foreground Nova -> Home + Live,
+        // NO external overlay over herself; background/other
+        // app (incl. screen off/locked) -> compact Mini Orb.
+        val power = getSystemService(PowerManager::class.java)
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        val decision = WakeDispatchLogic.decide(
+            mainActivityForeground =
+                OverlayVisibility.mainActivityForeground.value,
+            screenOn = power?.isInteractive == true,
+            deviceLocked = keyguard?.isKeyguardLocked == true
+        )
+        Log.i(TAG, "wake dispatch=$decision")
+        if (decision.acquireWakeLock) {
+            acquireWakeScreenLock()
+        }
+        if (decision.startLiveInHome) {
+            // MainActivity routes to Home; session starts here.
+            WakeDispatch.requestHomeLive()
             if (container.apiKeyStore.hasApiKey()) {
                 container.connectLive()
             }
         } else {
-        val intent = Intent(this, NovaAssistActivity::class.java)
-            .addFlags(
+            // Start the session from the service too, so it
+            // still connects if the OS blocks the background
+            // activity launch; the orb then only adds the mic
+            // (connect is a no-op while connecting/connected).
+            if (container.apiKeyStore.hasApiKey()) {
+                container.connectLive()
+            }
+            val intent = Intent(
+                this, NovaAssistActivity::class.java
+            ).addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
-            )
-            .putExtra(EXTRA_WAKE, true)
-        runCatching { startActivity(intent) }
+            ).putExtra(EXTRA_WAKE, true)
+            runCatching { startActivity(intent) }
+                .onFailure {
+                    Log.w(TAG, "compact overlay launch failed", it)
+                }
         }
         // Re-arm listening after the orb session; prefs/thermal
         // collectors also refresh, this covers the common path.
@@ -474,6 +512,27 @@ class NovaWakeWordService : Service() {
             optedIn = stillIn
             refreshEngine()
         }
+    }
+
+    /**
+     * Screen-off/locked match only (v1.5.21): brief
+     * ACQUIRE_CAUSES_WAKEUP lock so the display turns on for
+     * the compact overlay. Timeout-capped at 2 s; never held
+     * while merely listening. WAKE_LOCK is in the manifest.
+     */
+    @Suppress("DEPRECATION")
+    private fun acquireWakeScreenLock() {
+        runCatching {
+            val power = getSystemService(PowerManager::class.java)
+                ?: return
+            val lock = power.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "Nova:WakeWordMatch"
+            )
+            lock.setReferenceCounted(false)
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+        }.onFailure { Log.w(TAG, "wake lock failed", it) }
     }
 
     /** Short local chime, no permission, self-releasing. */
@@ -515,7 +574,12 @@ class NovaWakeWordService : Service() {
             batterySaverOn = power?.isPowerSaveMode == true,
             inCall = audio?.mode == AudioManager.MODE_IN_CALL ||
                 audio?.mode == AudioManager.MODE_IN_COMMUNICATION,
-            screenOn = power?.isInteractive == true
+            screenOn = power?.isInteractive == true,
+            // This service IS the microphone FGS (v1.5.21):
+            // screen off/locked keeps listening while it runs.
+            // startForegroundCompat failure stops the service
+            // before any engine start, so this is never a lie.
+            foregroundServiceEnabled = true
         )
     }
 
@@ -596,7 +660,12 @@ class NovaWakeWordService : Service() {
         private const val ACTION_STOP = "com.shadow.agent.action.WAKE_STOP"
         private const val CHANNEL_ID = "nova_wake_word"
         private const val NOTIFICATION_ID = 1513
-        private const val REARM_DELAY_MS = 60_000L
+        /** Fallback re-arm if no session/overlay ever engaged;
+         * collectors re-arm sooner on session end / overlay
+         * dismiss / speech end. Pause guards still apply. */
+        private const val REARM_DELAY_MS = 5_000L
+        /** Wake-display lock on a screen-off match: 2 s max. */
+        private const val WAKE_LOCK_TIMEOUT_MS = 2_000L
 
         /**
          * Start only from a foreground context (toggle / app

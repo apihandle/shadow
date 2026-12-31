@@ -37,16 +37,13 @@ class V1519NavChatSettingsTest {
     }
 
     @Test
-    fun `quick input only on Home without Tools overlay`() {
-        assertTrue(NovaNavLogic.showHomeInput(NovaTab.HOME, false))
-        assertFalse(NovaNavLogic.showHomeInput(NovaTab.HOME, true))
-        assertFalse(NovaNavLogic.showHomeInput(NovaTab.CHAT, false))
-        assertFalse(NovaNavLogic.showHomeInput(NovaTab.CAMERA, false))
-        assertFalse(NovaNavLogic.showHomeInput(NovaTab.BRAIN, false))
-        NovaTab.entries.forEach { tab ->
-            assertFalse(NovaNavLogic.toolsOpenAfterSelect(tab))
-            assertTrue(NovaNavLogic.micVisible(tab))
-        }
+    fun `centre mic hidden on Chat flat bar only`() {
+        // v1.5.21: no Home quick input / Tools overlay state;
+        // centre Mic FAB shows everywhere except Chat.
+        assertTrue(NovaNavLogic.micVisible(NovaTab.HOME))
+        assertTrue(NovaNavLogic.micVisible(NovaTab.CAMERA))
+        assertTrue(NovaNavLogic.micVisible(NovaTab.BRAIN))
+        assertFalse(NovaNavLogic.micVisible(NovaTab.CHAT))
     }
 
     // ---- Camera frame config ----
@@ -261,7 +258,8 @@ class V1519NavChatSettingsTest {
             "Voice Preset", "Permissions", "Voice & Launch",
             "SafetyGate", "App Updates", "Focus Insights",
             "Study Focus DND", "Data & Backup",
-            "Language & Voice", "Diagnostics", "Cursor Style"
+            "Language & Voice", "Diagnostics", "Cursor Style",
+            "Live Vision Frame Rate"
         )
         existing.forEach { section ->
             val owners = SettingsCategory.entries.filter {
