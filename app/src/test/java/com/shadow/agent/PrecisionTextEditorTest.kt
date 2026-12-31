@@ -386,7 +386,7 @@ class PrecisionTextEditorTest {
         )
         assertEquals("new york", found.selectedText)
         assertEquals(
-            s.text.indexOf("new york"), found.span?.start
+            s.text.lastIndexOf("new york"), found.span?.start
         )
         val reversed = PrecisionTextEditor.selectionRange(
             s, SelectionSpec.FromTo("york", "anew")

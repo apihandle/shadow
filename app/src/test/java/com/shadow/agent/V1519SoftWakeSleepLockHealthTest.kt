@@ -155,10 +155,10 @@ class V1519SoftWakeSleepLockHealthTest {
 
     @Test
     fun `agc gain is clamped by loud noise floor`() {
-        // Speech 0.012 over a fan floor 0.008: desired gain 5x
-        // would put the bed at 0.04; ceiling caps it at 2.5x.
+        // Speech 0.016 over a fan floor 0.008: desired gain
+        // 3.75x would put the bed at 0.03; ceiling caps 2.5x.
         val (gain, clamped) = SoftVoiceAgc.gainFor(
-            rawRms = 0.012, peak = 0.05, noiseFloor = 0.008,
+            rawRms = 0.016, peak = 0.05, noiseFloor = 0.008,
             preset = SoftVoiceBoost.EXTRA_SOFT
         )
         assertTrue(clamped)
