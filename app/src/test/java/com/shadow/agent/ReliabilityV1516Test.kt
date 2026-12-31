@@ -470,7 +470,7 @@ class ReliabilityV1516Test {
     }
 
     @Test
-    fun `type hard block otp screens but not ordinary search`() {
+    fun `type hard block otp and payment apps but not ordinary search`() {
         assertNotNull(
             gate.typeBlockReason(
                 "com.example.app", "OTP",
@@ -491,15 +491,17 @@ class ReliabilityV1516Test {
                 targetIsPassword = true
             )
         )
-        // Ordinary typing (even a payment app's search box) is
-        // not hard-blocked; the payment itself still confirms.
-        assertNull(
+        // v1.5.22 payment hard stop: even a payment app's
+        // search box is hard-blocked — Nova never types inside
+        // banking/UPI/payment apps at all.
+        assertNotNull(
             gate.typeBlockReason(
                 "net.one97.paytm", "Search",
                 targetIsPassword = false,
                 screenText = "Search contacts"
             )
         )
+        // Ordinary search outside payment apps stays allowed.
         assertNull(
             gate.typeBlockReason(
                 "com.google.android.youtube", "Search",
