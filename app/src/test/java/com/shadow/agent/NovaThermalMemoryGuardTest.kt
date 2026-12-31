@@ -69,7 +69,8 @@ class NovaThermalMemoryGuardTest {
         assertFalse(policy.torchOff)
         assertFalse(policy.textFirstStudy)
         assertEquals(
-            "Phone thoda garam hai — lightweight mode active",
+            "Phone thoda garam hai — lightweight mode, " +
+                "\"Hey Nova\" wake word pause hai",
             policy.banner
         )
     }
@@ -84,7 +85,8 @@ class NovaThermalMemoryGuardTest {
         assertTrue(policy.torchOff)
         assertTrue(policy.textFirstStudy)
         assertEquals(
-            "Phone thoda garam hai — Nova lightweight mode active",
+            "Phone zyada garam hai — lightweight mode, " +
+                "\"Hey Nova\" wake word pause hai",
             policy.banner
         )
     }
