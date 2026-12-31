@@ -37,6 +37,18 @@ object NovaNavLogic {
         current == candidate
 
     /**
+     * Back press (v1.5.22): from Camera/Brain/Chat back goes to
+     * the Home tab first, never straight out of the app. Null on
+     * Home means "no tab to return to" — the system back (exit)
+     * is allowed to proceed.
+     */
+    fun backTarget(current: NovaTab): NovaTab? =
+        if (current == NovaTab.HOME) null else NovaTab.HOME
+
+    /** A foreground "Hey Nova" wake always lands on Home. */
+    fun wakeTarget(): NovaTab = NovaTab.HOME
+
+    /**
      * Home top-bar status pill label: exactly one of
      * "Live Ready" / "Listening" / "Sleeping". Standby
      * ("Nova, so jao") wins over listening signals.

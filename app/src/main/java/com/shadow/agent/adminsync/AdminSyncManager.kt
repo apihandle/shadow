@@ -153,10 +153,15 @@ class AdminSyncManager(
                 val body = fetchVerified(name, path, keys)
                 if (body != null) {
                     bodies[name] = body
-                } else if (cachedBody(name) == null) {
-                    errors += name
                 } else {
-                    bodies[name] = cachedBody(name)!!
+                    // Fallback cache is re-verified (signature, key
+                    // status, expiry) before apply — never raw.
+                    val cached = verifiedCachedBody(name, keys)
+                    if (cached == null) {
+                        errors += name
+                    } else {
+                        bodies[name] = cached
+                    }
                 }
             }
             applyBodies(bodies)
@@ -196,12 +201,21 @@ class AdminSyncManager(
             "?versionCode=$versionCode",
         "safety-rules" to AdminSyncLogic.SAFETY_RULES_PATH,
         "flags" to AdminSyncLogic.FLAGS_PATH,
-        "latest-release" to AdminSyncLogic.LATEST_RELEASE_PATH
+        "latest-release" to AdminSyncLogic.LATEST_RELEASE_PATH +
+            "&bucket=" + rolloutBucket() +
+            "&currentVersionCode=" + versionCode
     )
 
     private val ENDPOINTS get() = endpoints()
 
-    /** Keys from network, falling back to the cached key set. */
+    /**
+     * Trusted keys: fresh /public/keys ONLY when root-signed (pinned
+     * root, fresh timestamp); otherwise the cached root-signed list
+     * while it is within its 24h expiry. A fresh valid list replaces
+     * the cache atomically, so a revocation learned online can never
+     * be resurrected by an older cached list. Unsigned/invalid fresh
+     * lists are ignored (bounded cached trust), never trusted.
+     */
     private fun fetchKeys(): List<SigningKeyInfo> {
         val fresh = runCatching {
             val request = Request.Builder()
@@ -210,37 +224,66 @@ class AdminSyncManager(
                 .build()
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@use null
-                response.body?.string()
+                val body = response.body?.string() ?: return@use null
+                Triple(
+                    body,
+                    response.header("X-Shadow-Key-Id"),
+                    response.header("X-Shadow-Timestamp") to
+                        response.header("X-Shadow-Signature")
+                )
             }
         }.getOrNull()
-        if (!fresh.isNullOrBlank()) {
-            val parsed = UpdateLogic.parseKeys(fresh)
-            if (parsed.isNotEmpty()) {
-                runCatching {
-                    File(cacheDir, "keys.body").writeText(fresh)
-                }
-                return parsed
+        if (fresh != null) {
+            val trusted = AdminSyncLogic.trustedKeysFromSignedList(
+                body = fresh.first, kid = fresh.second,
+                timestamp = fresh.third.first,
+                signatureBase64 = fresh.third.second,
+                nowSeconds = System.currentTimeMillis() / 1000
+            )
+            if (trusted != null) {
+                storeCache(
+                    "keys", fresh.first, etag = null,
+                    kid = fresh.second, timestamp = fresh.third.first,
+                    signature = fresh.third.second
+                )
+                return trusted
             }
         }
-        val cached = runCatching {
-            File(cacheDir, "keys.body").takeIf { it.exists() }
-                ?.readText()
-        }.getOrNull()
-        return cached?.let { UpdateLogic.parseKeys(it) }
-            ?: emptyList()
+        return cachedTrustedKeys().orEmpty()
+    }
+
+    /** Cached key list, re-verified against the pinned root and
+     *  expired after MAX_KEYS_CACHE_AGE_SECONDS. */
+    private fun cachedTrustedKeys(): List<SigningKeyInfo>? {
+        val cached = readCache("keys") ?: return null
+        return AdminSyncLogic.trustedKeysFromSignedList(
+            body = cached.body, kid = cached.meta.kid,
+            timestamp = cached.meta.timestamp,
+            signatureBase64 = cached.meta.signature,
+            nowSeconds = System.currentTimeMillis() / 1000,
+            maxSkewSeconds = AdminSyncLogic.MAX_KEYS_CACHE_AGE_SECONDS
+        )
     }
 
     /**
-     * Conditional GET for one payload. Returns the verified body
-     * (fresh 200 after signature check, or cached body on 304).
-     * Null = fetch/verify failed; caller falls back to cache.
+     * Conditional GET for one payload. Returns a verified body only:
+     * fresh 200 after signature check, or on 304 the cached body
+     * re-verified against the 304's fresh signature headers (or its
+     * stored signature within cache expiry). A 304 with no usable
+     * cached body triggers one unconditional refetch and clears the
+     * stuck ETag instead of pinning the endpoint forever.
      */
     private fun fetchVerified(
         name: String,
         path: String,
-        keys: List<SigningKeyInfo>
+        keys: List<SigningKeyInfo>,
+        allowConditional: Boolean = true
     ): String? = runCatching {
-        val cachedEtag = cachedMeta(name)?.etag
+        val cachedEtag = if (allowConditional) {
+            readCache(name)?.meta?.etag
+        } else {
+            null
+        }
         val builder = Request.Builder()
             .url(AdminSyncLogic.BASE_URL + path)
             .header("Accept", "application/json")
@@ -255,8 +298,40 @@ class AdminSyncManager(
         httpClient.newCall(builder.build()).execute()
             .use { response ->
                 when {
-                    AdminSyncLogic.isNotModified(response.code) ->
-                        cachedBody(name)
+                    AdminSyncLogic.isNotModified(response.code) -> {
+                        val cached = readCache(name)
+                        val body = cached?.body
+                        val nowSec = System.currentTimeMillis() / 1000
+                        val freshVerdict = if (body != null) {
+                            AdminSyncLogic.verifySigned(
+                                body,
+                                response.header("X-Shadow-Key-Id"),
+                                response.header("X-Shadow-Timestamp"),
+                                response.header("X-Shadow-Signature"),
+                                keys, nowSec
+                            )
+                        } else {
+                            SignatureVerdict.MISSING_HEADERS
+                        }
+                        when {
+                            body != null &&
+                                freshVerdict == SignatureVerdict.OK -> body
+                            body != null && cached != null &&
+                                AdminSyncLogic.verifyCached(
+                                    body, cached.meta.kid,
+                                    cached.meta.timestamp,
+                                    cached.meta.signature, keys, nowSec
+                                ) == SignatureVerdict.OK -> body
+                            allowConditional -> {
+                                // 304 but nothing usable cached:
+                                // drop the stuck ETag and refetch
+                                // unconditionally once.
+                                clearCache(name)
+                                fetchVerified(name, path, keys, false)
+                            }
+                            else -> null
+                        }
+                    }
                     !response.isSuccessful -> null
                     else -> {
                         val body = response.body?.string()
@@ -293,7 +368,7 @@ class AdminSyncManager(
             }
     }.getOrNull()
 
-    // ---- Cache (verified bodies + signature sidecar) -----------------
+    // ---- Cache (one atomic file per payload: meta lines + body) ----
 
     private data class CacheMeta(
         val etag: String?,
@@ -302,6 +377,10 @@ class AdminSyncManager(
         val signature: String?
     )
 
+    private data class CachedEntry(val body: String, val meta: CacheMeta)
+
+    /** Atomic write: temp file in same dir + rename, so a crash
+     *  mid-write can never leave a body/meta mismatch that sticks. */
     private fun storeCache(
         name: String,
         body: String,
@@ -311,53 +390,97 @@ class AdminSyncManager(
         signature: String?
     ) {
         runCatching {
-            File(cacheDir, "$name.body").writeText(body)
-            File(cacheDir, "$name.meta").writeText(
+            val tmp = File(cacheDir, "$name.cache.tmp")
+            val target = File(cacheDir, "$name.cache")
+            tmp.writeText(
                 listOf(etag, kid, timestamp, signature)
-                    .joinToString("\n") { it.orEmpty() }
+                    .joinToString("\n") { it.orEmpty() } +
+                    "\n\n" + body
             )
+            if (!tmp.renameTo(target)) {
+                target.writeText(tmp.readText())
+                tmp.delete()
+            }
+            // Legacy pair files are superseded by the atomic file.
+            File(cacheDir, "$name.body").delete()
+            File(cacheDir, "$name.meta").delete()
         }
     }
 
-    private fun cachedBody(name: String): String? = runCatching {
-        File(cacheDir, "$name.body").takeIf { it.exists() }
-            ?.readText()?.takeIf { it.isNotBlank() }
-    }.getOrNull()
-
-    private fun cachedMeta(name: String): CacheMeta? = runCatching {
+    private fun readCache(name: String): CachedEntry? = runCatching {
+        val file = File(cacheDir, "$name.cache")
+        if (file.exists()) {
+            val text = file.readText()
+            val split = text.indexOf("\n\n")
+            if (split < 0) return@runCatching null
+            val lines = text.substring(0, split).lines()
+            return@runCatching CachedEntry(
+                body = text.substring(split + 2)
+                    .takeIf { it.isNotBlank() }
+                    ?: return@runCatching null,
+                meta = CacheMeta(
+                    etag = lines.getOrNull(0)?.ifBlank { null },
+                    kid = lines.getOrNull(1)?.ifBlank { null },
+                    timestamp = lines.getOrNull(2)?.ifBlank { null },
+                    signature = lines.getOrNull(3)?.ifBlank { null }
+                )
+            )
+        }
+        // Legacy .body/.meta pair (pre-atomic cache): read-only here;
+        // callers re-verify before applying, next store migrates it.
+        val body = File(cacheDir, "$name.body")
+            .takeIf { it.exists() }?.readText()
+            ?.takeIf { it.isNotBlank() } ?: return@runCatching null
         val lines = File(cacheDir, "$name.meta")
             .takeIf { it.exists() }?.readText()?.lines()
-            ?: return null
-        CacheMeta(
-            etag = lines.getOrNull(0)?.ifBlank { null },
-            kid = lines.getOrNull(1)?.ifBlank { null },
-            timestamp = lines.getOrNull(2)?.ifBlank { null },
-            signature = lines.getOrNull(3)?.ifBlank { null }
+            ?: return@runCatching null
+        CachedEntry(
+            body = body,
+            meta = CacheMeta(
+                etag = lines.getOrNull(0)?.ifBlank { null },
+                kid = lines.getOrNull(1)?.ifBlank { null },
+                timestamp = lines.getOrNull(2)?.ifBlank { null },
+                signature = lines.getOrNull(3)?.ifBlank { null }
+            )
         )
     }.getOrNull()
 
+    private fun clearCache(name: String) {
+        runCatching {
+            File(cacheDir, "$name.cache").delete()
+            File(cacheDir, "$name.body").delete()
+            File(cacheDir, "$name.meta").delete()
+        }
+    }
+
+    /** Cached body only when its stored signature re-verifies
+     *  against currently trusted keys within cache expiry. */
+    private fun verifiedCachedBody(
+        name: String,
+        keys: List<SigningKeyInfo>
+    ): String? {
+        if (keys.isEmpty()) return null
+        val cached = readCache(name) ?: return null
+        val verdict = AdminSyncLogic.verifyCached(
+            cached.body, cached.meta.kid, cached.meta.timestamp,
+            cached.meta.signature, keys,
+            System.currentTimeMillis() / 1000
+        )
+        return if (verdict == SignatureVerdict.OK) cached.body else null
+    }
+
     /**
-     * Loads cached payloads at startup, re-verifying each
-     * signature against cached keys before applying. A tampered
-     * or stale cache is dropped, never applied.
+     * Loads cached payloads at startup, re-verifying each signature
+     * against the cached root-signed key list (itself re-verified +
+     * expiry-capped) before applying. Tampered/stale/revoked-key
+     * cache entries are dropped, never applied.
      */
     private fun loadCachedAndApply() {
-        val keys = runCatching {
-            File(cacheDir, "keys.body").takeIf { it.exists() }
-                ?.readText()?.let { UpdateLogic.parseKeys(it) }
-        }.getOrNull().orEmpty()
+        val keys = cachedTrustedKeys().orEmpty()
         if (keys.isEmpty()) return
         val bodies = mutableMapOf<String, String>()
         for ((name, _) in ENDPOINTS) {
-            val body = cachedBody(name) ?: continue
-            val meta = cachedMeta(name) ?: continue
-            val verdict = AdminSyncLogic.verifySigned(
-                body, meta.kid, meta.timestamp, meta.signature,
-                keys, System.currentTimeMillis() / 1000
-            )
-            if (verdict == SignatureVerdict.OK) {
-                bodies[name] = body
-            }
+            verifiedCachedBody(name, keys)?.let { bodies[name] = it }
         }
         if (bodies.isNotEmpty()) applyBodies(bodies)
     }
@@ -406,12 +529,19 @@ class AdminSyncManager(
 
         val latestRelease = bodies["latest-release"]
             ?.let { UpdateLogic.parseRelease(it) }
-        val rollback = AdminSyncLogic.rollbackDetected(
-            latestRelease?.versionCode, versionCode
-        )
+        // Kill-switched / staged / out-of-cohort releases neither
+        // force an update nor count as a rollback.
+        val latestEligible = latestRelease != null &&
+            UpdateLogic.isEligibleForInstall(
+                latestRelease, bucket, versionCode
+            )
+        val rollback = latestEligible &&
+            AdminSyncLogic.rollbackDetected(
+                latestRelease?.versionCode, versionCode
+            )
         val forceUpdate = AdminSyncLogic.forceUpdateRequired(
             config, versionCode
-        ) || (latestRelease?.forceUpdate == true &&
+        ) || (latestEligible && latestRelease?.forceUpdate == true &&
             UpdateLogic.isNewer(
                 BuildConfig.VERSION_NAME, versionCode, latestRelease
             ))

@@ -10,6 +10,7 @@ import com.shadow.agent.ShadowApplication
 import com.shadow.agent.invocation.InvocationLogic
 import com.shadow.agent.invocation.NovaAssistActivity
 import com.shadow.agent.live.ConnectionState
+import com.shadow.agent.safety.InternalLaunchTokens
 
 /**
  * Quick Settings "Ask Nova" Ghost Tile (v1.5.3): collapses the
@@ -31,6 +32,13 @@ class NovaQuickTileService : TileService() {
             .addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+            // One-time internal token (v1.5.22), minted at
+            // click time so it is fresh when the PendingIntent
+            // fires immediately below.
+            .putExtra(
+                InternalLaunchTokens.EXTRA_TOKEN,
+                InternalLaunchTokens.mint()
             )
         when (InvocationLogic.tileLaunchMode(Build.VERSION.SDK_INT)) {
             InvocationLogic.TileLaunchMode.PENDING_INTENT -> {

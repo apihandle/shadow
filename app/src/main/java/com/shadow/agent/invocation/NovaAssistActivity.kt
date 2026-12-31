@@ -64,6 +64,32 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
 
     private var pendingMicStart = false
 
+    /**
+     * True only for a proven internal launch (one-time
+     * [com.shadow.agent.safety.InternalLaunchTokens] token
+     * or same-package referrer). This activity is exported
+     * for ACTION_ASSIST, so intent extras alone are
+     * attacker-controlled and never trusted (v1.5.22).
+     */
+    private var internalLaunchValid = false
+
+    /** Routine awaiting the user's tap; never auto-run. */
+    private var pendingRoutine by mutableStateOf<String?>(null)
+
+    /** Study-mode switch awaiting the user's tap. */
+    private var pendingStudy by mutableStateOf(false)
+
+    private fun validateInternalLaunch(intent: Intent?) {
+        val token = intent?.getStringExtra(
+            com.shadow.agent.safety.InternalLaunchTokens
+                .EXTRA_TOKEN
+        )
+        internalLaunchValid =
+            com.shadow.agent.safety.InternalLaunchTokens
+                .consume(token) ||
+                referrer?.host == packageName
+    }
+
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -77,6 +103,7 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        validateInternalLaunch(intent)
         applyWakeLockScreenFlags(intent)
         val container = (application as ShadowApplication).container
         val route = InvocationLogic.assistRoute(
@@ -118,6 +145,14 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
                         .micActive.collectAsState().value,
                     error = container.geminiLiveClient
                         .errorMessage.collectAsState().value,
+                    pendingLabel = when {
+                        pendingRoutine != null ->
+                            "\"${pendingRoutine}\" routine " +
+                                "chalao?"
+                        pendingStudy -> "Study Mode chalu karun?"
+                        else -> null
+                    },
+                    onPendingTap = { confirmPendingAction() },
                     onOrbTap = { toggleVoice() },
                     onCameraLens = { cameraOpen = true },
                     onDismiss = { finish() },
@@ -165,6 +200,7 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        validateInternalLaunch(intent)
         applyWakeLockScreenFlags(intent)
         handleWidgetAction(intent)
     }
@@ -176,7 +212,11 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
      * Assist/widget entries keep normal lock behaviour.
      */
     private fun applyWakeLockScreenFlags(intent: Intent?) {
-        if (intent?.getBooleanExtra(
+        // Lock-screen display is a privileged extra: honoured
+        // only for a proven internal launch, never from a
+        // forged EXTRA_WAKE by another app.
+        if (!internalLaunchValid ||
+            intent?.getBooleanExtra(
                 NovaWakeWordService.EXTRA_WAKE, false
             ) != true
         ) {
@@ -203,37 +243,53 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
      * show the honest result, Quick Ask = main text input.
      */
     private fun handleWidgetAction(intent: Intent?) {
-        // Hey Nova wake (v1.5.13): open orb + start Live voice.
+        // Hey Nova wake: auto mic + lock-screen orb only for
+        // a proven internal launch. A forged EXTRA_WAKE from
+        // another app just shows the plain orb; the user taps
+        // to talk.
         if (intent?.getBooleanExtra(
                 NovaWakeWordService.EXTRA_WAKE, false
             ) == true
         ) {
-            // Immediate feedback on the orb's own decor view
-            // (service may have had no foreground view).
-            window?.decorView?.let {
-                com.shadow.agent.core.NovaHapticsController
-                    .confirm(it)
+            if (internalLaunchValid) {
+                window?.decorView?.let {
+                    com.shadow.agent.core.NovaHapticsController
+                        .confirm(it)
+                }
+                onWakeDetected()
             }
-            onWakeDetected()
             return
         }
-        val container = (application as ShadowApplication).container
         val action = NovaWidgetLogic.Action.fromId(
             intent?.getStringExtra(NovaWidgetLogic.EXTRA_ACTION)
         )
         when (action) {
             NovaWidgetLogic.Action.TALK -> Unit
-            NovaWidgetLogic.Action.STUDY -> {
-                val profile = runCatching {
-                    StudyProfileStore(applicationContext).load()
-                }.getOrNull()
-                container.geminiLiveClient
-                    .reconnectWithMode(true, profile)
-            }
+            // Extras never execute anything by themselves
+            // (exported activity): study/routine wait for the
+            // user's explicit tap on the orb sheet.
+            NovaWidgetLogic.Action.STUDY -> pendingStudy = true
             NovaWidgetLogic.Action.ROUTINE -> {
-                val routine = intent?.getStringExtra(
+                pendingRoutine = intent?.getStringExtra(
                     NovaWidgetLogic.EXTRA_ROUTINE
                 ) ?: NovaWidgetLogic.DEFAULT_TOP_ROUTINE
+            }
+            NovaWidgetLogic.Action.QUICK_ASK -> Unit
+        }
+    }
+
+    /** User tapped the pending study/routine confirmation. */
+    private fun confirmPendingAction() {
+        val container = (application as ShadowApplication).container
+        val routine = pendingRoutine
+        when {
+            routine != null -> {
+                pendingRoutine = null
+                val args = mapOf("name" to routine)
+                container.toolExecutor
+                    .grantConfirmationFromUserTap(
+                        "run_routine", args
+                    )
                 container.applicationScope.launch {
                     val outcome = runCatching {
                         container.toolExecutor.execute(
@@ -241,7 +297,8 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
                                 id = "widget-routine-" +
                                     System.currentTimeMillis(),
                                 name = "run_routine",
-                                args = mapOf("name" to routine)
+                                args = args +
+                                    ("confirmed" to "true")
                             )
                         )
                     }.getOrNull()
@@ -252,13 +309,15 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
                     )
                 }
             }
-            NovaWidgetLogic.Action.QUICK_ASK -> {
-                startActivity(
-                    Intent(this, MainActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                )
-                finish()
+            pendingStudy -> {
+                pendingStudy = false
+                val profile = runCatching {
+                    StudyProfileStore(applicationContext).load()
+                }.getOrNull()
+                container.geminiLiveClient
+                    .reconnectWithMode(true, profile)
             }
+            else -> Unit
         }
     }
 
@@ -283,6 +342,16 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
             }
             ConnectionState.CONNECTING -> {
                 pendingMicStart = true
+                // Race (v1.5.22): session may have connected
+                // between the when-check and here, with no
+                // further state change to re-fire the
+                // LaunchedEffect — start the mic directly.
+                if (client.connectionState.value ==
+                    ConnectionState.CONNECTED && micGranted
+                ) {
+                    pendingMicStart = false
+                    client.startMic()
+                }
             }
             ConnectionState.ERROR -> {
                 pendingMicStart = true
@@ -334,6 +403,8 @@ private fun MiniOrbSheet(
     connection: ConnectionState,
     micActive: Boolean,
     error: String?,
+    pendingLabel: String? = null,
+    onPendingTap: () -> Unit = {},
     onOrbTap: () -> Unit,
     onCameraLens: () -> Unit = {},
     onDismiss: () -> Unit,
@@ -393,6 +464,21 @@ private fun MiniOrbSheet(
                 Text(
                     error, color = ShadowAmber, fontSize = 13.sp,
                     textAlign = TextAlign.Center
+                )
+            }
+            if (pendingLabel != null) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    pendingLabel, color = Color.Black,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(ShadowAmber)
+                        .clickable { onPendingTap() }
+                        .padding(
+                            horizontal = 18.dp,
+                            vertical = 10.dp
+                        )
                 )
             }
             Spacer(Modifier.height(14.dp))

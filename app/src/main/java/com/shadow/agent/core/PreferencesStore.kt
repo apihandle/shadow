@@ -36,7 +36,7 @@ data class ShadowPreferences(
      * other stored choice is preserved, clamped to the new
      * slider range — see
      * [PreferencesStore.sanitizeWakeThreshold]. */
-    val wakeThreshold: Float = 0.58f,
+    val wakeThreshold: Float = 0.55f,
     /**
      * Biometric lock opt-in (v1.5.6): gates API-key view and Tier-2
      * confirmed actions. OFF by default; can only turn on when
@@ -307,11 +307,13 @@ class PreferencesStore(
 
         /** Wake slider range + default (v1.5.21). Keep in sync
          * with WakeWordConstants MIN/MAX/THRESHOLD. */
-        const val MIN_WAKE_THRESHOLD = 0.35f
+        const val MIN_WAKE_THRESHOLD = 0.30f
         const val MAX_WAKE_THRESHOLD = 0.90f
-        const val DEFAULT_WAKE_THRESHOLD = 0.58f
+        const val DEFAULT_WAKE_THRESHOLD = 0.55f
         /** v1.5.18 default; a stored copy migrates to 0.58. */
         const val LEGACY_WAKE_THRESHOLD = 0.80f
+        /** v1.5.21 default; migrates to 0.55 if not user-set. */
+        const val LEGACY_WAKE_THRESHOLD_V1521 = 0.58f
         /** Pre-v1.5.18 default; also migrates to 0.58. */
         const val LEGACY_WAKE_THRESHOLD_OLD = 0.72f
 
@@ -333,7 +335,8 @@ class PreferencesStore(
         ): Float = when {
             stored == null -> DEFAULT_WAKE_THRESHOLD
             !userSet && (stored == LEGACY_WAKE_THRESHOLD ||
-                stored == LEGACY_WAKE_THRESHOLD_OLD) ->
+                stored == LEGACY_WAKE_THRESHOLD_OLD ||
+                stored == LEGACY_WAKE_THRESHOLD_V1521) ->
                 DEFAULT_WAKE_THRESHOLD
             else -> stored.coerceIn(
                 MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD

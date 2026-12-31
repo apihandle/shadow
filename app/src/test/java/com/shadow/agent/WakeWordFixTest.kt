@@ -17,7 +17,7 @@ class WakeWordFixTest {
 
     @Test
     fun thresholdClampedToSliderRange() {
-        assertEquals(0.35f, WakeWordConstants.clampThreshold(0.1f), 0f)
+        assertEquals(0.30f, WakeWordConstants.clampThreshold(0.1f), 0f)
         assertEquals(0.90f, WakeWordConstants.clampThreshold(1.5f), 0f)
         assertEquals(0.85f, WakeWordConstants.clampThreshold(0.85f), 0f)
     }

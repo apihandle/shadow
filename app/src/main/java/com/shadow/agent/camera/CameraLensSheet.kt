@@ -53,6 +53,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import com.shadow.agent.ocr.OcrFrameHolder
 import com.shadow.agent.ocr.OcrLogic
 import kotlinx.coroutines.Dispatchers
@@ -99,15 +100,22 @@ fun CameraLensSheet(
     // connection state from when the sheet first composed.
     val captureCallback = rememberUpdatedState(onCaptureJpeg)
     val idleTimer = remember { CameraIdleTimer() }
-    val providerHolder = remember {
+    // Async-bind guard (v1.5.22): closing the sheet (or
+    // ON_STOP) before the provider future completes must not
+    // bind the sensor afterwards. Same generation pattern as
+    // the Camera tab.
+    val bindState = remember {
         object {
+            val active = AtomicBoolean(false)
+            val generation = AtomicInteger(0)
             @Volatile var provider: ProcessCameraProvider? = null
         }
     }
+    var bindEpoch by remember { mutableStateOf(0) }
 
     fun unbindAll() {
-        runCatching { providerHolder.provider?.unbindAll() }
-        providerHolder.provider = null
+        runCatching { bindState.provider?.unbindAll() }
+        bindState.provider = null
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -139,6 +147,8 @@ fun CameraLensSheet(
             if (tier == com.shadow.agent.core
                     .ThermalTier.SEVERE
             ) {
+                bindState.active.set(false)
+                bindState.generation.incrementAndGet()
                 unbindAll()
                 onDismiss()
             }
@@ -150,6 +160,8 @@ fun CameraLensSheet(
         while (true) {
             delay(1_000L)
             if (idleTimer.shouldUnbind(System.currentTimeMillis())) {
+                bindState.active.set(false)
+                bindState.generation.incrementAndGet()
                 unbindAll()
                 onDismiss()
                 break
@@ -157,16 +169,105 @@ fun CameraLensSheet(
         }
     }
 
-    // Immediate unbind on ON_STOP; also on dispose.
+    // Visible-only sensor: dispose invalidates in-flight
+    // binds first, then unbinds.
+    DisposableEffect(Unit) {
+        bindState.active.set(true)
+        onDispose {
+            bindState.active.set(false)
+            bindState.generation.incrementAndGet()
+            captureRequested.set(false)
+            unbindAll()
+        }
+    }
+
+    // Immediate unbind on ON_STOP; rebind on ON_START so
+    // returning to the sheet is not a black preview.
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) unbindAll()
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    bindState.generation.incrementAndGet()
+                    captureRequested.set(false)
+                    unbindAll()
+                }
+                Lifecycle.Event.ON_START -> {
+                    if (bindState.active.get()) bindEpoch++
+                }
+                else -> Unit
+            }
         }
         activity?.lifecycle?.addObserver(observer)
         onDispose {
             activity?.lifecycle?.removeObserver(observer)
-            unbindAll()
         }
+    }
+
+    val previewView = remember { PreviewView(context) }
+
+    // (Re)bind effect: permission grant, ON_START recovery.
+    LaunchedEffect(permissionGranted, bindEpoch) {
+        if (!permissionGranted || activity == null) {
+            return@LaunchedEffect
+        }
+        if (thermalGuard?.tier?.value ==
+            com.shadow.agent.core.ThermalTier.SEVERE
+        ) {
+            return@LaunchedEffect
+        }
+        val attempt = bindState.generation.incrementAndGet()
+        bindCamera(
+            context = context,
+            activity = activity,
+            previewView = previewView,
+            captureRequested = captureRequested,
+            maxDimensionPx = {
+                thermalGuard?.policy?.maxVisionPx
+                    ?: CameraLogic.MAX_DIMENSION_PX
+            },
+            shouldBind = {
+                CameraFrameLogic.bindAllowed(
+                    screenActive = bindState.active.get(),
+                    attemptGeneration = attempt,
+                    currentGeneration =
+                        bindState.generation.get(),
+                    lifecycleStarted = activity.lifecycle
+                        .currentState
+                        .isAtLeast(Lifecycle.State.STARTED)
+                )
+            },
+            onProvider = { provider ->
+                bindState.provider = provider
+            },
+            onCaptured = { jpeg ->
+                if (!bindState.active.get()) {
+                    return@bindCamera
+                }
+                // v1.5.7: one-shot RAM frame for
+                // extract_text_from_image (source=camera);
+                // consumed by first OCR, expires in 5 min.
+                if (jpeg != null) {
+                    OcrFrameHolder.deposit(
+                        OcrLogic.Source.CAMERA, jpeg
+                    )
+                }
+                scope.launch(Dispatchers.Main) {
+                    if (!bindState.active.get()) {
+                        return@launch
+                    }
+                    idleTimer.touch(System.currentTimeMillis())
+                    if (jpeg != null &&
+                        captureCallback.value(jpeg)
+                    ) {
+                        onDismiss()
+                    } else {
+                        status = "Photo Nova tak nahi gaya — " +
+                            "pehle Nova connect karo, phir " +
+                            "dobara shutter dabao."
+                    }
+                }
+            }
+        )
     }
 
     Box(
@@ -201,59 +302,15 @@ fun CameraLensSheet(
             Spacer(Modifier.height(14.dp))
             if (permissionGranted && activity != null) {
                 AndroidView(
-                    factory = { ctx ->
-                        PreviewView(ctx).also { previewView ->
-                            bindCamera(
-                                context = ctx,
-                                activity = activity,
-                                previewView = previewView,
-                                captureRequested = captureRequested,
-                                maxDimensionPx = {
-                                    thermalGuard?.policy
-                                        ?.maxVisionPx
-                                        ?: CameraLogic
-                                            .MAX_DIMENSION_PX
-                                },
-                                onProvider = { provider ->
-                                    providerHolder.provider = provider
-                                },
-                                onCaptured = { jpeg ->
-                                    // v1.5.7: one-shot RAM frame
-                                    // for extract_text_from_image
-                                    // (source=camera); consumed by
-                                    // first OCR, expires in 5 min.
-                                    if (jpeg != null) {
-                                        OcrFrameHolder.deposit(
-                                            OcrLogic.Source.CAMERA,
-                                            jpeg
-                                        )
-                                    }
-                                    scope.launch(Dispatchers.Main) {
-                                        idleTimer.touch(
-                                            System.currentTimeMillis()
-                                        )
-                                        if (jpeg != null &&
-                                            captureCallback.value(jpeg)
-                                        ) {
-                                            onDismiss()
-                                        } else {
-                                            status = "Photo Nova tak " +
-                                                "nahi gaya — pehle " +
-                                                "Nova connect karo, " +
-                                                "phir dobara shutter " +
-                                                "dabao."
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                    },
+                    factory = { previewView },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(380.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .clickable {
-                            idleTimer.touch(System.currentTimeMillis())
+                            idleTimer.touch(
+                                System.currentTimeMillis()
+                            )
                         }
                 )
                 Spacer(Modifier.height(16.dp))
@@ -323,12 +380,16 @@ private fun bindCamera(
     previewView: PreviewView,
     captureRequested: AtomicBoolean,
     maxDimensionPx: () -> Int = { CameraLogic.MAX_DIMENSION_PX },
+    shouldBind: () -> Boolean = { true },
     onProvider: (ProcessCameraProvider) -> Unit,
     onCaptured: (ByteArray?) -> Unit
 ) {
     val future = ProcessCameraProvider.getInstance(context)
     future.addListener(
         {
+            // Sheet closed / stopped / superseded while the
+            // provider was loading: do not bind the sensor.
+            if (!shouldBind()) return@addListener
             runCatching {
                 val provider = future.get()
                 onProvider(provider)

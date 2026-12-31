@@ -36,18 +36,15 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shadow.agent.AppContainer
 import com.shadow.agent.brain.BrainMemory
-import com.shadow.agent.brain.NovaBrainRepository
 import com.shadow.agent.live.ChatRole
 import com.shadow.agent.ui.common.SoftCard
 import com.shadow.agent.ui.theme.LocalShadowPalette
@@ -55,7 +52,12 @@ import com.shadow.agent.ui.theme.ShadowPalette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -67,52 +69,112 @@ import kotlinx.coroutines.launch
  * History shows Brain history plus the existing Live-session
  * transcript store (GeminiLiveClient.messages).
  */
-private enum class BrainTab { MEMORY, HISTORY }
+internal enum class BrainTab { MEMORY, HISTORY }
+
+/**
+ * Hoisted Brain-tab state (v1.5.22): owned by the root, so
+ * tab switches keep the Memory/History tab, search query,
+ * loaded page and any open dialog state instead of resetting
+ * the screen. [scope] outlives the tab so pin/delete/save
+ * finish even if the user switches away mid-operation.
+ */
+internal class BrainTabState {
+    val tabState = mutableStateOf(BrainTab.MEMORY)
+    val queryState = mutableStateOf("")
+    val memoriesState =
+        mutableStateOf<List<BrainMemory>>(emptyList())
+    val historyItemsState =
+        mutableStateOf<List<BrainMemory>>(emptyList())
+    val loadingState = mutableStateOf(false)
+    val errorState = mutableStateOf<String?>(null)
+    val editingState = mutableStateOf<BrainMemory?>(null)
+    val addingState = mutableStateOf(false)
+    val deletingState = mutableStateOf<BrainMemory?>(null)
+    val refreshTickState = mutableStateOf(0)
+    /** Pagination (v1.5.22): honest total + "aur dikhao". */
+    val pageLimitState = mutableStateOf(PAGE_SIZE)
+    val totalState = mutableStateOf(0)
+    val hasMoreState = mutableStateOf(false)
+
+    private var scopeRef: CoroutineScope? = null
+    val scope: CoroutineScope
+        get() = synchronized(this) {
+            scopeRef ?: CoroutineScope(
+                SupervisorJob() + Dispatchers.Main.immediate
+            ).also { scopeRef = it }
+        }
+
+    fun cancel() {
+        synchronized(this) { scopeRef }?.cancel()
+    }
+
+    companion object {
+        const val PAGE_SIZE = 50
+    }
+}
 
 @Composable
-fun BrainScreen(container: AppContainer) {
+fun BrainScreen(
+    container: AppContainer,
+    state: BrainTabState = remember { BrainTabState() }
+) {
     val palette = LocalShadowPalette.current
-    val context = LocalContext.current
-    val brainRepository = remember(context) {
-        NovaBrainRepository.create(context)
-    }
-    val scope = rememberCoroutineScope()
-    var tab by remember { mutableStateOf(BrainTab.MEMORY) }
-    var query by remember { mutableStateOf("") }
-    var memories by remember { mutableStateOf<List<BrainMemory>>(emptyList()) }
-    var historyItems by remember {
-        mutableStateOf<List<BrainMemory>>(emptyList())
-    }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var editing by remember { mutableStateOf<BrainMemory?>(null) }
-    var adding by remember { mutableStateOf(false) }
-    var deleting by remember { mutableStateOf<BrainMemory?>(null) }
-    var refreshTick by remember { mutableStateOf(0) }
+    // One shared Brain instance: the same cache the Live
+    // client injects from, so deletes apply everywhere.
+    val brainRepository = container.novaBrainRepository
+    val scope = state.scope
+    var tab by state.tabState
+    var query by state.queryState
+    var memories by state.memoriesState
+    var historyItems by state.historyItemsState
+    var loading by state.loadingState
+    var error by state.errorState
+    var editing by state.editingState
+    var adding by state.addingState
+    var deleting by state.deletingState
+    var refreshTick by state.refreshTickState
+    var pageLimit by state.pageLimitState
+    var totalCount by state.totalState
+    var hasMore by state.hasMoreState
     val liveMessages by container.geminiLiveClient.messages
         .collectAsState()
 
-    LaunchedEffect(tab, query, refreshTick) {
+    LaunchedEffect(tab, query, refreshTick, pageLimit) {
         delay(250) // debounce typing
         loading = true
         error = null
         try {
+            // Paginated with honest total (v1.5.22): no more
+            // silent 20-item cap, and the repository cache
+            // means this does not decrypt the store per
+            // keystroke.
             if (tab == BrainTab.MEMORY) {
-                memories = brainRepository.search(query.trim())
-                    .sortedWith(
-                        compareByDescending<BrainMemory> { it.pinned }
-                            .thenByDescending { it.updatedAt }
-                    )
+                val page = brainRepository.searchPage(
+                    query.trim(), limit = pageLimit, offset = 0
+                )
+                memories = page.items.sortedWith(
+                    compareByDescending<BrainMemory> { it.pinned }
+                        .thenByDescending { it.updatedAt }
+                )
+                totalCount = page.total
+                hasMore = page.hasMore
             } else {
-                historyItems = brainRepository
-                    .history(query.trim())
-                    .sortedByDescending { it.updatedAt }
+                val page = brainRepository.historyPage(
+                    query.trim(), limit = pageLimit, offset = 0
+                )
+                historyItems = page.items
+                totalCount = page.total
+                hasMore = page.hasMore
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (t: Throwable) {
             error = "Brain load nahi hua: " +
                 (t.message ?: t.javaClass.simpleName)
         } finally {
-            loading = false
+            // A cancelled (superseded) load must not clear
+            // the newer load's spinner.
+            if (isActive) loading = false
         }
     }
 
@@ -166,7 +228,11 @@ fun BrainScreen(container: AppContainer) {
                             if (selected) palette.accent
                             else palette.surfaceRaised
                         )
-                        .clickable { tab = candidate }
+                        .clickable {
+                                tab = candidate
+                                pageLimit =
+                                    BrainTabState.PAGE_SIZE
+                            }
                         .padding(vertical = 10.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -187,7 +253,10 @@ fun BrainScreen(container: AppContainer) {
 
         OutlinedTextField(
             value = query,
-            onValueChange = { query = it },
+            onValueChange = {
+                query = it
+                pageLimit = BrainTabState.PAGE_SIZE
+            },
             placeholder = {
                 Text(
                     if (tab == BrainTab.MEMORY) {
@@ -267,6 +336,19 @@ fun BrainScreen(container: AppContainer) {
                         onDelete = { deleting = memory }
                     )
                 }
+                if (totalCount > memories.size) {
+                item(key = "memory-page-footer") {
+                    PageFooter(
+                        palette = palette,
+                        shown = memories.size,
+                        total = totalCount,
+                        hasMore = hasMore,
+                        onMore = {
+                            pageLimit += BrainTabState.PAGE_SIZE
+                        }
+                    )
+                }
+                }
             }
         } else {
             val filteredLive = liveMessages.filter {
@@ -308,6 +390,20 @@ fun BrainScreen(container: AppContainer) {
                         onEdit = { editing = item },
                         onDelete = { deleting = item }
                     )
+                }
+                if (totalCount > historyItems.size) {
+                    item(key = "history-page-footer") {
+                        PageFooter(
+                            palette = palette,
+                            shown = historyItems.size,
+                            total = totalCount,
+                            hasMore = hasMore,
+                            onMore = {
+                                pageLimit +=
+                                    BrainTabState.PAGE_SIZE
+                            }
+                        )
+                    }
                 }
                 if (filteredLive.isNotEmpty()) {
                     item(key = "live-header") {
@@ -431,6 +527,9 @@ fun BrainScreen(container: AppContainer) {
                 TextButton(onClick = {
                     val id = memory.id
                     deleting = null
+                    memories = memories.filterNot { it.id == id }
+                    historyItems =
+                        historyItems.filterNot { it.id == id }
                     scope.launch {
                         runCatching {
                             brainRepository.delete(id)
@@ -439,6 +538,7 @@ fun BrainScreen(container: AppContainer) {
                                 error = "Delete nahi hua: " +
                                     (it.message
                                         ?: it.javaClass.simpleName)
+                                refreshTick++
                             }
                     }
                 }) {
@@ -451,6 +551,38 @@ fun BrainScreen(container: AppContainer) {
                 }
             }
         )
+    }
+}
+
+/**
+ * Honest pagination footer (v1.5.22): "50 of 137 dikh rahe
+ * hain" plus an explicit load-more, instead of the old
+ * silent 20-item cap.
+ */
+@Composable
+private fun PageFooter(
+    palette: ShadowPalette,
+    shown: Int,
+    total: Int,
+    hasMore: Boolean,
+    onMore: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            "$shown of $total dikh rahe hain",
+            color = palette.textSecondary,
+            fontSize = 13.sp
+        )
+        if (hasMore) {
+            TextButton(onClick = onMore) {
+                Text("Aur dikhao", color = palette.accent)
+            }
+        }
     }
 }
 

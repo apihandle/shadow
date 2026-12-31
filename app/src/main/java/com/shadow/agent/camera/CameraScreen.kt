@@ -48,8 +48,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,8 +69,11 @@ import com.shadow.agent.live.ConnectionState
 import com.shadow.agent.ui.common.CameraFpsPreference
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.launch
 
@@ -87,13 +88,86 @@ import kotlinx.coroutines.launch
  * sendScreenImage. No ImageCapture use case, no Gallery or
  * disk writes. Every Bitmap is recycled and every ImageProxy
  * closed in finally. Unbinds on dispose / ON_STOP / severe
- * thermal tier.
+ * thermal tier and rebinds on ON_START / thermal recovery /
+ * Start-while-unbound; async binds are generation-guarded so
+ * leaving the tab can never leave the sensor on.
  */
+/**
+ * Hoisted Camera-tab state (v1.5.22): owned by the root so
+ * lens/flash/frozen frame survive tab switches, while the
+ * sensor itself is strictly bound only while the tab is
+ * visible ([active] + [generation] guard every async bind).
+ * Streaming never survives leaving the tab — on return the
+ * preview rebinds and the user presses Start again, so the
+ * badge can never claim Live Vision for a dead sensor.
+ */
+internal class CameraTabState {
+    val lensState = mutableStateOf(CameraFrameLogic.Lens.BACK)
+    val flashOnState = mutableStateOf(false)
+    val hasFlashUnitState = mutableStateOf(false)
+    val streamingState = mutableStateOf(false)
+    val frozenState = mutableStateOf(false)
+    val frozenBitmapState = mutableStateOf<Bitmap?>(null)
+    val statusState = mutableStateOf<String?>(null)
+    val boundState = mutableStateOf(false)
+    val framesSentState = mutableStateOf(0L)
+    val framesDroppedState = mutableStateOf(0L)
+    val bindEpochState = mutableStateOf(0)
+    val thermalBlockedState = mutableStateOf(false)
+
+    /** True only while the Camera tab is composed/visible. */
+    val active = AtomicBoolean(false)
+
+    /**
+     * Bumped on leave / ON_STOP / thermal / every new bind
+     * attempt. An async provider callback from an older
+     * generation must not bind (sensor-after-leave bug).
+     */
+    val generation = AtomicInteger(0)
+
+    @Volatile var provider: ProcessCameraProvider? = null
+    @Volatile var camera: Camera? = null
+    @Volatile var fpsMirror: Float = 1.0f
+    @Volatile var connectedMirror: Boolean = false
+    val lastAttemptMs = AtomicLong(-1L)
+    val freezeRequested = AtomicBoolean(false)
+    val sentCount = AtomicLong(0L)
+    val droppedCount = AtomicLong(0L)
+
+    private var scopeRef: CoroutineScope? = null
+    val scope: CoroutineScope
+        get() = synchronized(this) {
+            scopeRef ?: CoroutineScope(
+                SupervisorJob() + Dispatchers.Main.immediate
+            ).also { scopeRef = it }
+        }
+
+    fun noteSent() {
+        framesSentState.value = sentCount.incrementAndGet()
+    }
+
+    fun noteDropped() {
+        framesDroppedState.value =
+            droppedCount.incrementAndGet()
+    }
+
+    fun resetFrameCounters() {
+        sentCount.set(0L)
+        droppedCount.set(0L)
+        framesSentState.value = 0L
+        framesDroppedState.value = 0L
+        lastAttemptMs.set(-1L)
+    }
+}
+
 @Composable
-fun CameraScreen(container: AppContainer) {
+fun CameraScreen(
+    container: AppContainer,
+    state: CameraTabState = remember { CameraTabState() }
+) {
     val context = LocalContext.current
     val palette = LocalShadowPalette.current
-    val scope = rememberCoroutineScope()
+    val scope = state.scope
     val activity = remember(context) { context.findComponentActivity() }
     val connection by container.geminiLiveClient.connectionState
         .collectAsState()
@@ -105,13 +179,13 @@ fun CameraScreen(container: AppContainer) {
             ) == PackageManager.PERMISSION_GRANTED
         )
     }
-    var lens by remember { mutableStateOf(CameraFrameLogic.Lens.BACK) }
-    var flashOn by remember { mutableStateOf(false) }
-    var hasFlashUnit by remember { mutableStateOf(false) }
-    var streaming by remember { mutableStateOf(false) }
-    var frozen by remember { mutableStateOf(false) }
-    var frozenBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    // FPS chosen in Settings; read once when Camera opens.
+    var lens by state.lensState
+    var flashOn by state.flashOnState
+    var hasFlashUnit by state.hasFlashUnitState
+    var streaming by state.streamingState
+    var frozen by state.frozenState
+    var frozenBitmap by state.frozenBitmapState
+    // FPS chosen in Settings; re-read on every Camera entry.
     val fps = remember(context) {
         CameraFrameLogic.clampFps(
             CameraFpsPreference.load(context)
@@ -119,26 +193,17 @@ fun CameraScreen(container: AppContainer) {
     }
     // One tiny badge only: an important short message, or
     // null when there is nothing to say (no dev text).
-    var status by remember { mutableStateOf<String?>(null) }
+    var status by state.statusState
+    var bound by state.boundState
+    val framesSent by state.framesSentState
+    val framesDropped by state.framesDroppedState
+    var bindEpoch by state.bindEpochState
+    var thermalBlocked by state.thermalBlockedState
 
-    // Analyzer-thread view of UI state (volatile, never stale).
-    val holder = remember {
-        object {
-            @Volatile var streaming = false
-            @Volatile var frozen = false
-            // Set from the Settings value by the effect below
-            // before streaming can start.
-            @Volatile var fps = 1.0f
-            @Volatile var provider: ProcessCameraProvider? = null
-            @Volatile var camera: Camera? = null
-            val lastAttemptMs = AtomicLong(-1L)
-            val freezeRequested = AtomicBoolean(false)
-        }
-    }
-    LaunchedEffect(streaming, frozen, fps) {
-        holder.streaming = streaming
-        holder.frozen = frozen
-        holder.fps = fps
+    LaunchedEffect(fps) { state.fpsMirror = fps }
+    LaunchedEffect(connection) {
+        state.connectedMirror =
+            connection == ConnectionState.CONNECTED
     }
 
     val thermalGuard = remember(context) {
@@ -147,14 +212,31 @@ fun CameraScreen(container: AppContainer) {
     }
 
     fun unbindAll() {
-        runCatching { holder.provider?.unbindAll() }
-        holder.camera = null
+        runCatching { state.provider?.unbindAll() }
+        state.camera = null
+        bound = false
+        hasFlashUnit = false
     }
 
     fun stopStreaming(message: String? = null) {
         streaming = false
-        holder.streaming = false
         if (message != null) status = message
+    }
+
+    // Visible-only sensor (v1.5.22): leaving the tab flips
+    // active off and invalidates any in-flight async bind
+    // BEFORE unbinding, so a late provider callback can
+    // never re-bind behind the user's back. The frozen
+    // bitmap is kept in the hoisted state for the return.
+    DisposableEffect(Unit) {
+        state.active.set(true)
+        onDispose {
+            state.active.set(false)
+            state.generation.incrementAndGet()
+            streaming = false
+            state.freezeRequested.set(false)
+            unbindAll()
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -168,53 +250,109 @@ fun CameraScreen(container: AppContainer) {
     }
 
     LaunchedEffect(Unit) {
+        // Permission may have been granted in Settings while
+        // this tab was away; re-check before prompting.
+        permissionGranted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
         if (!permissionGranted) {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
     // Severe heat: stop streaming and unbind immediately.
+    // When the phone cools, rebind the preview (streaming
+    // stays off until the user presses Start again) instead
+    // of leaving a black viewfinder forever (v1.5.22).
     LaunchedEffect(thermalGuard) {
         thermalGuard?.tier?.collect { tier ->
             if (tier == com.shadow.agent.core.ThermalTier.SEVERE) {
-                stopStreaming(
-                    "Phone zyada garam hai — camera band kar diya."
-                )
-                unbindAll()
+                if (!thermalBlocked) {
+                    thermalBlocked = true
+                    state.generation.incrementAndGet()
+                    stopStreaming(
+                        "Phone zyada garam hai — " +
+                            "camera band kar diya."
+                    )
+                    unbindAll()
+                }
+            } else if (thermalBlocked) {
+                thermalBlocked = false
+                status = null
+                bindEpoch++
             }
         }
     }
 
-    val latestFrozenBitmap = rememberUpdatedState(frozenBitmap)
+    // ON_STOP unbinds (sensor off in background); ON_START
+    // rebinds (v1.5.22 — before, returning left a black
+    // viewfinder with a Live badge and Stop->Start could
+    // not recover because nothing ever rebound).
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                holder.streaming = false
-                unbindAll()
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    state.generation.incrementAndGet()
+                    streaming = false
+                    state.freezeRequested.set(false)
+                    unbindAll()
+                }
+                Lifecycle.Event.ON_START -> {
+                    if (state.active.get()) bindEpoch++
+                }
+                else -> Unit
             }
         }
         activity?.lifecycle?.addObserver(observer)
         onDispose {
             activity?.lifecycle?.removeObserver(observer)
-            holder.streaming = false
-            unbindAll()
-            latestFrozenBitmap.value?.recycle()
         }
     }
 
     val previewView = remember { PreviewView(context) }
 
-    // (Re)bind on permission / lens change.
-    LaunchedEffect(permissionGranted, lens) {
-        if (!permissionGranted || activity == null) return@LaunchedEffect
+    // (Re)bind on permission / lens / rebind epoch (ON_START,
+    // thermal recovery, Start-while-unbound). Every attempt
+    // takes a generation; the async provider callback binds
+    // only if this attempt is still current, the tab is still
+    // visible and the lifecycle is started — otherwise the
+    // sensor stays off (v1.5.22 leave-tab/ON_STOP races).
+    LaunchedEffect(permissionGranted, lens, bindEpoch) {
+        if (!permissionGranted || activity == null) {
+            return@LaunchedEffect
+        }
+        if (thermalGuard?.tier?.value ==
+            com.shadow.agent.core.ThermalTier.SEVERE
+        ) {
+            thermalBlocked = true
+            status = "Phone zyada garam hai — camera band hai."
+            return@LaunchedEffect
+        }
+        val attempt = state.generation.incrementAndGet()
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener(
             {
+                if (!CameraFrameLogic.bindAllowed(
+                        screenActive = state.active.get(),
+                        attemptGeneration = attempt,
+                        currentGeneration = state.generation.get(),
+                        lifecycleStarted = activity.lifecycle
+                            .currentState
+                            .isAtLeast(Lifecycle.State.STARTED)
+                    )
+                ) {
+                    // Stale attempt: never bind. If this tab
+                    // is gone, dispose already unbound; if a
+                    // newer attempt exists, it owns binding.
+                    return@addListener
+                }
                 runCatching {
                     val provider = future.get()
-                    holder.provider = provider
+                    state.provider = provider
                     val preview = Preview.Builder().build().also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
+                        it.setSurfaceProvider(
+                            previewView.surfaceProvider
+                        )
                     }
                     val analysis = ImageAnalysis.Builder()
                         .setOutputImageFormat(
@@ -229,7 +367,7 @@ fun CameraScreen(container: AppContainer) {
                         Dispatchers.Default.asExecutor()
                     ) { imageProxy ->
                         when {
-                            holder.freezeRequested
+                            state.freezeRequested
                                 .compareAndSet(true, false) -> {
                                 val bitmap = captureFrozenBitmap(
                                     imageProxy,
@@ -239,11 +377,12 @@ fun CameraScreen(container: AppContainer) {
                                             .MAX_DIMENSION_PX
                                 )
                                 scope.launch(Dispatchers.Main) {
-                                    if (bitmap != null) {
+                                    if (!state.active.get()) {
+                                        bitmap?.recycle()
+                                    } else if (bitmap != null) {
                                         frozenBitmap?.recycle()
                                         frozenBitmap = bitmap
                                         frozen = true
-                                        holder.frozen = true
                                         status = null
                                     } else {
                                         status =
@@ -253,24 +392,39 @@ fun CameraScreen(container: AppContainer) {
                             }
                             CameraFrameLogic.shouldSendFrame(
                                 nowMs = System.currentTimeMillis(),
-                                lastSentMs = holder.lastAttemptMs.get(),
-                                fps = holder.fps,
-                                streaming = holder.streaming,
-                                frozen = holder.frozen
+                                lastSentMs =
+                                    state.lastAttemptMs.get(),
+                                fps = state.fpsMirror,
+                                streaming =
+                                    state.streamingState.value,
+                                frozen = state.frozenState.value
                             ) -> {
-                                holder.lastAttemptMs.set(
+                                state.lastAttemptMs.set(
                                     System.currentTimeMillis()
                                 )
-                                val jpeg = captureJpeg(
-                                    imageProxy,
-                                    thermalGuard?.policy
-                                        ?.maxVisionPx
-                                        ?: CameraFrameLogic
-                                            .MAX_DIMENSION_PX
-                                )
-                                if (jpeg != null) {
-                                    container.geminiLiveClient
-                                        .sendScreenImage(jpeg)
+                                if (!state.connectedMirror) {
+                                    // Honest drop accounting:
+                                    // frames are NOT silently
+                                    // discarded behind a Live
+                                    // badge any more.
+                                    state.noteDropped()
+                                    imageProxy.close()
+                                } else {
+                                    val jpeg = captureJpeg(
+                                        imageProxy,
+                                        thermalGuard?.policy
+                                            ?.maxVisionPx
+                                            ?: CameraFrameLogic
+                                                .MAX_DIMENSION_PX
+                                    )
+                                    val sent = jpeg != null &&
+                                        container.geminiLiveClient
+                                            .sendScreenImage(jpeg)
+                                    if (sent) {
+                                        state.noteSent()
+                                    } else {
+                                        state.noteDropped()
+                                    }
                                 }
                             }
                             else -> imageProxy.close()
@@ -287,8 +441,15 @@ fun CameraScreen(container: AppContainer) {
                     val camera = provider.bindToLifecycle(
                         activity, selector, preview, analysis
                     )
-                    holder.camera = camera
+                    state.camera = camera
+                    bound = true
                     hasFlashUnit = camera.cameraInfo.hasFlashUnit()
+                    if (status?.startsWith(
+                            "Camera khul nahi paya"
+                        ) == true
+                    ) {
+                        status = null
+                    }
                     if (CameraFrameLogic.flashEffective(
                             flashOn, hasFlashUnit
                         )
@@ -298,6 +459,7 @@ fun CameraScreen(container: AppContainer) {
                         }
                     }
                 }.onFailure {
+                    bound = false
                     status = "Camera khul nahi paya: " +
                         (it.message ?: it.javaClass.simpleName)
                 }
@@ -307,8 +469,8 @@ fun CameraScreen(container: AppContainer) {
     }
 
     // Torch follows the toggle only when a flash unit exists.
-    LaunchedEffect(flashOn, hasFlashUnit, lens) {
-        val camera = holder.camera ?: return@LaunchedEffect
+    LaunchedEffect(flashOn, hasFlashUnit, lens, bound) {
+        val camera = state.camera ?: return@LaunchedEffect
         runCatching {
             camera.cameraControl.enableTorch(
                 CameraFrameLogic.flashEffective(flashOn, hasFlashUnit)
@@ -345,7 +507,9 @@ fun CameraScreen(container: AppContainer) {
                         factory = { previewView },
                         modifier = Modifier.fillMaxSize()
                     )
-                    frozenBitmap?.let { bitmap ->
+                    frozenBitmap?.takeIf {
+                        !it.isRecycled
+                    }?.let { bitmap ->
                         Image(
                             bitmap = bitmap.asImageBitmap(),
                             contentDescription = "Frozen frame",
@@ -353,13 +517,29 @@ fun CameraScreen(container: AppContainer) {
                             modifier = Modifier.fillMaxSize()
                         )
                     }
-                    // At most one tiny badge: Live while
-                    // streaming, else a short status if any.
-                    val badge = when {
-                        streaming -> "Live Vision"
-                        frozen -> "Frozen"
-                        else -> status
-                    }
+                    // At most one tiny badge, honest about
+                    // state (v1.5.22): "Live Vision" only
+                    // when frames are really being sent;
+                    // connecting/disconnected/dropped frames
+                    // are said out loud.
+                    val actuallyLive =
+                        CameraFrameLogic.isActuallyLive(
+                            streaming = streaming,
+                            bound = bound,
+                            connected = connection ==
+                                ConnectionState.CONNECTED,
+                            framesSent = framesSent
+                        )
+                    val badge = CameraFrameLogic.liveBadge(
+                        streaming = streaming,
+                        bound = bound,
+                        connected = connection ==
+                            ConnectionState.CONNECTED,
+                        framesSent = framesSent,
+                        framesDropped = framesDropped,
+                        frozen = frozen,
+                        status = status
+                    )
                     if (badge != null) {
                         Row(
                             modifier = Modifier
@@ -378,7 +558,7 @@ fun CameraScreen(container: AppContainer) {
                             verticalAlignment =
                                 Alignment.CenterVertically
                         ) {
-                            if (streaming) {
+                            if (actuallyLive) {
                                 Box(
                                     Modifier.size(7.dp)
                                         .clip(CircleShape)
@@ -432,6 +612,7 @@ fun CameraScreen(container: AppContainer) {
                 label = "Flip",
                 active = false
             ) {
+                bound = false
                 lens = CameraFrameLogic.toggled(lens)
                 if (lens == CameraFrameLogic.Lens.FRONT) {
                     flashOn = false
@@ -469,10 +650,11 @@ fun CameraScreen(container: AppContainer) {
                     frozenBitmap?.recycle()
                     frozenBitmap = null
                     frozen = false
-                    holder.frozen = false
                     status = null
+                } else if (!bound) {
+                    status = "Camera khul raha hai..."
                 } else {
-                    holder.freezeRequested.set(true)
+                    state.freezeRequested.set(true)
                 }
             }
         }
@@ -494,13 +676,15 @@ fun CameraScreen(container: AppContainer) {
                         ConnectionState.CONNECTED
                     ) {
                         container.connectLive()
-                        status = "Live connect ho raha hai..."
-                    } else {
-                        status = null
                     }
-                    holder.lastAttemptMs.set(-1L)
+                    status = null
+                    // Stop->Start after ON_STOP/thermal must
+                    // recover: if the preview is unbound,
+                    // force a rebind instead of streaming
+                    // into a black viewfinder (v1.5.22).
+                    if (!bound) bindEpoch++
+                    state.resetFrameCounters()
                     streaming = true
-                    holder.streaming = true
                 }
             },
             colors = ButtonDefaults.buttonColors(

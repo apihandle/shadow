@@ -43,6 +43,20 @@ class NovaShareReceiverActivity : androidx.appcompat.app.AppCompatActivity() {
     private var status by mutableStateOf<String?>("Share mil gaya...")
     private var replyBaseline by mutableStateOf<Int?>(null)
 
+    /**
+     * Share awaiting explicit user confirmation (v1.5.22):
+     * this activity is exported, so nothing connects to
+     * Gemini Live or sends content until the user taps
+     * "Gemini ko bhejo" on the sheet.
+     */
+    private var pendingShare by mutableStateOf<PendingShare?>(null)
+
+    private data class PendingShare(
+        val kind: TextShareLogic.ShareKind,
+        val sharedText: TextShareLogic.Sanitized,
+        val streamUri: Uri?
+    )
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val container = (application as ShadowApplication).container
@@ -63,8 +77,12 @@ class NovaShareReceiverActivity : androidx.appcompat.app.AppCompatActivity() {
                     status = status,
                     reply = reply,
                     chips = emptyList(),
-                    approveLabel = null,
-                    onApprove = {},
+                    approveLabel = if (pendingShare != null) {
+                        "Gemini ko bhejo"
+                    } else {
+                        null
+                    },
+                    onApprove = { confirmPendingShare() },
                     onDismiss = { finish() }
                 )
             }
@@ -107,6 +125,20 @@ class NovaShareReceiverActivity : androidx.appcompat.app.AppCompatActivity() {
         val streamUri = IntentCompat.getParcelableExtra(
             intent, Intent.EXTRA_STREAM, Uri::class.java
         )
+        // Wait for the user's explicit tap; no Live connect,
+        // no sendText, no image/PDF read before that.
+        pendingShare = PendingShare(kind, sharedText, streamUri)
+        status = "Gemini ko bhejne se pehle confirm karo."
+    }
+
+    /** User tapped "Gemini ko bhejo": now connect + send. */
+    private fun confirmPendingShare() {
+        val pending = pendingShare ?: return
+        pendingShare = null
+        val container = (application as ShadowApplication).container
+        val kind = pending.kind
+        val sharedText = pending.sharedText
+        val streamUri = pending.streamUri
         status = "Nova taiyaar kar raha hai..."
         replyBaseline = container.geminiLiveClient.messages.value.size
         lifecycleScope.launch {

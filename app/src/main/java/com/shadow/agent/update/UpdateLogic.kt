@@ -19,7 +19,14 @@ data class ReleaseInfo(
     val sizeBytes: Long,
     val changelog: String,
     val rolloutPercentage: Int,
-    val forceUpdate: Boolean
+    val forceUpdate: Boolean,
+    /** Kill-switched releases are never offered, whatever else says. */
+    val killSwitched: Boolean = false,
+    /** Lifecycle status; only PUBLISHED may be offered. */
+    val status: String = "",
+    val minSupportedVersionCode: Int = 1,
+    /** Canary auto-halt froze this partial rollout. */
+    val autoHalted: Boolean = false
 )
 
 /** One Ed25519 public key from GET /api/v1/public/keys. */
@@ -92,6 +99,21 @@ object UpdateLogic {
     const val KEYS_URL =
         "https://shadowx-api-bice.vercel.app/api/v1/public/keys"
     const val CHANNEL = "STABLE"
+
+    /**
+     * Pinned ROOT signing key (earliest platform key, fetched live
+     * from /public/keys on 2026-12-31 and baked in). The key list is
+     * only trusted when signed by this root; payload keys are only
+     * trusted from that root-signed list. Rotating the root itself
+     * therefore requires an app release with a new pin — a server
+     * (or MITM) can never substitute a new root on its own.
+     */
+    const val PINNED_ROOT_KID = "shadow-9c3284513962a7a6"
+    const val PINNED_ROOT_PUBLIC_KEY_BASE64 =
+        "a0hIVkDh2dEuLtP2f4JHohwofO9HRWgbOuXJCHN6hos="
+    /** SHA-256 hex of the raw 32-byte pinned root public key. */
+    const val PINNED_ROOT_FINGERPRINT_SHA256 =
+        "9c3284513962a7a62eeac357310ba0643a8c84dc83fbfc1901ab8255e924383d"
     const val AUTO_CHECK_THROTTLE_MS = 6L * 60 * 60 * 1000
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -132,9 +154,15 @@ object UpdateLogic {
             sizeBytes = str("sizeBytes", "size")?.toLongOrNull() ?: 0L,
             changelog = str("changelogMd", "releaseNotes", "changelog")
                 .orEmpty(),
-            rolloutPercentage = int("rolloutPercentage", "rolloutPercent")
-                ?: 100,
-            forceUpdate = bool("isForceUpdate", "forceUpdate", "mandatory")
+            rolloutPercentage = (int(
+                "rolloutPercentage", "rolloutPercent"
+            ) ?: 100).coerceIn(0, 100),
+            forceUpdate = bool("isForceUpdate", "forceUpdate", "mandatory"),
+            killSwitched = bool("isKillSwitched", "killSwitched"),
+            status = str("status").orEmpty().uppercase(),
+            minSupportedVersionCode =
+                int("minSupportedVersionCode") ?: 1,
+            autoHalted = !str("autoHaltedAt").isNullOrBlank()
         )
     }.getOrNull()
 
@@ -150,8 +178,9 @@ object UpdateLogic {
             SigningKeyInfo(
                 kid = kid,
                 publicKeyBase64 = key,
+                // Missing/unknown status is never trusted as ACTIVE.
                 status = o["status"]?.jsonPrimitive?.contentOrNull
-                    ?: "ACTIVE"
+                    ?.uppercase() ?: "UNKNOWN"
             )
         }
     }.getOrDefault(emptyList())
@@ -251,4 +280,58 @@ object UpdateLogic {
     fun progressPercent(downloaded: Long, total: Long): Int =
         if (total <= 0) 0 else
             ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+
+    /**
+     * Deterministic rollout bucket 0-99 from a local seed (install
+     * bucket id). Same seed -> same bucket on every check/device
+     * restart; the bucket (never the seed) is sent to the server.
+     */
+    fun rolloutBucketFor(seed: String): Int {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(seed.toByteArray(Charsets.UTF_8))
+        val value = ((digest[0].toInt() and 0xFF) shl 8) or
+            (digest[1].toInt() and 0xFF)
+        return value % 100
+    }
+
+    /**
+     * May this release be offered to this install? Only PUBLISHED,
+     * never kill-switched, inside the staged-rollout bucket (force
+     * below minSupportedVersionCode bypasses the bucket, never the
+     * kill-switch), and not a halted partial rollout.
+     */
+    fun isEligibleForInstall(
+        release: ReleaseInfo,
+        bucket: Int,
+        currentVersionCode: Int
+    ): Boolean {
+        if (release.killSwitched) return false
+        if (release.status != "PUBLISHED") return false
+        if (release.autoHalted && release.rolloutPercentage < 100) {
+            return false
+        }
+        if (bucket.coerceIn(0, 99) < release.rolloutPercentage) {
+            return true
+        }
+        return release.forceUpdate &&
+            currentVersionCode < release.minSupportedVersionCode
+    }
+
+    /** Latest-release URL carrying cohort bucket + current version. */
+    fun latestUrl(bucket: Int, currentVersionCode: Int): String =
+        LATEST_URL + "&bucket=" + bucket.coerceIn(0, 99) +
+            "&currentVersionCode=" + currentVersionCode
+
+    /** SHA-256 fingerprint (hex) of a raw Ed25519 public key. */
+    fun keyFingerprintSha256(publicKeyBase64: String): String? =
+        runCatching {
+            sha256Hex(java.util.Base64.getDecoder().decode(publicKeyBase64))
+        }.getOrNull()
+
+    /** True only for the exact pinned root key (kid + fingerprint). */
+    fun isPinnedRoot(key: SigningKeyInfo): Boolean =
+        key.kid == PINNED_ROOT_KID &&
+            keyFingerprintSha256(key.publicKeyBase64) ==
+            PINNED_ROOT_FINGERPRINT_SHA256
 }
+

@@ -12,7 +12,8 @@ export function originAllowed(origin: string | null, allowedOrigins: string[]): 
 }
 
 export function parseOrigins(raw: string | undefined): string[] {
-  return (raw ?? "https://shadowx.vercel.app")
+  return (raw ??
+    "https://shadowx-seven.vercel.app,https://shadowx-admin.vercel.app")
     .split(",").map((s) => s.trim()).filter(Boolean);
 }
 
@@ -55,7 +56,43 @@ export class SlidingWindowLimiter {
   }
 }
 
-/** Shared limiters (module-level = per serverless instance). */
+/** Shared limiters (module-level = per serverless instance). These are a
+ *  first brake only; support/telemetry also enforce DB-backed caps in
+ *  their routes so a fresh instance cannot reset the budget. */
 export const loginLimiter = new SlidingWindowLimiter(10, 15 * 60_000);
 export const heartbeatLimiter = new SlidingWindowLimiter(60, 60_000);
 export const crashLimiter = new SlidingWindowLimiter(30, 60_000);
+export const supportLimiter = new SlidingWindowLimiter(5, 60 * 60_000);
+export const telemetryLimiter = new SlidingWindowLimiter(60, 60_000);
+
+const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const IPV6_RE = /^[0-9a-fA-F:]+$/;
+function plausibleIp(value: string): string | null {
+  const v = value.trim().replace(/^\[|\]$/g, "");
+  if (IPV4_RE.test(v) && v.split(".").every((o) => Number(o) <= 255)) return v;
+  if (v.includes(":") && IPV6_RE.test(v)) return v.toLowerCase();
+  return null;
+}
+
+/** Client IP behind the platform proxy (Vercel). NEVER trust the first
+ *  X-Forwarded-For entry: a client can prepend arbitrary values and the
+ *  platform appends the real peer last. Prefer x-real-ip (set by the
+ *  platform edge, not forwarded from the client), else the LAST XFF
+ *  entry. Anything unparseable is "unknown" so spoofed headers share
+ *  one rate-limit bucket instead of minting fresh ones. */
+export function parseClientIp(headers: {
+  get(name: string): string | null;
+}): string {
+  const real = headers.get("x-real-ip");
+  if (real) {
+    const ip = plausibleIp(real.split(",").pop() ?? "");
+    if (ip) return ip;
+  }
+  const xff = headers.get("x-forwarded-for");
+  if (xff) {
+    const parts = xff.split(",");
+    const ip = plausibleIp(parts[parts.length - 1] ?? "");
+    if (ip) return ip;
+  }
+  return "unknown";
+}

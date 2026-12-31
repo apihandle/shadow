@@ -126,3 +126,84 @@ describe("RBAC + safety simulation + rollback plan", () => {
     expect(plan.restore).toEqual([{ name: "pay", priority: 50 }]);
   });
 });
+
+import {
+  MAX_LOCKOUT_MINUTES, releaseEligibleFor, selectLatestRelease,
+  totpStep, totpStepAcceptable, type PublicReleaseLike,
+} from "./logic";
+import { parseClientIp, parseOrigins } from "./guards";
+
+describe("lockout cap (no permanent DoS)", () => {
+  it("cooldown never exceeds the cap however many failures", () => {
+    const now = new Date("2026-12-31T10:00:00Z");
+    for (const failedAttempts of [5, 8, 20, 100]) {
+      const d = evaluateLockout({ failedAttempts, lastFailureAt: now, now });
+      expect(d.locked).toBe(true);
+      expect(d.retryAfterSeconds).toBeLessThanOrEqual(MAX_LOCKOUT_MINUTES * 60);
+    }
+  });
+});
+
+describe("public release selection (kill-switch + staged rollout)", () => {
+  const rel = (over: Partial<PublicReleaseLike>): PublicReleaseLike => ({
+    versionCode: 31, status: "PUBLISHED", isKillSwitched: false,
+    isForceUpdate: false, rolloutPercentage: 100,
+    minSupportedVersionCode: 1, autoHaltedAt: null,
+    publishedAt: new Date("2026-12-30T00:00:00Z"), ...over,
+  });
+  it("never serves STAGED/DRAFT/ARCHIVED or kill-switched", () => {
+    for (const status of ["STAGED", "DRAFT", "ARCHIVED"]) {
+      expect(releaseEligibleFor(rel({ status }), { bucket: 0 })).toBe(false);
+    }
+    expect(releaseEligibleFor(rel({ isKillSwitched: true }), { bucket: 0 })).toBe(false);
+    expect(releaseEligibleFor(rel({ publishedAt: null }), { bucket: 0 })).toBe(false);
+  });
+  it("enforces rollout bucket deterministically with older fallback", () => {
+    const newest = rel({ versionCode: 31, rolloutPercentage: 10 });
+    const older = rel({ versionCode: 30, rolloutPercentage: 100 });
+    expect(selectLatestRelease([newest, older], { bucket: 5 })?.versionCode).toBe(31);
+    expect(selectLatestRelease([newest, older], { bucket: 50 })?.versionCode).toBe(30);
+    expect(selectLatestRelease([newest], { bucket: 50 })).toBeNull();
+    expect(releaseEligibleFor(rel({ rolloutPercentage: 0 }), { bucket: 0 })).toBe(false);
+  });
+  it("force below minSupported bypasses bucket, never kill-switch", () => {
+    const forced = rel({
+      rolloutPercentage: 0, isForceUpdate: true, minSupportedVersionCode: 30,
+    });
+    expect(releaseEligibleFor(forced, { bucket: 99, currentVersionCode: 29 })).toBe(true);
+    expect(releaseEligibleFor(forced, { bucket: 99, currentVersionCode: 30 })).toBe(false);
+    expect(releaseEligibleFor(
+      { ...forced, isKillSwitched: true }, { bucket: 0, currentVersionCode: 1 },
+    )).toBe(false);
+  });
+  it("halted partial rollout offers nothing new", () => {
+    expect(releaseEligibleFor(
+      rel({ rolloutPercentage: 50, autoHaltedAt: new Date() }), { bucket: 0 },
+    )).toBe(false);
+  });
+});
+
+describe("totp replay + client ip + origins", () => {
+  it("step must strictly increase", () => {
+    const step = totpStep(1_767_000_000_000, 0);
+    expect(totpStepAcceptable(step, null)).toBe(true);
+    expect(totpStepAcceptable(step, step)).toBe(false);
+    expect(totpStepAcceptable(step, step + 1)).toBe(false);
+    expect(totpStepAcceptable(step + 1, step)).toBe(true);
+  });
+  it("x-real-ip wins; spoofed first XFF entry is ignored", () => {
+    const h = (m: Record<string, string>) => ({ get: (n: string) => m[n] ?? null });
+    expect(parseClientIp(h({ "x-real-ip": "203.0.113.7" }))).toBe("203.0.113.7");
+    expect(parseClientIp(h({
+      "x-forwarded-for": "1.2.3.4, 198.51.100.9",
+    }))).toBe("198.51.100.9");
+    expect(parseClientIp(h({ "x-forwarded-for": "not-an-ip" }))).toBe("unknown");
+    expect(parseClientIp(h({}))).toBe("unknown");
+  });
+  it("default CORS origins are the real web/admin origins", () => {
+    expect(parseOrigins(undefined)).toEqual([
+      "https://shadowx-seven.vercel.app",
+      "https://shadowx-admin.vercel.app",
+    ]);
+  });
+});

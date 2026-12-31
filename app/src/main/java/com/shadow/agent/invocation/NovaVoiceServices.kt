@@ -7,6 +7,7 @@ import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
+import com.shadow.agent.safety.InternalLaunchTokens
 
 /**
  * System default-assistant registration (v1.5.3). OS-triggered
@@ -36,6 +37,11 @@ class NovaVoiceInteractionSession(
             ).addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
+            ).putExtra(
+                // One-time internal token (v1.5.22): our own
+                // session launching the exported assist sheet.
+                InternalLaunchTokens.EXTRA_TOKEN,
+                InternalLaunchTokens.mint()
             )
             service.startActivity(intent)
         }

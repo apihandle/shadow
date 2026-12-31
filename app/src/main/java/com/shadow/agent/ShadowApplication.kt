@@ -531,6 +531,11 @@ class AppContainer(application: ShadowApplication) {
                 running = false, rms = 0f, confidence = 0f,
                 normalizedEnergy = 0f, gateOpen = false,
                 gateFrames = 0,
+                micCaptureActive = false,
+                engineState = com.shadow.agent.invocation
+                    .WakeEngineState.PAUSED,
+                pauseReason = com.shadow.agent.invocation
+                    .SleepCommandLogic.STANDBY_REASON,
                 reason = com.shadow.agent.invocation
                     .SleepCommandLogic.STANDBY_REASON
             )
@@ -628,6 +633,11 @@ class AppContainer(application: ShadowApplication) {
             audioRouter = audioRouter,
             brainContextProvider = {
                 novaBrainRepository.contextBlock("")
+            },
+            onUserInstruction = { text, startedAtMs ->
+                toolExecutor.noteUserInstruction(
+                    text, startedAtMs
+                )
             }
         )
     }
@@ -667,6 +677,10 @@ class AppContainer(application: ShadowApplication) {
     fun handleUserText(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        // Real user instruction (v1.5.22): resumes the
+        // emergency latch, records exact-instruction
+        // provenance for confirmations.
+        toolExecutor.noteUserInstruction(trimmed)
         val local = LocalCommandRouter.parse(trimmed)
         if (local != null) {
             applicationScope.launch {

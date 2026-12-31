@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.isActive
 import com.shadow.agent.AppContainer
 import com.shadow.agent.core.OnboardingLogic
 import com.shadow.agent.live.ChatRole
@@ -94,7 +95,14 @@ import kotlinx.coroutines.withContext
 fun StudyScreen(
     container: AppContainer,
     onExit: () -> Unit,
-    onOpenApiKeySettings: () -> Unit = {}
+    onOpenApiKeySettings: () -> Unit = {},
+    /**
+     * Reports whether THIS Study visit turned DND on (true)
+     * or found it already on under someone else's ownership
+     * (false). MainActivity owns restoring on every exit
+     * path, including Study -> Settings -> Back (v1.5.22).
+     */
+    onStudyDndOwnership: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = LocalShadowPalette.current
@@ -142,9 +150,16 @@ fun StudyScreen(
             }
         if (prefs?.studyDndOptIn == true &&
             com.shadow.agent.focus.StudyDndManager
-                .hasPolicyAccess(context)
+                .hasPolicyAccess(context) &&
+            // Left Study while prefs were loading: do not
+            // turn DND on behind the user's back.
+            isActive
         ) {
-            container.studyDndManager.enable()
+            val outcome = container.studyDndManager.enable()
+            onStudyDndOwnership(
+                com.shadow.agent.focus.StudyDndLogic
+                    .visitOwnsDnd(outcome)
+            )
         }
     }
     LaunchedEffect(editOpen) {
@@ -407,14 +422,10 @@ fun StudyScreen(
     }
 
     fun exitStudy() {
-        // Restore normal mode (reconnects live, or just stores the
-        // mode for the next connect while offline).
-        client.reconnectWithMode(false, profile)
-        // Auto-restore the exact prior DND filter (v1.5.9);
-        // no-op when no Nova DND session is active.
-        container.applicationScope.launch {
-            container.studyDndManager.disable()
-        }
+        // MainActivity's onExit restores normal mode AND the
+        // prior DND filter (only when this visit owns it) —
+        // one central exit path for the exit button, back,
+        // rail, wake and Study -> Settings -> Back alike.
         onExit()
     }
 

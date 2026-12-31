@@ -385,16 +385,16 @@ fun SettingsScreen(
             scope.launch {
                 container.preferencesStore.setWakeWordOptIn(true)
                 com.shadow.agent.invocation.NovaWakeWordService
-                    .start(context)
+                    .start(context, userInitiated = true)
             }
         } else {
-            com.shadow.agent.invocation.WakeWordRuntime.publish(
-                com.shadow.agent.invocation.WakeWordRuntime.Status(
-                    running = false,
-                    reason = "Mic permission nahi mili — " +
+            com.shadow.agent.invocation.WakeWordRuntime.update {
+                com.shadow.agent.invocation.WakeWordRuntime.error(
+                    it,
+                    "Mic permission nahi mili — " +
                         "wake word nahi chal sakta"
                 )
-            )
+            }
         }
     }
     val accessibilityOn = accessibilityConnected ||
@@ -1761,7 +1761,10 @@ fun SettingsScreen(
                                     if (enabled) {
                                         com.shadow.agent.invocation
                                             .NovaWakeWordService
-                                            .start(context)
+                                            .start(
+                                                context,
+                                                userInitiated = true
+                                            )
                                     } else {
                                         stopWakeTest(false)
                                         com.shadow.agent.invocation
@@ -1824,12 +1827,12 @@ fun SettingsScreen(
                 )
                 Text(
                     "Sensitivity threshold: " +
-                        String.format("%.2f", prefs?.wakeThreshold ?: 0.58f) +
+                        String.format("%.2f", prefs?.wakeThreshold ?: 0.55f) +
                         " (kam = zyada sensitive; 1 strong hit (+0.10) ya 2 lagatar hit)",
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Slider(
-                    value = prefs?.wakeThreshold ?: 0.58f,
+                    value = prefs?.wakeThreshold ?: 0.55f,
                     onValueChange = { v ->
                         wakeTestEngine.value?.threshold = v
                         scope.launch {
@@ -1837,7 +1840,7 @@ fun SettingsScreen(
                                 .setWakeThreshold(v)
                         }
                     },
-                    valueRange = 0.35f..0.90f
+                    valueRange = 0.30f..0.90f
                 )
                 Text(
                     "Raw RMS (mic): " +
@@ -2009,7 +2012,7 @@ fun SettingsScreen(
                                     "Wake word suna gaya!"
                             }
                         engine.threshold =
-                            prefs?.wakeThreshold ?: 0.58f
+                            prefs?.wakeThreshold ?: 0.55f
                         engine.softVoiceBoost =
                             prefs?.softVoiceBoost
                                 ?: SoftVoiceBoost.DEFAULT
@@ -2060,6 +2063,91 @@ fun SettingsScreen(
                         if (wakeTestRunning) "Test band karo"
                         else "Wake word test shuru karo"
                     )
+                }
+                Spacer(Modifier.height(14.dp))
+                // Wake Word & Audio diagnostics (v1.5.22):
+                // live WakeWordRuntime state, zero mock. RMS /
+                // score come from the running service, or the
+                // test meter while it owns the mic.
+                Text(
+                    "Wake Word & Audio diagnostics",
+                    color = ShadowTextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                val diagRms = if (wakeTestRunning) {
+                    wakeTestRms
+                } else {
+                    wakeStatus.liveRms
+                }
+                val diagScore = if (wakeTestRunning) {
+                    wakeTestScore
+                } else {
+                    wakeStatus.liveScore
+                }
+                Text(
+                    "Service: " + wakeStatus.serviceState.name,
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Text(
+                    "Mic Capture: " + wakeStatus.micCaptureText,
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Text(
+                    "Engine: " + wakeStatus.engineStateText,
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Text(
+                    "Model: " + wakeStatus.modelState.name,
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Text(
+                    "Live RMS: " +
+                        String.format("%.3f", diagRms),
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                LinearProgressIndicator(
+                    progress = {
+                        (diagRms * 4f).coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "Live Wake Score: " +
+                        String.format("%.2f", diagScore) +
+                        " / Threshold " + String.format(
+                            "%.2f",
+                            prefs?.wakeThreshold ?: 0.55f
+                        ),
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                LinearProgressIndicator(
+                    progress = { diagScore.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "Last Error: " +
+                        (wakeStatus.lastError ?: "none"),
+                    color = if (wakeStatus.lastError != null) {
+                        ShadowAmber
+                    } else {
+                        ShadowTextSecondary
+                    },
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = {
+                    if (prefs?.wakeWordOptIn == true) {
+                        com.shadow.agent.invocation
+                            .NovaWakeWordService
+                            .restart(context)
+                    } else {
+                        wakeTestMessage =
+                            "Pehle wake word ON karo, phir restart"
+                    }
+                }) {
+                    Text("Restart Wake Word Service")
                 }
                 Spacer(Modifier.height(14.dp))
                 Row(

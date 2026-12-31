@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -35,11 +36,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import com.shadow.agent.core.LaunchRoute
 import com.shadow.agent.core.OnboardingLogic
 import com.shadow.agent.core.PermissionLogic
 import com.shadow.agent.ui.home.HomeScreen
+import com.shadow.agent.ui.home.HomeTabState
+import com.shadow.agent.ui.nav.NovaTab
 import com.shadow.agent.ui.onboarding.OnboardingScreen
 import com.shadow.agent.ui.onboarding.PermissionChecklistScreen
 import com.shadow.agent.ui.onboarding.readPermissionChecklist
@@ -86,16 +90,9 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         // AdminSync (v1.5.19): signed config/catalog/rules sync,
         // launch-throttled, silent offline.
         container.adminSyncManager.syncOnLaunch()
-        // Hey Nova wake word (v1.5.13): re-arm on app open if
-        // the user opted in (foreground start, guards re-checked
-        // inside the service/engine).
-        container.applicationScope.launch {
-            val prefs = container.preferencesStore.preferences.first()
-            if (prefs.wakeWordOptIn) {
-                com.shadow.agent.invocation.NovaWakeWordService
-                    .start(this@MainActivity)
-            }
-        }
+        // Hey Nova wake word: re-arm on app open (see
+        // ensureWakeWordStarted; no Home-card dependency).
+        ensureWakeWordStarted()
         setContent {
             ShadowRoot(container = container)
         }
@@ -123,23 +120,72 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         // Nova herself (stack/loop); in-app UI owns it here.
         com.shadow.agent.overlay.OverlayVisibility
             .setMainActivityForeground(true)
-        // Wake word (v1.5.14): re-arm on every foreground return
-        // when opted in (service.start checks mic permission and
-        // publishes the exact reason if it cannot start).
-        val container = (application as ShadowApplication).container
-        container.applicationScope.launch {
-            val prefs = container.preferencesStore.preferences.first()
-            if (prefs.wakeWordOptIn) {
-                com.shadow.agent.invocation.NovaWakeWordService
-                    .start(this@MainActivity)
-            }
-        }
+        // Wake word (v1.5.22): auto-start on EVERY foreground
+        // return when enabled + RECORD_AUDIO granted. This
+        // lives in MainActivity, not Home: the v1.5.21 Home
+        // Voice-card removal must not affect wake listening.
+        ensureWakeWordStarted()
         // Foreground host for BiometricPrompt (v1.5.6 Tier-2 gate).
         com.shadow.agent.security.BiometricGate.register(this)
         // Semantic haptics (v1.5.12): decor view for view-less
         // cues (Emergency Stop) while Nova is on screen.
         com.shadow.agent.core.NovaHapticsController
             .registerForegroundView(window.decorView)
+    }
+
+    /**
+     * Wake auto-start (v1.5.22): foreground context, so the
+     * microphone FGS start is legal. Decision is the pure
+     * [com.shadow.agent.invocation.WakeAutoStartLogic]:
+     * enabled + RECORD_AUDIO granted + no Stop latch ->
+     * start; enabled without mic permission publishes the
+     * exact diagnostic instead of dying silently.
+     */
+    private fun ensureWakeWordStarted() {
+        val container = (application as ShadowApplication).container
+        container.applicationScope.launch {
+            val prefs = container.preferencesStore.preferences.first()
+            val micGranted = androidx.core.content.ContextCompat
+                .checkSelfPermission(
+                    this@MainActivity,
+                    android.Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager
+                    .PERMISSION_GRANTED
+            when (com.shadow.agent.invocation.WakeAutoStartLogic
+                .decide(
+                    wakeWordEnabled = prefs.wakeWordOptIn,
+                    recordAudioGranted = micGranted,
+                    stopOptOutLatched = com.shadow.agent
+                        .invocation.NovaWakeWordService
+                        .stopOptOutLatched
+                )
+            ) {
+                com.shadow.agent.invocation.WakeAutoStartLogic
+                    .Decision.START ->
+                    com.shadow.agent.invocation
+                        .NovaWakeWordService
+                        .start(this@MainActivity)
+                com.shadow.agent.invocation.WakeAutoStartLogic
+                    .Decision.NO_MIC_PERMISSION ->
+                    com.shadow.agent.invocation.WakeWordRuntime
+                        .update {
+                            com.shadow.agent.invocation
+                                .WakeWordRuntime.error(
+                                    it,
+                                    com.shadow.agent.invocation
+                                        .WakeWordRuntime.reasonFor(
+                                            com.shadow.agent
+                                                .invocation
+                                                .NovaWakeWordEngine
+                                                .StartResult
+                                                .NO_PERMISSION
+                                        ),
+                                    prefs.wakeThreshold
+                                )
+                        }
+                else -> Unit // opted out / Stop latched
+            }
+        }
     }
 
     override fun onPause() {
@@ -165,6 +211,30 @@ private fun ShadowRoot(container: AppContainer) {
     val thermalBanner = com.shadow.agent.core.ThermalLogic
         .policyFor(thermalTier).banner
     var screen by remember { mutableStateOf(RootScreen.SPLASH) }
+    // Hoisted tab state (v1.5.22): Chat/Brain/Camera/Home
+    // state lives at the root, so tab switches and
+    // Settings/Study excursions no longer destroy it. The
+    // selected tab also survives config change/process death
+    // via rememberSaveable; attachment/turn content is
+    // RAM-only by design and is not persisted.
+    var savedTabName by rememberSaveable {
+        mutableStateOf(NovaTab.HOME.name)
+    }
+    val homeTabState = remember {
+        HomeTabState(NovaTab.fromName(savedTabName))
+    }
+    LaunchedEffect(homeTabState.tabState.value) {
+        savedTabName = homeTabState.tabState.value.name
+    }
+    DisposableEffect(homeTabState) {
+        onDispose { homeTabState.cancel() }
+    }
+    // Study-visit tracking for DND restore (v1.5.22): a visit
+    // starts on entering Study and ends only on returning
+    // Home — Study -> Settings keeps it active, Settings ->
+    // Back/Home ends it and restores DND if the visit owns it.
+    var studyVisitActive by remember { mutableStateOf(false) }
+    var studyVisitOwnsDnd by remember { mutableStateOf(false) }
     // Permission checklist origin: null = mandatory first-open
     // showing (no back), HOME/SETTINGS = opened from there.
     var permissionsFrom by remember {
@@ -178,20 +248,46 @@ private fun ShadowRoot(container: AppContainer) {
         else -> preferences?.appearanceMode ?: ThemeLogic.DEFAULT
     }
 
-    // Rail navigation helpers (v1.5.12): leaving Study restores
-    // normal mode + prior DND filter, exactly like predictive
-    // back; entering Study/Settings just switches the route.
+    // Central Study exit (v1.5.22): EVERY path back Home —
+    // Study exit button, predictive back, rail Home, wake,
+    // and Study -> Settings -> Back (which used to leak the
+    // Study DND filter) — funnels through here. Normal mode
+    // is restored when in Study mode; DND is restored only
+    // when this Study visit actually turned it on, so a
+    // manually-enabled DND is never switched off by leaving
+    // Settings that was entered from Home.
     fun goHome() {
         val client = container.geminiLiveClient
-        if (client.isStudyMode) {
+        if (studyVisitActive && client.isStudyMode) {
             client.reconnectWithMode(
                 false, client.currentStudyProfile
             )
+        }
+        if (com.shadow.agent.focus.StudyDndLogic
+                .shouldRestoreOnStudyExit(
+                    studyVisitActive = studyVisitActive,
+                    visitOwnsDnd = studyVisitOwnsDnd
+                )
+        ) {
             container.applicationScope.launch {
                 container.studyDndManager.disable()
             }
         }
+        studyVisitActive = false
+        studyVisitOwnsDnd = false
         screen = RootScreen.HOME
+    }
+
+    fun enterStudy() {
+        // Re-entering Study from Settings mid-visit (rail)
+        // must keep DND ownership: the re-run enable will
+        // report ALREADY_ON, which must not erase the fact
+        // that this visit turned DND on.
+        if (!studyVisitActive) {
+            studyVisitActive = true
+            studyVisitOwnsDnd = false
+        }
+        screen = RootScreen.STUDY
     }
 
     // Wake dispatch (v1.5.21): "Hey Nova" while Nova is
@@ -206,6 +302,16 @@ private fun ShadowRoot(container: AppContainer) {
                     currentScreen == RootScreen.SETTINGS ||
                     currentScreen == RootScreen.STUDY
                 ) {
+                    // Inner tab follows too (v1.5.22): wake
+                    // from Camera/Brain/Chat or Settings
+                    // lands on the Home tab, not back on
+                    // whatever tab was open. Set here as
+                    // well as in HomeScreen because the
+                    // wake flow has no replay for a
+                    // HomeScreen composed after the emit.
+                    homeTabState.tabState.value =
+                        com.shadow.agent.ui.nav.NovaNavLogic
+                            .wakeTarget()
                     goHome()
                 }
             }
@@ -260,7 +366,7 @@ private fun ShadowRoot(container: AppContainer) {
                     )
                     NavigationRailItem(
                         selected = screen == RootScreen.STUDY,
-                        onClick = { screen = RootScreen.STUDY },
+                        onClick = { enterStudy() },
                         icon = {
                             Icon(
                                 Icons.Filled.School,
@@ -300,16 +406,9 @@ private fun ShadowRoot(container: AppContainer) {
                     if (screen == RootScreen.PERMISSIONS) {
                         screen = permissionsFrom ?: RootScreen.HOME
                     } else {
-                    val client = container.geminiLiveClient
-                    if (client.isStudyMode) {
-                        client.reconnectWithMode(
-                            false, client.currentStudyProfile
-                        )
-                        container.applicationScope.launch {
-                            container.studyDndManager.disable()
-                        }
-                    }
-                    screen = RootScreen.HOME
+                        // Settings/Study back: central exit
+                        // restores Study mode + owned DND.
+                        goHome()
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     // Gesture cancelled: stay on the sub-screen.
@@ -384,7 +483,8 @@ private fun ShadowRoot(container: AppContainer) {
                     onOpenApiKeySettings = {
                         screen = RootScreen.SETTINGS
                     },
-                    onOpenStudy = { screen = RootScreen.STUDY },
+                    onOpenStudy = { enterStudy() },
+                    state = homeTabState,
                     onOpenPermissions = {
                         permissionsFrom = RootScreen.HOME
                         screen = RootScreen.PERMISSIONS
@@ -397,22 +497,46 @@ private fun ShadowRoot(container: AppContainer) {
                         screen = RootScreen.PERMISSIONS
                     },
                     onBack = {
-                        // Settings can be reached from Study Mode
-                        // (Add API Key); going Home restores normal.
-                        val client = container.geminiLiveClient
-                        if (client.isStudyMode) {
-                            client.reconnectWithMode(
-                                false, client.currentStudyProfile
-                            )
-                        }
-                        screen = RootScreen.HOME
+                        // Settings can be reached from Study
+                        // Mode (Add API Key); going Home ends
+                        // the Study visit and restores normal
+                        // mode + the DND filter it owns
+                        // (v1.5.22: this path used to leak DND).
+                        goHome()
                     }
                 )
                 RootScreen.STUDY -> StudyScreen(
                     container = container,
-                    onExit = { screen = RootScreen.HOME },
+                    onExit = { goHome() },
                     onOpenApiKeySettings = {
+                        // Visit stays active in Settings;
+                        // Back from there ends it via goHome.
                         screen = RootScreen.SETTINGS
+                    },
+                    onStudyDndOwnership = { owns ->
+                        if (com.shadow.agent.focus
+                                .StudyDndLogic
+                                .shouldRestoreLateEnable(
+                                    studyVisitActive =
+                                        studyVisitActive,
+                                    visitOwnsDnd = owns
+                                )
+                        ) {
+                            // Enable landed after the user
+                            // already left Study: restore
+                            // immediately, never leak.
+                            container.applicationScope.launch {
+                                container.studyDndManager
+                                    .disable()
+                            }
+                        } else if (owns) {
+                            // Only ever set ownership, never
+                            // clear it here: re-entering Study
+                            // mid-visit reports ALREADY_ON,
+                            // which must not erase ownership
+                            // from the first entry.
+                            studyVisitOwnsDnd = true
+                        }
                     }
                 )
             }

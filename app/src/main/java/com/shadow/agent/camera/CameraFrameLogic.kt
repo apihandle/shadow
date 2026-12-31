@@ -50,4 +50,64 @@ object CameraFrameLogic {
      */
     fun flashEffective(requested: Boolean, hasFlashUnit: Boolean): Boolean =
         requested && hasFlashUnit
+
+    /**
+     * Async-bind guard (v1.5.22): a CameraX provider future that
+     * completes after the tab/sheet was left (or after ON_STOP /
+     * a newer bind attempt) must NOT bind — that was the sensor
+     * staying on after leaving Camera. Bind only while the
+     * screen is still active, this attempt is still the current
+     * generation, and the lifecycle is at least STARTED.
+     */
+    fun bindAllowed(
+        screenActive: Boolean,
+        attemptGeneration: Int,
+        currentGeneration: Int,
+        lifecycleStarted: Boolean
+    ): Boolean = screenActive && lifecycleStarted &&
+        attemptGeneration == currentGeneration
+
+    /**
+     * True only when frames are really reaching the Live
+     * session: streaming intent alone (or a bound preview with
+     * a dead connection) is NOT "Live Vision".
+     */
+    fun isActuallyLive(
+        streaming: Boolean,
+        bound: Boolean,
+        connected: Boolean,
+        framesSent: Long
+    ): Boolean = streaming && bound && connected &&
+        framesSent > 0L
+
+    /**
+     * The one tiny viewfinder badge, honest about state
+     * (v1.5.22): "Live Vision" only via [isActuallyLive];
+     * connecting / disconnected / dropped frames are said out
+     * loud instead of silently dropping frames behind a Live
+     * badge. Frozen wins over streaming (frames are paused);
+     * a plain [status] shows only when not streaming.
+     */
+    fun liveBadge(
+        streaming: Boolean,
+        bound: Boolean,
+        connected: Boolean,
+        framesSent: Long,
+        framesDropped: Long,
+        frozen: Boolean,
+        status: String?
+    ): String? = when {
+        frozen -> "Frozen"
+        !streaming -> status
+        !bound -> "Camera khul raha hai..."
+        !connected -> if (framesDropped > 0L) {
+            "Live connect nahi hua — $framesDropped frame drop"
+        } else {
+            "Live connect ho raha hai..."
+        }
+        framesSent <= 0L -> "Live shuru ho raha hai..."
+        framesDropped > 0L ->
+            "Live Vision · $framesDropped frame drop"
+        else -> "Live Vision"
+    }
 }

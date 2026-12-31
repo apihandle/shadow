@@ -235,8 +235,8 @@ class WakeWordV2Test {
 
     @Test
     fun defaults_threshold058Step100ms() {
-        assertEquals(0.58f, WakeWordConstants.THRESHOLD)
-        assertEquals(0.35f, WakeWordConstants.MIN_THRESHOLD)
+        assertEquals(0.55f, WakeWordConstants.THRESHOLD)
+        assertEquals(0.30f, WakeWordConstants.MIN_THRESHOLD)
         assertEquals(0.90f, WakeWordConstants.MAX_THRESHOLD)
         assertEquals(3500L, WakeWordConstants.COOLDOWN_MS)
         assertEquals(800L, WakeWordConstants.ECHO_COOLDOWN_MS)
@@ -245,7 +245,7 @@ class WakeWordV2Test {
         val stepMs = WakeWordConstants.STEP_SAMPLES * 1000 /
             WakeWordConstants.SAMPLE_RATE
         assertTrue(stepMs in 80..160)
-        assertEquals(0.58f, WakeWordConfig().threshold)
+        assertEquals(0.55f, WakeWordConfig().threshold)
         assertEquals(1600, WakeWordConfig().stepSamples)
         val prefs = ShadowPreferences(
             cursorTheme = "MINIMAL_WHITE",
@@ -254,7 +254,7 @@ class WakeWordV2Test {
             voicePreset = "Kore",
             liveModel = "gemini-live-1"
         )
-        assertEquals(0.58f, prefs.wakeThreshold)
+        assertEquals(0.55f, prefs.wakeThreshold)
     }
 
     @Test
@@ -264,18 +264,18 @@ class WakeWordV2Test {
         )
         assertEquals(1600, stale.stepSamples)
         // v1.5.21: config threshold never overrides 0.58.
-        assertEquals(0.58f, stale.threshold)
+        assertEquals(0.55f, stale.threshold)
         val inRange = WakeWordConfig.parse(
             """{"step_samples": 2560, "threshold": 0.30}"""
         )
         assertEquals(2560, inRange.stepSamples)
-        assertEquals(0.58f, inRange.threshold)
+        assertEquals(0.55f, inRange.threshold)
         // Even a stricter bundled config (0.80/0.90) does not
         // restore the old default; the user slider governs.
         val stricter = WakeWordConfig.parse(
             """{"threshold": 0.90}"""
         )
-        assertEquals(0.58f, stricter.threshold)
+        assertEquals(0.55f, stricter.threshold)
     }
 
     @Test

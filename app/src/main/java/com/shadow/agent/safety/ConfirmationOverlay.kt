@@ -17,6 +17,7 @@ import com.shadow.agent.overlay.OverlaySheetLogic
 import com.shadow.agent.overlay.OverlayVisibility
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -97,7 +98,13 @@ class ConfirmationOverlay(context: Context) {
                 }
             }
             if (stillCurrent) {
-                withContext(Dispatchers.Main) {
+                // Bug #12 (v1.5.22): cleanup in NonCancellable.
+                // A cancelled requestApproval coroutine made
+                // withContext(Main) throw CancellationException
+                // here, skipping release() below — the token
+                // leaked, OverlayVisibility.visible stayed true
+                // forever, and wake word stayed hard-paused.
+                withContext(NonCancellable + Dispatchers.Main) {
                     removeCard()
                 }
                 OverlayVisibility.release(

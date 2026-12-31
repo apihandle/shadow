@@ -43,7 +43,7 @@ import android.util.Log
  * FFT 1024, Hann window) -> DS-CNN .tflite classifier
  * (0 = background, 1 = hey_nova) -> 1 strong hit
  * >= threshold + 0.10 OR 2 consecutive hits >= threshold
- * (default 0.58), plus 3.5 s cooldown -> [onWake] with the
+ * (default 0.55), plus 3.5 s cooldown -> [onWake] with the
  * trailing <= 3 s of
  * RAM-only PCM (see [PcmRingBuffer]) so a one-breath command
  * ("Hey Nova, kal alarm lagao") spoken during detection lag is
@@ -83,8 +83,8 @@ object WakeWordConstants {
     const val MEL_LOWER_HZ = 80.0
     const val MEL_UPPER_HZ = 7600.0
     const val LOG_EPSILON = 1e-6
-    /** Default sensitivity (v1.5.21: was 0.80 in v1.5.18). */
-    const val THRESHOLD = 0.58f
+    /** Default sensitivity (v1.5.22: 0.55; was 0.58 in v1.5.21). */
+    const val THRESHOLD = 0.55f
     /** A single hit this far above threshold triggers at once. */
     const val STRONG_HIT_MARGIN = 0.10f
     /** Consecutive above-gate frames before any inference. */
@@ -106,8 +106,8 @@ object WakeWordConstants {
      * Soft Voice presets lower it further; the adaptive noise
      * floor still applies on top. */
     const val RMS_GATE_THRESHOLD = 0.0035
-    /** Settings slider range (v1.5.21: was 0.55-0.95). */
-    const val MIN_THRESHOLD = 0.35f
+    /** Settings slider range (v1.5.22: 0.30-0.90). */
+    const val MIN_THRESHOLD = 0.30f
     const val MAX_THRESHOLD = 0.90f
     fun clampThreshold(v: Float): Float =
         v.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
@@ -611,7 +611,7 @@ class WakeRingBuffer(private val capacity: Int) {
  * Trigger decision, pure and testable (v1.5.21): ONE strong
  * hit >= threshold + [WakeWordConstants.STRONG_HIT_MARGIN]
  * triggers immediately, otherwise TWO consecutive hits
- * >= [threshold] (default 0.58) are needed. A sub-threshold
+ * >= [threshold] (default 0.55) are needed. A sub-threshold
  * score resets the run; after a trigger, hits are ignored
  * for the 3.5 s cooldown.
  */
@@ -765,8 +765,15 @@ object WakeAudioSourceLogic {
     /** Try order for init-failure fallback. */
     val ORDERED_SOURCES: List<Int> =
         listOf(SOURCE_VOICE_RECOGNITION, SOURCE_MIC)
-    /** 15 x 100 ms of exact silence = dead source. */
-    const val ZERO_RMS_FRAMES_TO_FALLBACK = 15
+    /** 10 x 100 ms of exact silence / read errors = dead source
+     * (v1.5.22; was 15 zero-RMS-only frames in v1.5.21). */
+    const val ZERO_RMS_FRAMES_TO_FALLBACK = 10
+    /** Consecutive zero/error reads before fallback or ERROR. */
+    const val BAD_READS_TO_FALLBACK = ZERO_RMS_FRAMES_TO_FALLBACK
+
+    /** AudioRecord buffer: max(minBuffer * 2, 4096) bytes. */
+    fun bufferSizeBytes(minBufferBytes: Int): Int =
+        maxOf(minBufferBytes * 2, 4096)
     /** At/below this frame RMS the frame counts as zero. */
     const val ZERO_RMS_EPSILON = 1e-6
 
@@ -810,6 +817,139 @@ class SilentSourceDetector(
 
     fun reset() { zeroRun = 0 }
 }
+
+
+/**
+ * Capture read-health (v1.5.22, bug #15), pure and unit-tested.
+ * A "bad read" is AudioRecord.read returning <= 0 (error code
+ * or zero) OR a full frame of exact-zero RMS. Ten bad reads in
+ * a row on VOICE_RECOGNITION switch to MIC; ten more on MIC is
+ * a hard ERROR — the engine must stop and say so, never keep
+ * claiming Listening with a dead capture loop. Any good frame
+ * resets the run, so a quiet room (non-zero mic noise) and a
+ * single transient error never force a switch.
+ */
+class WakeReadHealthTracker(
+    private val requiredBadReads: Int =
+        WakeAudioSourceLogic.BAD_READS_TO_FALLBACK
+) {
+    enum class Action { CONTINUE, FALLBACK_TO_MIC, ERROR }
+
+    private var badRun = 0
+    val consecutiveBadReads: Int get() = badRun
+
+    /** Feed one read outcome; [frameRms] only for read > 0. */
+    fun feed(
+        read: Int,
+        frameRms: Double,
+        currentSource: Int,
+        alreadyFellBack: Boolean
+    ): Action {
+        val bad = read <= 0 ||
+            frameRms <= WakeAudioSourceLogic.ZERO_RMS_EPSILON
+        if (!bad) {
+            badRun = 0
+            return Action.CONTINUE
+        }
+        badRun++
+        if (badRun < requiredBadReads) return Action.CONTINUE
+        badRun = 0
+        return if (!alreadyFellBack &&
+            currentSource ==
+                WakeAudioSourceLogic.SOURCE_VOICE_RECOGNITION
+        ) {
+            Action.FALLBACK_TO_MIC
+        } else {
+            Action.ERROR
+        }
+    }
+
+    fun reset() { badRun = 0 }
+}
+
+/**
+ * Auto-start decision (v1.5.22), pure and unit-tested. Wake
+ * listening re-arms from MainActivity.onResume / app open —
+ * NOT from any Home card (the v1.5.21 Home cleanup removed
+ * the Voice card; this path must not depend on it). Legal
+ * microphone-FGS start needs the app foreground, the user
+ * opted in, and RECORD_AUDIO granted; a notification-Stop
+ * opt-out latch blocks re-arm until the user opts in again.
+ */
+object WakeAutoStartLogic {
+    enum class Decision {
+        START, OPTED_OUT, NO_MIC_PERMISSION, STOP_LATCHED
+    }
+
+    fun decide(
+        wakeWordEnabled: Boolean,
+        recordAudioGranted: Boolean,
+        stopOptOutLatched: Boolean = false
+    ): Decision = when {
+        stopOptOutLatched -> Decision.STOP_LATCHED
+        !wakeWordEnabled -> Decision.OPTED_OUT
+        !recordAudioGranted -> Decision.NO_MIC_PERMISSION
+        else -> Decision.START
+    }
+
+    fun shouldStart(
+        wakeWordEnabled: Boolean,
+        recordAudioGranted: Boolean,
+        stopOptOutLatched: Boolean = false
+    ): Boolean = decide(
+        wakeWordEnabled, recordAudioGranted, stopOptOutLatched
+    ) == Decision.START
+}
+
+/**
+ * Stuck pause-flag recovery (v1.5.22), pure and unit-tested.
+ * The service mirrors Live session / speaking / overlay into
+ * pause flags; a Live error, a restart, or sleep must never
+ * leave one stuck true and pause wake forever (the v1.5.21
+ * no-green-mic regression class). Reconcile raw flags against
+ * the authoritative session state on every refresh:
+ * ERROR/DISCONNECTED clears session + Live-speaking (echo
+ * cooldown still applies from [speechEndedAtMs]); a CONNECTING
+ * session older than [CONNECTING_STALE_MS] is stale, not a
+ * reason to stay paused; an overlay flag with no token held
+ * is a leak and clears.
+ */
+object WakePauseRecoveryLogic {
+    const val CONNECTING_STALE_MS = 30_000L
+
+    data class Flags(
+        val sessionActive: Boolean,
+        val liveSpeaking: Boolean,
+        val overlayVisible: Boolean
+    )
+
+    fun reconcile(
+        sessionStateName: String,
+        connectingSinceMs: Long?,
+        liveSpeaking: Boolean,
+        overlayVisible: Boolean,
+        overlayTokenHeld: Boolean,
+        nowMs: Long
+    ): Flags {
+        val sessionActive = when (sessionStateName) {
+            "CONNECTED" -> true
+            "CONNECTING" -> connectingSinceMs == null ||
+                nowMs - connectingSinceMs < CONNECTING_STALE_MS
+            else -> false // ERROR / DISCONNECTED / unknown
+        }
+        return Flags(
+            sessionActive = sessionActive,
+            // Playback speaking cannot outlive its session.
+            liveSpeaking = liveSpeaking && sessionActive,
+            overlayVisible = overlayVisible && overlayTokenHeld
+        )
+    }
+}
+
+/** Wake diagnostics states (v1.5.22): live, zero mock. */
+enum class WakeServiceState { RUNNING, STOPPED }
+enum class WakeEngineState { LISTENING, PAUSED, ERROR, STOPPED }
+enum class WakeModelState { LOADED, LOAD_ERROR, NOT_LOADED }
 
 /**
  * Wake dispatch decision (v1.5.21), pure and unit-tested.
@@ -1023,14 +1163,107 @@ object WakeWordRuntime {
         /** AudioRecord source in use (v1.5.21 meter/status). */
         val audioSource: Int = 0,
         /** System.currentTimeMillis of last wake (orb pulse). */
-        val wakePulseAtMs: Long = 0L
-    )
+        val wakePulseAtMs: Long = 0L,
+        // ---- Diagnostics (v1.5.22, Settings -> Wake Word &
+        // Audio): every field is written from the real
+        // service/engine state, never mocked. ----
+        val serviceState: WakeServiceState =
+            WakeServiceState.STOPPED,
+        /** True only while AudioRecord is actually recording. */
+        val micCaptureActive: Boolean = false,
+        val engineState: WakeEngineState =
+            WakeEngineState.STOPPED,
+        /** Exact pause reason when engineState == PAUSED. */
+        val pauseReason: String? = null,
+        val modelState: WakeModelState =
+            WakeModelState.NOT_LOADED,
+        /** Exact last error (model/mic/read), never swallowed. */
+        val lastError: String? = null
+    ) {
+        /** Live RMS for diagnostics (same value as [rms]). */
+        val liveRms: Float get() = rms
+        /** Live wake score for diagnostics (= [confidence]). */
+        val liveScore: Float get() = confidence
+        /** "ACTIVE(VOICE_RECOGNITION)" / "INACTIVE". */
+        val micCaptureText: String
+            get() = if (micCaptureActive) {
+                "ACTIVE(" +
+                    WakeAudioSourceLogic.sourceName(audioSource) +
+                    ")"
+            } else {
+                "INACTIVE"
+            }
+        /** "LISTENING" / "PAUSED(reason)" / "ERROR" / "STOPPED". */
+        val engineStateText: String
+            get() = when (engineState) {
+                WakeEngineState.PAUSED ->
+                    "PAUSED(" + (pauseReason ?: reason) + ")"
+                else -> engineState.name
+            }
+    }
     private val _status = MutableStateFlow(Status())
     val status: StateFlow<Status> = _status.asStateFlow()
     fun publish(status: Status) { _status.value = status }
     fun update(transform: (Status) -> Status) {
         _status.value = transform(_status.value)
     }
+    // ---- Diagnostic state transitions (v1.5.22), pure ----
+    fun listening(
+        current: Status, source: Int, threshold: Float
+    ): Status = current.copy(
+        running = true, reason = "Listening",
+        serviceState = WakeServiceState.RUNNING,
+        micCaptureActive = true, audioSource = source,
+        engineState = WakeEngineState.LISTENING,
+        pauseReason = null,
+        modelState = WakeModelState.LOADED,
+        threshold = threshold
+    )
+
+    fun paused(
+        current: Status, pauseReason: String,
+        threshold: Float
+    ): Status = current.copy(
+        running = false, rms = 0f, confidence = 0f,
+        gateOpen = false, gateFrames = 0,
+        reason = pauseReason,
+        serviceState = WakeServiceState.RUNNING,
+        micCaptureActive = false,
+        engineState = WakeEngineState.PAUSED,
+        pauseReason = pauseReason, threshold = threshold
+    )
+
+    fun error(
+        current: Status, error: String,
+        threshold: Float = current.threshold,
+        modelError: Boolean = false
+    ): Status = current.copy(
+        running = false, rms = 0f, confidence = 0f,
+        gateOpen = false, gateFrames = 0,
+        reason = error, micCaptureActive = false,
+        engineState = WakeEngineState.ERROR,
+        pauseReason = null, lastError = error,
+        modelState = if (modelError) {
+            WakeModelState.LOAD_ERROR
+        } else {
+            current.modelState
+        },
+        threshold = threshold
+    )
+
+    fun stopped(
+        current: Status, reason: String,
+        threshold: Float = current.threshold
+    ): Status = current.copy(
+        running = false, rms = 0f, confidence = 0f,
+        gateOpen = false, gateFrames = 0,
+        reason = reason,
+        serviceState = WakeServiceState.STOPPED,
+        micCaptureActive = false,
+        engineState = WakeEngineState.STOPPED,
+        pauseReason = null, threshold = threshold
+    )
+
     fun reasonFor(
         result: NovaWakeWordEngine.StartResult,
         decision: InvocationLogic.WakeDecision? = null,
@@ -1141,6 +1374,16 @@ class NovaWakeWordEngine(
         private set
     private var echoCanceler: AcousticEchoCanceler? = null
     private var worker: Thread? = null
+    /**
+     * Run generation (v1.5.22, bug #6): every start/stop bumps
+     * it. A capture worker only loops while its generation is
+     * current, so a restart can never revive the old worker
+     * (duplicate capture) and the interpreter is closed only
+     * after the worker that uses it has actually exited
+     * (no use-after-close from a 500 ms join timeout).
+     */
+    @Volatile private var runGeneration = 0L
+    private val lifecycleLock = Any()
     private val extractor = LogMelExtractor(config)
     private val hitTracker = WakeHitTracker(
         config.threshold, config.consecutiveHits, config.cooldownMs
@@ -1154,90 +1397,155 @@ class NovaWakeWordEngine(
      * state; its modelBundled flag is overridden by the real
      * asset-presence check.
      */
-    @Synchronized
     fun start(
         listeningModeOn: Boolean,
         environment: InvocationLogic.WakeEnvironment
     ): StartResult {
-        if (isRunning) return StartResult.ALREADY_RUNNING
-        if (!isModelAssetPresent(context, config.modelFile)) {
-            return StartResult.MODEL_MISSING
+        // Bug #6: a previous worker must be fully dead before
+        // a new one starts — join it (outside the lock; its
+        // generation is already stale so it cannot revive).
+        val previous = synchronized(lifecycleLock) {
+            if (isRunning) return StartResult.ALREADY_RUNNING
+            worker
         }
-        val decision = InvocationLogic.wakeDecision(
-            environment.copy(
-                userOptIn = listeningModeOn &&
-                    environment.userOptIn,
-                modelBundled = true
-            )
-        )
-        lastDecision = decision
-        if (decision != InvocationLogic.WakeDecision.READY) {
-            Log.w(TAG, "start refused: $decision")
-            return StartResult.NOT_READY
-        }
-        if (ContextCompat.checkSelfPermission(
-                context, Manifest.permission.RECORD_AUDIO
-            ) != PackageManager.PERMISSION_GRANTED
+        if (previous != null &&
+            previous !== Thread.currentThread()
         ) {
-            return StartResult.NO_PERMISSION
+            runCatching { previous.join() }
         }
-        val model = loadModel() ?: run {
-            Log.e(TAG, "model load failed: $lastFailureDetail")
-            return StartResult.MODEL_INVALID
-        }
-        val record = createRecord()
-        if (record == null) {
-            runCatching { model.close() }
-            return StartResult.MIC_FAILED
-        }
-        interpreter = model
-        audioRecord = record
-        attachEchoCanceler(record)
-        hitTracker.reset()
-        val started = runCatching {
-            record.startRecording()
-            record.recordingState ==
-                AudioRecord.RECORDSTATE_RECORDING
-        }.onFailure {
-            lastFailureDetail = it.message ?: it.javaClass.simpleName
-        }.getOrDefault(false)
-        if (!started) {
-            Log.e(TAG, "startRecording failed: $lastFailureDetail")
-            releaseEchoCanceler()
-            runCatching { record.release() }
-            runCatching { model.close() }
-            interpreter = null; audioRecord = null
-            if (lastFailureDetail == null) {
-                lastFailureDetail = "recordingState != RECORDING"
+        synchronized(lifecycleLock) {
+            if (isRunning) return StartResult.ALREADY_RUNNING
+            if (!isModelAssetPresent(context, config.modelFile)) {
+                lastFailureDetail =
+                    "model asset missing: ${config.modelFile}"
+                publishDiagnosticError(
+                    WakeWordRuntime.reasonFor(
+                        StartResult.MODEL_MISSING
+                    ),
+                    modelError = true
+                )
+                return StartResult.MODEL_MISSING
             }
-            return StartResult.MIC_FAILED
+            val decision = InvocationLogic.wakeDecision(
+                environment.copy(
+                    userOptIn = listeningModeOn &&
+                        environment.userOptIn,
+                    modelBundled = true
+                )
+            )
+            lastDecision = decision
+            if (decision != InvocationLogic.WakeDecision.READY) {
+                Log.w(TAG, "start refused: $decision")
+                return StartResult.NOT_READY
+            }
+            if (ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.RECORD_AUDIO
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                lastFailureDetail = "RECORD_AUDIO not granted"
+                publishDiagnosticError(
+                    WakeWordRuntime.reasonFor(
+                        StartResult.NO_PERMISSION
+                    )
+                )
+                return StartResult.NO_PERMISSION
+            }
+            val model = loadModel() ?: run {
+                // Model load error -> diagnostic state, exact
+                // detail, never swallowed (v1.5.22).
+                Log.e(TAG, "model load failed: $lastFailureDetail")
+                publishDiagnosticError(
+                    WakeWordRuntime.reasonFor(
+                        StartResult.MODEL_INVALID, null,
+                        lastFailureDetail
+                    ),
+                    modelError = true
+                )
+                return StartResult.MODEL_INVALID
+            }
+            // VOICE_RECOGNITION first; init failure OR
+            // recordingState != RECORDING releases it and
+            // falls back to MIC (v1.5.22).
+            val record = createAndStartRecord()
+            if (record == null) {
+                runCatching { model.close() }
+                publishDiagnosticError(
+                    WakeWordRuntime.reasonFor(
+                        StartResult.MIC_FAILED, null,
+                        lastFailureDetail
+                    )
+                )
+                return StartResult.MIC_FAILED
+            }
+            interpreter = model
+            audioRecord = record
+            attachEchoCanceler(record)
+            hitTracker.reset()
+            val generation = ++runGeneration
+            isRunning = true
+            worker = Thread(
+                { captureLoop(record, model, generation) },
+                "nova-wake-word"
+            ).apply {
+                isDaemon = true
+                start()
+            }
+            WakeWordRuntime.update {
+                WakeWordRuntime.listening(
+                    it, currentAudioSource, threshold
+                )
+            }
+            return StartResult.STARTED
         }
-        isRunning = true
-        worker = Thread({ captureLoop(record, model) },
-            "nova-wake-word").apply {
-            isDaemon = true
-            start()
-        }
-        return StartResult.STARTED
     }
 
-    /** Idempotent: safe to call repeatedly / when never started. */
-    @Synchronized
-    fun stop() {
-        isRunning = false
-        releaseEchoCanceler()
-        val record = audioRecord
-        audioRecord = null
-        runCatching { record?.stop() }
-        runCatching { record?.release() }
-        val thread = worker
-        worker = null
-        if (thread != null && thread !== Thread.currentThread()) {
-            runCatching { thread.join(500) }
+    private fun publishDiagnosticError(
+        error: String, modelError: Boolean = false
+    ) {
+        WakeWordRuntime.update {
+            WakeWordRuntime.error(
+                it, error, threshold, modelError
+            )
         }
-        runCatching { interpreter?.close() }
-        interpreter = null
-        hitTracker.reset()
+    }
+
+    /**
+     * Idempotent stop (v1.5.22, bug #6): bump the generation
+     * first so the old worker can never revive, release the
+     * record to unblock its read, then join the worker FULLY
+     * before closing the interpreter it may be inferring on.
+     * Called from the worker itself (wake trigger / capture
+     * error), the join is skipped and captureLoop's finally
+     * closes its own model/record — exactly once, by owner.
+     */
+    fun stop() {
+        val thread: Thread?
+        val model: Interpreter?
+        synchronized(lifecycleLock) {
+            runGeneration++
+            isRunning = false
+            releaseEchoCanceler()
+            val record = audioRecord
+            audioRecord = null
+            runCatching { record?.stop() }
+            runCatching { record?.release() }
+            thread = worker
+            worker = null
+            model = interpreter
+            interpreter = null
+            hitTracker.reset()
+        }
+        if (thread != null &&
+            thread !== Thread.currentThread()
+        ) {
+            // No timeout: closing the interpreter under a
+            // live inference is the use-after-close crash.
+            // Record release above unblocks read(); inference
+            // is bounded, so this join terminates.
+            runCatching { thread.join() }
+            runCatching { model?.close() }
+        }
+        // Self-stop: captureLoop finally closes model/record.
     }
 
     /** Same as [stop]; call from the owner's teardown. */
@@ -1283,9 +1591,16 @@ class NovaWakeWordEngine(
         runCatching { fx?.release() }
     }
 
-    private fun captureLoop(record: AudioRecord, model: Interpreter) {
+    private fun captureLoop(
+        record: AudioRecord, model: Interpreter,
+        generation: Long
+    ) {
         var currentRecord = record
-        val silentDetector = SilentSourceDetector()
+        // v1.5.22: zero-RMS frames AND read errors share one
+        // 10-bad-read budget (fallback, then ERROR).
+        val health = WakeReadHealthTracker()
+        fun alive(): Boolean =
+            isRunning && generation == runGeneration
         var fellBackToMic = currentAudioSource ==
             WakeAudioSourceLogic.SOURCE_MIC
         val ring = WakeRingBuffer(config.windowSamples)
@@ -1324,22 +1639,73 @@ class NovaWakeWordEngine(
             )
         }
         try {
-            while (isRunning) {
+            while (alive()) {
                 var filled = 0
-                while (filled < step.size && isRunning) {
+                var readError: Int? = null
+                while (filled < step.size && alive()) {
                     val read = currentRecord.read(
                         step, filled, step.size - filled
                     )
-                    if (read < 0) {
+                    if (read <= 0) {
+                        // Bug #15 (v1.5.22): a read error must
+                        // not silently break the loop leaving
+                        // isRunning=true / "Listening". Count
+                        // it: 10 in a row -> MIC fallback, or
+                        // ERROR on MIC (handled below).
+                        readError = read
                         lastFailureDetail =
                             "AudioRecord.read error $read"
                         Log.e(TAG, lastFailureDetail!!)
                         break
                     }
-                    if (read == 0) break
                     filled += read
                 }
-                if (!isRunning || filled == 0) break
+                if (!alive()) break
+                if (readError != null || filled == 0) {
+                    when (health.feed(
+                        readError ?: 0, 0.0,
+                        currentAudioSource, fellBackToMic
+                    )) {
+                        WakeReadHealthTracker.Action.CONTINUE ->
+                            continue
+                        WakeReadHealthTracker.Action
+                            .FALLBACK_TO_MIC -> {
+                            val replacement =
+                                switchToMicFallback(
+                                    currentRecord, generation
+                                )
+                            if (replacement == null) {
+                                if (!alive()) break
+                                throw IllegalStateException(
+                                    "VOICE_RECOGNITION read " +
+                                        "errors and MIC " +
+                                        "fallback failed: " +
+                                        (lastFailureDetail
+                                            ?: "unknown")
+                                )
+                            }
+                            currentRecord = replacement
+                            fellBackToMic = true
+                            health.reset()
+                            hitTracker.resetRun()
+                            gate.reset(); ring.reset()
+                            pcmRing.clear()
+                            continue
+                        }
+                        WakeReadHealthTracker.Action.ERROR ->
+                            throw IllegalStateException(
+                                "AudioRecord.read failed " +
+                                    "${WakeAudioSourceLogic.BAD_READS_TO_FALLBACK}x " +
+                                    "in a row on " +
+                                    WakeAudioSourceLogic
+                                        .sourceName(
+                                            currentAudioSource
+                                        ) + ": " +
+                                    (lastFailureDetail
+                                        ?: "unknown")
+                            )
+                    }
+                }
                 for (i in 0 until filled) {
                     stepFloat[i] = step[i] / 32768f
                 }
@@ -1376,18 +1742,33 @@ class NovaWakeWordEngine(
                 // (v1.5.21): sustained exact zero RMS means the
                 // OEM source is delivering silence; switch the
                 // live record to MIC once and keep listening.
-                if (silentDetector.feed(
-                        frameRms, currentAudioSource, fellBackToMic
-                    )
+                val healthAction = health.feed(
+                    filled, frameRms,
+                    currentAudioSource, fellBackToMic
+                )
+                if (healthAction ==
+                    WakeReadHealthTracker.Action.ERROR
                 ) {
-                    Log.w(TAG, "VOICE_RECOGNITION zero RMS for " +
-                        "${WakeAudioSourceLogic.ZERO_RMS_FRAMES_TO_FALLBACK} frames; " +
+                    throw IllegalStateException(
+                        "Mic capture dead: " +
+                            "${WakeAudioSourceLogic.BAD_READS_TO_FALLBACK} " +
+                            "zero/error reads in a row on " +
+                            WakeAudioSourceLogic.sourceName(
+                                currentAudioSource
+                            )
+                    )
+                }
+                if (healthAction ==
+                    WakeReadHealthTracker.Action.FALLBACK_TO_MIC
+                ) {
+                    Log.w(TAG, "VOICE_RECOGNITION zero/error " +
+                        "reads x${WakeAudioSourceLogic.BAD_READS_TO_FALLBACK}; " +
                         "falling back to MIC")
                     val replacement = switchToMicFallback(
-                        currentRecord
+                        currentRecord, generation
                     )
                     if (replacement == null) {
-                        if (!isRunning) break
+                        if (!alive()) break
                         throw IllegalStateException(
                             "VOICE_RECOGNITION silent and MIC " +
                                 "fallback failed: " +
@@ -1396,7 +1777,12 @@ class NovaWakeWordEngine(
                     }
                     currentRecord = replacement
                     fellBackToMic = true
-                    silentDetector.reset()
+                    health.reset()
+                    WakeWordRuntime.update {
+                        WakeWordRuntime.listening(
+                            it, currentAudioSource, threshold
+                        )
+                    }
                     hitTracker.resetRun()
                     gate.reset()
                     ring.reset()
@@ -1478,15 +1864,47 @@ class NovaWakeWordEngine(
                 }
             }
         } catch (e: Exception) {
-            // Mic/route failure: surface, stop cleanly, never spin.
+            // Mic/route failure (bug #15): ERROR diagnostic,
+            // isRunning cleared by stop(), never a dead loop
+            // still claiming Listening.
             lastFailureDetail = e.message ?: e.javaClass.simpleName
             Log.e(TAG, "capture loop failed", e)
-            WakeWordRuntime.update {
-                it.copy(running = false, rms = 0f, confidence = 0f,
-                    gateOpen = false, gateFrames = 0,
-                    reason = "Mic band ho gaya: $lastFailureDetail")
+            if (generation == runGeneration) {
+                publishDiagnosticError(
+                    "Mic band ho gaya: $lastFailureDetail"
+                )
             }
             stop()
+        } finally {
+            // Owner-close (bug #6): this worker closes ITS
+            // model/record exactly here; a stop() from another
+            // thread already joined us before its own close,
+            // and a newer run's fields are never touched.
+            runCatching { currentRecord.stop() }
+            runCatching { currentRecord.release() }
+            runCatching { model.close() }
+            synchronized(lifecycleLock) {
+                if (generation == runGeneration) {
+                    // Loop exited without stop(): never leave
+                    // isRunning claiming Listening.
+                    if (isRunning) {
+                        isRunning = false
+                        publishDiagnosticError(
+                            "Wake capture loop band ho gaya: " +
+                                (lastFailureDetail ?: "unknown")
+                        )
+                    }
+                    if (worker === Thread.currentThread()) {
+                        worker = null
+                    }
+                    if (audioRecord === currentRecord) {
+                        audioRecord = null
+                    }
+                    if (interpreter === model) {
+                        interpreter = null
+                    }
+                }
+            }
         }
     }
 
@@ -1554,6 +1972,7 @@ class NovaWakeWordEngine(
     }.getOrNull()
 
     private fun loadModel(): Interpreter? {
+        lastFailureDetail = null
         // Fast path: mmap uncompressed asset (noCompress tflite).
         runCatching {
             val fd = context.assets.openFd(config.modelFile)
@@ -1567,6 +1986,11 @@ class NovaWakeWordEngine(
                 buffer, Interpreter.Options().setNumThreads(2)
             )
         }.onFailure {
+            // Not swallowed: kept as detail until the byte
+            // fallback either succeeds or replaces it with
+            // its own exact error (v1.5.22 diagnostics).
+            lastFailureDetail =
+                it.message ?: it.javaClass.simpleName
             Log.w(TAG, "openFd mmap failed, byte fallback", it)
         }
         // Robust fallback: works even if the asset is compressed.
@@ -1584,66 +2008,53 @@ class NovaWakeWordEngine(
             lastFailureDetail =
                 it.message ?: it.javaClass.simpleName
             Log.e(TAG, "model byte-load failed", it)
-        }.getOrNull()
+        }.onSuccess { lastFailureDetail = null }.getOrNull()
     }
 
     /**
-     * Replace a silent VOICE_RECOGNITION record with MIC
-     * (v1.5.21). Synchronized with [stop]: if stop won the
-     * race, nothing is touched and null is returned with
-     * isRunning false. On MIC init/start failure the old
-     * record is already released and null is returned with
-     * isRunning true — the caller surfaces the failure.
+     * Replace a dead VOICE_RECOGNITION record with MIC
+     * (v1.5.22). Generation-checked under the lifecycle lock:
+     * if stop()/restart won the race, nothing is touched.
      */
     private fun switchToMicFallback(
-        old: AudioRecord
-    ): AudioRecord? = synchronized(this) {
-        if (!isRunning) return null
+        old: AudioRecord, generation: Long
+    ): AudioRecord? = synchronized(lifecycleLock) {
+        if (!isRunning || generation != runGeneration) {
+            return null
+        }
         releaseEchoCanceler()
         runCatching { old.stop() }
         runCatching { old.release() }
-        audioRecord = null
-        val replacement = createRecordForSource(
+        if (audioRecord === old) audioRecord = null
+        val replacement = createAndStartRecordForSource(
             WakeAudioSourceLogic.SOURCE_MIC
         ) ?: return null
-        val started = runCatching {
-            replacement.startRecording()
-            replacement.recordingState ==
-                AudioRecord.RECORDSTATE_RECORDING
-        }.onFailure {
-            lastFailureDetail = it.message ?: it.javaClass.simpleName
-        }.getOrDefault(false)
-        if (!started) {
-            if (lastFailureDetail == null) {
-                lastFailureDetail =
-                    "MIC fallback recordingState != RECORDING"
-            }
-            runCatching { replacement.release() }
-            return null
-        }
         audioRecord = replacement
-        currentAudioSource = WakeAudioSourceLogic.SOURCE_MIC
         attachEchoCanceler(replacement)
         Log.i(TAG, "wake mic source now MIC (fallback)")
         replacement
     }
 
-    @SuppressLint("MissingPermission")
-    private fun createRecord(): AudioRecord? {
-        // VOICE_RECOGNITION first (v1.5.21), MIC on init
-        // failure; sustained zero RMS after start switches
-        // live in captureLoop. 16 kHz mono PCM16 either way.
+    /**
+     * VOICE_RECOGNITION first, MIC fallback (v1.5.22): a
+     * source is accepted only when state == INITIALIZED AND
+     * startRecording leaves recordingState == RECORDING;
+     * otherwise it is released and the next source tried.
+     * 16 kHz mono PCM16 either way.
+     */
+    private fun createAndStartRecord(): AudioRecord? {
         for (source in WakeAudioSourceLogic.ORDERED_SOURCES) {
-            val record = createRecordForSource(source)
-                ?: continue
-            currentAudioSource = source
-            return record
+            val record = createAndStartRecordForSource(source)
+            if (record != null) return record
+            Log.w(TAG, "wake source " +
+                WakeAudioSourceLogic.sourceName(source) +
+                " failed: $lastFailureDetail")
         }
         return null
     }
 
     @SuppressLint("MissingPermission")
-    private fun createRecordForSource(
+    private fun createAndStartRecordForSource(
         source: Int
     ): AudioRecord? {
         val minBuffer = AudioRecord.getMinBufferSize(
@@ -1651,28 +2062,56 @@ class NovaWakeWordEngine(
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        if (minBuffer <= 0) return null
+        if (minBuffer <= 0) {
+            lastFailureDetail =
+                "getMinBufferSize=$minBuffer source=$source"
+            return null
+        }
         val record = runCatching {
             AudioRecord(
                 source,
                 config.sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuffer, config.stepSamples * 2 * 4)
+                WakeAudioSourceLogic.bufferSizeBytes(minBuffer)
             )
         }.onFailure {
             lastFailureDetail =
                 it.message ?: it.javaClass.simpleName
             Log.w(TAG, "AudioRecord source $source failed", it)
         }.getOrNull() ?: return null
-        if (record.state == AudioRecord.STATE_INITIALIZED) {
-            return record
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            lastFailureDetail =
+                "AudioRecord state=${record.state} " +
+                    "source=${WakeAudioSourceLogic
+                        .sourceName(source)}"
+            Log.w(TAG, lastFailureDetail!!)
+            runCatching { record.release() }
+            return null
         }
-        lastFailureDetail =
-            "AudioRecord state=${record.state} source=$source"
-        Log.w(TAG, lastFailureDetail!!)
-        runCatching { record.release() }
-        return null
+        val started = runCatching {
+            record.startRecording()
+            record.recordingState ==
+                AudioRecord.RECORDSTATE_RECORDING
+        }.onFailure {
+            lastFailureDetail =
+                it.message ?: it.javaClass.simpleName
+        }.getOrDefault(false)
+        if (!started) {
+            if (lastFailureDetail == null) {
+                lastFailureDetail = "recordingState=" +
+                    "${record.recordingState} != RECORDING " +
+                    "source=${WakeAudioSourceLogic
+                        .sourceName(source)}"
+            }
+            Log.w(TAG, lastFailureDetail!!)
+            runCatching { record.stop() }
+            runCatching { record.release() }
+            return null
+        }
+        currentAudioSource = source
+        lastFailureDetail = null
+        return record
     }
 
     companion object {

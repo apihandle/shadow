@@ -26,10 +26,12 @@ import kotlinx.serialization.json.put
  * files live in [AdminSyncManager].
  *
  * Trust rule: a payload is applied ONLY after its Ed25519
- * signature verifies against a key from /public/keys (kid must
- * match X-Shadow-Key-Id, timestamp fresh). Unsigned, unknown-kid
- * or bad-signature payloads are never trusted; the last verified
- * cache (or built-in defaults) stays in force.
+ * signature verifies against an ACTIVE/ROTATING key from a
+ * ROOT-signed /public/keys list (root kid + fingerprint pinned in
+ * [UpdateLogic]; kid must match X-Shadow-Key-Id, timestamp fresh).
+ * Unsigned, unknown-kid, REVOKED-key or bad-signature payloads are
+ * never trusted. Cached payloads are re-verified and expire; a
+ * revoked key can never be resurrected from cache.
  */
 
 data class RemoteConfigState(
@@ -110,7 +112,8 @@ data class BroadcastBanner(
 )
 
 enum class SignatureVerdict {
-    OK, MISSING_HEADERS, UNKNOWN_KID, BAD_SIGNATURE, STALE_TIMESTAMP
+    OK, MISSING_HEADERS, UNKNOWN_KID, BAD_SIGNATURE, STALE_TIMESTAMP,
+    REVOKED_KEY, UNTRUSTED_KEY_LIST
 }
 
 object AdminSyncLogic {
@@ -127,8 +130,18 @@ object AdminSyncLogic {
     const val HEARTBEAT_PATH = "/api/v1/public/heartbeat"
     const val CRASHES_PATH = "/api/v1/public/crashes"
 
-    /** Signed payloads older/newer than this are not trusted. */
-    const val MAX_TIMESTAMP_SKEW_SECONDS = 7L * 24 * 3600
+    /** Fresh network payloads: signed timestamp must be within this
+     *  window (replay of a pre-kill-switch payload dies in an hour;
+     *  CDN s-maxage+SWR keeps legit timestamps minutes old). */
+    const val MAX_TIMESTAMP_SKEW_SECONDS = 3600L
+
+    /** Cached payloads are re-verified on every apply and dropped
+     *  after this age — never applied unverified forever. */
+    const val MAX_CACHE_AGE_SECONDS = 7L * 24 * 3600
+
+    /** Cached root-signed key list expiry: bounds how long a key
+     *  revoked while offline can stay trusted from cache. */
+    const val MAX_KEYS_CACHE_AGE_SECONDS = 24L * 3600
 
     const val MAX_SAFETY_RULES = 200
     const val MAX_PATTERN_CHARS = 200
@@ -151,7 +164,8 @@ object AdminSyncLogic {
         timestamp: String?,
         signatureBase64: String?,
         keys: List<SigningKeyInfo>,
-        nowSeconds: Long
+        nowSeconds: Long,
+        maxSkewSeconds: Long = MAX_TIMESTAMP_SKEW_SECONDS
     ): SignatureVerdict {
         if (kid.isNullOrBlank() || timestamp.isNullOrBlank() ||
             signatureBase64.isNullOrBlank()
@@ -160,13 +174,16 @@ object AdminSyncLogic {
         }
         val ts = timestamp.toLongOrNull()
             ?: return SignatureVerdict.MISSING_HEADERS
-        if (kotlin.math.abs(nowSeconds - ts) >
-            MAX_TIMESTAMP_SKEW_SECONDS
-        ) {
+        if (kotlin.math.abs(nowSeconds - ts) > maxSkewSeconds) {
             return SignatureVerdict.STALE_TIMESTAMP
         }
         val key = keys.firstOrNull { it.kid == kid }
             ?: return SignatureVerdict.UNKNOWN_KID
+        // Status is honored: REVOKED (or unknown-status) keys never
+        // verify anything, even with a mathematically valid signature.
+        if (key.status != "ACTIVE" && key.status != "ROTATING") {
+            return SignatureVerdict.REVOKED_KEY
+        }
         val publicKey = runCatching {
             Base64.getDecoder().decode(key.publicKeyBase64)
         }.getOrNull() ?: return SignatureVerdict.BAD_SIGNATURE
@@ -184,6 +201,66 @@ object AdminSyncLogic {
             SignatureVerdict.BAD_SIGNATURE
         }
     }
+
+    /**
+     * Trust anchor for the key list itself: /public/keys must be
+     * signed by the PINNED ROOT key (kid + fingerprint baked into
+     * the app), fresh within [maxSkewSeconds], and the list must
+     * contain that exact root as ACTIVE/ROTATING. Returns only the
+     * ACTIVE/ROTATING keys from the list (REVOKED entries are how
+     * revocation is learned — they are dropped, never trusted), or
+     * null when the list is unsigned/stale/not root-signed. Pin
+     * parameters exist for unit tests; production uses the defaults.
+     */
+    fun trustedKeysFromSignedList(
+        body: String,
+        kid: String?,
+        timestamp: String?,
+        signatureBase64: String?,
+        nowSeconds: Long,
+        maxSkewSeconds: Long = MAX_TIMESTAMP_SKEW_SECONDS,
+        pinnedKid: String = UpdateLogic.PINNED_ROOT_KID,
+        pinnedPublicKeyBase64: String =
+            UpdateLogic.PINNED_ROOT_PUBLIC_KEY_BASE64
+    ): List<SigningKeyInfo>? {
+        if (kid != pinnedKid) return null
+        val root = SigningKeyInfo(
+            kid = pinnedKid,
+            publicKeyBase64 = pinnedPublicKeyBase64,
+            status = "ACTIVE"
+        )
+        val verdict = verifySigned(
+            body, kid, timestamp, signatureBase64,
+            listOf(root), nowSeconds, maxSkewSeconds
+        )
+        if (verdict != SignatureVerdict.OK) return null
+        val listed = UpdateLogic.parseKeys(body)
+        val listedRoot = listed.firstOrNull { it.kid == pinnedKid }
+            ?: return null
+        if (listedRoot.publicKeyBase64 != pinnedPublicKeyBase64 ||
+            (listedRoot.status != "ACTIVE" &&
+                listedRoot.status != "ROTATING")
+        ) {
+            return null
+        }
+        return listed.filter {
+            it.status == "ACTIVE" || it.status == "ROTATING"
+        }
+    }
+
+    /** Cached payload verdict: signature re-verified, key status
+     *  honored, age capped at [MAX_CACHE_AGE_SECONDS]. */
+    fun verifyCached(
+        body: String,
+        kid: String?,
+        timestamp: String?,
+        signatureBase64: String?,
+        keys: List<SigningKeyInfo>,
+        nowSeconds: Long
+    ): SignatureVerdict = verifySigned(
+        body, kid, timestamp, signatureBase64, keys, nowSeconds,
+        maxSkewSeconds = MAX_CACHE_AGE_SECONDS
+    )
 
     /** Send If-None-Match only with a real cached tag. */
     fun conditionalHeader(cachedEtag: String?): String? =

@@ -1,7 +1,7 @@
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { apiError, clientIp, json } from "@/lib/http";
+import { apiError, clientIp, json, readJsonLimited } from "@/lib/http";
 import { heartbeatLimiter } from "@/lib/guards";
 export const dynamic = "force-dynamic";
 
@@ -23,7 +23,7 @@ export async function POST(req: NextRequest) {
     res.headers.set("Retry-After", String(limit.retryAfterSeconds));
     return res;
   }
-  const parsed = Body.safeParse(await req.json().catch(() => null));
+  const parsed = Body.safeParse(await readJsonLimited(req, 4 * 1024));
   if (!parsed.success) return apiError(req, "VALIDATION_ERROR", parsed.error.issues[0].message);
   const now = new Date();
   const row = await db.installHeartbeat.upsert({

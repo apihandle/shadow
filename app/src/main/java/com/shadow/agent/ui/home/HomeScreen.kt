@@ -2,6 +2,7 @@ package com.shadow.agent.ui.home
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
@@ -79,8 +80,11 @@ import com.shadow.agent.live.ChatMessage
 import com.shadow.agent.live.ChatRole
 import com.shadow.agent.live.ConnectionState
 import com.shadow.agent.camera.CameraScreen
+import com.shadow.agent.camera.CameraTabState
 import com.shadow.agent.ui.brain.BrainScreen
+import com.shadow.agent.ui.brain.BrainTabState
 import com.shadow.agent.ui.chat.ChatScreen
+import com.shadow.agent.ui.chat.ChatTabState
 import com.shadow.agent.ui.nav.NovaNavLogic
 import com.shadow.agent.ui.nav.NovaTab
 import com.shadow.agent.ui.common.ShadowBackdrop
@@ -109,6 +113,35 @@ import kotlinx.coroutines.delay
  * Chat). No Apps/Focus chips, no Voice/Control/Tools cards,
  * no Tools list screen, no duplicate bottom text input.
  */
+/**
+ * Hoisted Home/tab state (v1.5.22): owned by the root
+ * (MainActivity) together with the per-tab states, so the
+ * selected tab and every tab's content survive tab switches
+ * and Settings/Study excursions. Only the selected tab is
+ * composed (Camera sensor stays off on other tabs); its
+ * state lives here, not in the disposed composition.
+ */
+internal class HomeTabState(
+    initialTab: NovaTab = NovaTab.HOME
+) {
+    val tabState = mutableStateOf(initialTab)
+    val sheetOpenState = mutableStateOf(false)
+    val keyPromptState = mutableStateOf(false)
+    val updateSheetOpenState = mutableStateOf(false)
+    val accessibilityDismissedState = mutableStateOf(false)
+    /** Last health value the dismissal was recorded against. */
+    var accessibilityDismissedFor: Boolean? = null
+
+    val chatState = ChatTabState()
+    val brainState = BrainTabState()
+    val cameraState = CameraTabState()
+
+    fun cancel() {
+        chatState.cancel()
+        brainState.cancel()
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
@@ -116,7 +149,8 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onOpenApiKeySettings: () -> Unit = onOpenSettings,
     onOpenStudy: () -> Unit = {},
-    onOpenPermissions: () -> Unit = {}
+    onOpenPermissions: () -> Unit = {},
+    state: HomeTabState = remember { HomeTabState() }
 ) {
     val context = LocalContext.current
     val hapticView =
@@ -156,20 +190,43 @@ fun HomeScreen(
     val adminSyncState by container.adminSyncManager.state
         .collectAsState()
 
-    var tab by remember { mutableStateOf(NovaTab.HOME) }
+    var tab by state.tabState
     val standby by com.shadow.agent.invocation.NovaStandby
         .standby.collectAsState()
     // Accessibility warning pill dismissal; resets whenever
     // accessibility health flips, so a fresh OFF warns again.
-    var accessibilityWarningDismissed by remember(
-        accessibilityHealthy
-    ) { mutableStateOf(false) }
+    var accessibilityWarningDismissed by
+        state.accessibilityDismissedState
+    LaunchedEffect(accessibilityHealthy) {
+        if (state.accessibilityDismissedFor !=
+            accessibilityHealthy
+        ) {
+            state.accessibilityDismissedFor =
+                accessibilityHealthy
+            accessibilityWarningDismissed = false
+        }
+    }
+    // Back press (v1.5.22): Camera/Brain/Chat back goes to
+    // the Home tab first instead of exiting the app. On
+    // Home the handler is disabled and system back exits.
+    BackHandler(enabled = NovaNavLogic.backTarget(tab) != null) {
+        tab = NovaNavLogic.backTarget(tab) ?: NovaTab.HOME
+    }
+    // Foreground wake (v1.5.22): "Hey Nova" switches to the
+    // Home tab (MainActivity already routes the root screen
+    // Home; the inner tab must follow too).
+    LaunchedEffect(container) {
+        com.shadow.agent.invocation.WakeDispatch
+            .homeLiveRequests.collect {
+                tab = NovaNavLogic.wakeTarget()
+            }
+    }
     // Offline push-to-talk STT state (v1.5.11).
     val sttListening by container.offlineStt.isListening
         .collectAsState()
-    var sheetOpen by remember { mutableStateOf(false) }
-    var keyPrompt by remember { mutableStateOf(false) }
-    var updateSheetOpen by remember { mutableStateOf(false) }
+    var sheetOpen by state.sheetOpenState
+    var keyPrompt by state.keyPromptState
+    var updateSheetOpen by state.updateSheetOpenState
     var hasKey by remember {
         mutableStateOf(container.apiKeyStore.hasApiKey())
     }
@@ -337,13 +394,18 @@ fun HomeScreen(
                             onOpenApiKeySettings()
                         }
                     )
-                    tab == NovaTab.CAMERA ->
-                        CameraScreen(container = container)
-                    tab == NovaTab.BRAIN ->
-                        BrainScreen(container = container)
+                    tab == NovaTab.CAMERA -> CameraScreen(
+                        container = container,
+                        state = state.cameraState
+                    )
+                    tab == NovaTab.BRAIN -> BrainScreen(
+                        container = container,
+                        state = state.brainState
+                    )
                     else -> ChatScreen(
                         container = container,
-                        onOpenSettings = onOpenSettings
+                        onOpenSettings = onOpenSettings,
+                        state = state.chatState
                     )
                 }
             }

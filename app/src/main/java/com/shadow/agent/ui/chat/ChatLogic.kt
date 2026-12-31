@@ -1,6 +1,8 @@
 package com.shadow.agent.ui.chat
 
+import java.io.InputStream
 import java.util.Base64
+import java.util.zip.ZipInputStream
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -159,11 +161,41 @@ object ChatLogic {
             sizeBytes <= 0L -> "File khaali hai."
             sizeBytes > MAX_ATTACHMENT_BYTES ->
                 "File 12 MB se badi hai — chhoti file bhejo."
-            existingTotalBytes + sizeBytes >
-                MAX_TOTAL_ATTACHMENT_BYTES ->
-                "Saari files milakar 20 MB se zyada ho gayi."
+            // Subtraction form: existing + size can overflow.
+            sizeBytes > remainingAttachmentBytes(
+                existingTotalBytes, inFlightBytes = 0L
+            ) -> "Saari files milakar 20 MB se zyada ho gayi."
             else -> null
         }
+
+    /**
+     * Hard 20 MB attachment budget (v1.5.22): bytes still free
+     * given what is already attached plus what an in-flight
+     * send is holding. Never negative, overflow-safe. The copy
+     * step is capped at this many bytes and the commit step
+     * re-checks it under a lock, so concurrent adds cannot
+     * exceed the cap.
+     */
+    fun remainingAttachmentBytes(
+        existingTotalBytes: Long,
+        inFlightBytes: Long
+    ): Long {
+        val used = existingTotalBytes.coerceAtLeast(0L) +
+            inFlightBytes.coerceAtLeast(0L)
+        return (MAX_TOTAL_ATTACHMENT_BYTES - used)
+            .coerceAtLeast(0L)
+    }
+
+    /** True when [sizeBytes] fits the hard total cap right now. */
+    fun fitsAttachmentBudget(
+        sizeBytes: Long,
+        existingTotalBytes: Long,
+        inFlightBytes: Long
+    ): Boolean = sizeBytes > 0L &&
+        sizeBytes <= MAX_ATTACHMENT_BYTES &&
+        sizeBytes <= remainingAttachmentBytes(
+            existingTotalBytes, inFlightBytes
+        )
 
     fun formatSize(bytes: Long): String = when {
         bytes < 1024 -> "$bytes B"
@@ -288,6 +320,78 @@ object ChatLogic {
             ?.jsonObject?.get("message")
             ?.jsonPrimitive?.contentOrNull
     }.getOrNull()
+
+    // ---- DOCX zip-bomb guards (v1.5.22) ----
+    // A 12 MB DOCX can decompress to gigabytes. Extraction is
+    // bounded on every axis: entry count, total decompressed
+    // bytes scanned (skipping entries decompresses them too),
+    // and the document.xml size itself. Anything past a cap is
+    // refused whole, never partially read into memory.
+    const val MAX_DOCX_ENTRIES = 256
+    const val MAX_DOCX_TOTAL_DECOMPRESSED_BYTES =
+        16L * 1024 * 1024
+    const val MAX_DOCX_XML_BYTES = 8L * 1024 * 1024
+
+    sealed interface DocxXmlResult {
+        data class Ok(val xml: String) : DocxXmlResult
+        data object NotFound : DocxXmlResult
+        data object TooLarge : DocxXmlResult
+    }
+
+    /**
+     * Reads `word/document.xml` from a DOCX stream with hard
+     * decompression caps. Pure JVM (streams only), so the
+     * zip-bomb guard is unit-testable. Caller owns [input].
+     */
+    fun readDocxDocumentXml(input: InputStream): DocxXmlResult {
+        var entries = 0
+        var scannedBytes = 0L
+        val buffer = ByteArray(32 * 1024)
+        ZipInputStream(input).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                entries++
+                if (entries > MAX_DOCX_ENTRIES) {
+                    return DocxXmlResult.TooLarge
+                }
+                val isDocument =
+                    entry.name == "word/document.xml"
+                if (isDocument && entry.size >
+                    MAX_DOCX_XML_BYTES
+                ) {
+                    return DocxXmlResult.TooLarge
+                }
+                val out = if (isDocument) {
+                    java.io.ByteArrayOutputStream()
+                } else {
+                    null
+                }
+                var entryBytes = 0L
+                while (true) {
+                    val read = zip.read(buffer)
+                    if (read < 0) break
+                    entryBytes += read
+                    scannedBytes += read
+                    if (scannedBytes >
+                        MAX_DOCX_TOTAL_DECOMPRESSED_BYTES ||
+                        (isDocument && entryBytes >
+                            MAX_DOCX_XML_BYTES)
+                    ) {
+                        return DocxXmlResult.TooLarge
+                    }
+                    out?.write(buffer, 0, read)
+                }
+                if (isDocument) {
+                    return DocxXmlResult.Ok(
+                        out!!.toByteArray()
+                            .toString(Charsets.UTF_8)
+                    )
+                }
+                entry = zip.nextEntry
+            }
+        }
+        return DocxXmlResult.NotFound
+    }
 
     /**
      * Plain text from DOCX `word/document.xml`: paragraph ends

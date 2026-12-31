@@ -7,7 +7,9 @@ import { audit, requireAdmin } from "@/lib/auth";
 import { encryptWithKeystore } from "@/lib/crypto";
 import { listHandler } from "@/lib/admin-crud";
 export const dynamic = "force-dynamic";
-export const GET = listHandler(db.alertWebhook, "alerts:read");
+// urlEncrypted is a secret at rest: never returned, even encrypted.
+export const GET = listHandler(db.alertWebhook, "alerts:read",
+  { createdAt: "desc" }, { stripFields: ["urlEncrypted"] });
 const CreateAlert = z.object({
   name: z.string().min(1), channelType: AlertChannelType,
   url: z.string().url(), subscribedEvents: z.array(z.string()).min(1),
@@ -23,5 +25,6 @@ export async function POST(req: NextRequest) {
     data: { ...rest, urlEncrypted: encryptWithKeystore(url) },
   });
   await audit(req, auth.admin.sub, "AlertWebhook.create", "AlertWebhook", row.id);
-  return json(req, { ...row, urlEncrypted: undefined }, 201);
+  const { urlEncrypted: _secret, ...safe } = row;
+  return json(req, safe, 201);
 }

@@ -146,12 +146,25 @@ export default function SecurityPage() {
       <Card title="TOTP 2FA enrollment">
         <p className="small">Start enrollment, add the secret to your authenticator, then confirm a code.</p>
         {!totp ? (
-          <button className="btn" onClick={async () => {
+          <form onSubmit={async (e) => {
+            e.preventDefault();
+            const currentCode = String(
+              new FormData(e.currentTarget).get("currentCode") ?? "",
+            ) || undefined;
             const d = await runToast(() => api<{ secret: string; uri: string }>(
               "/api/v1/admin/auth/totp/setup",
-              { method: "POST", body: JSON.stringify({ action: "begin" }) }), "TOTP setup started");
+              { method: "POST", body: JSON.stringify({ action: "begin", currentCode }) }), "TOTP setup started");
             if (d) setTotp(d);
-          }}>Begin TOTP setup</button>
+          }}>
+            <div className="filters">
+              <input name="currentCode" placeholder="Current code (only if re-enrolling)"
+                inputMode="numeric" autoComplete="one-time-code"
+                aria-label="Current TOTP code" />
+              <button className="btn" type="submit" style={{ flex: "0 0 auto" }}>
+                Begin TOTP setup</button>
+            </div>
+            <p className="small">Your current TOTP stays active until the new one is confirmed.</p>
+          </form>
         ) : (
           <form onSubmit={async (e) => {
             e.preventDefault();

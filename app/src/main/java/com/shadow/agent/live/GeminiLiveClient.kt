@@ -85,8 +85,19 @@ class GeminiLiveClient(
      * Nova Brain context (v1.5.19): synchronous provider read at
      * setup time; returns the memory context block or "".
      */
-    private val brainContextProvider: () -> String = { "" }
+    private val brainContextProvider: () -> String = { "" },
+    /**
+     * A finished user voice turn (v1.5.22): resumes the
+     * emergency-stop latch and makes a pending confirmation
+     * answerable in the tool executor. Wired in code, never
+     * model-supplied.
+     */
+    private val onUserInstruction: (String, Long) -> Unit = { _, _ -> }
 ) {
+
+    /** Accumulated input transcript for the current turn. */
+    private val userTurnBuffer = StringBuilder()
+    @Volatile private var userTurnStartedAtMs = 0L
 
     private val _connectionState =
         MutableStateFlow(ConnectionState.DISCONNECTED)
@@ -510,6 +521,8 @@ class GeminiLiveClient(
                 webSocket = null
                 setupComplete = false
                 closeQuietly(socket, 1000, "setup timeout")
+                cancelActiveTools()
+                audioEngine.flushPlayback()
                 stopMicLocked()
                 stopRouterLogged()
                 transition(ConnectionEvent.SETUP_TIMEOUT)
@@ -1033,6 +1046,16 @@ class GeminiLiveClient(
         }
 
         private fun handleEvent(webSocket: WebSocket, event: ServerEvent) {
+            // Generation guard for EVERY event type: a stale
+            // socket's audio/transcript/interrupt/tool events
+            // never act on the current session.
+            if (!isCurrent(webSocket, generation)) {
+                logEvent(
+                    "ws_event_stale_dropped",
+                    "event=${event.javaClass.simpleName}"
+                )
+                return
+            }
             when (event) {
                 ServerEvent.SetupComplete -> synchronized(
                     lifecycleLock
@@ -1058,14 +1081,29 @@ class GeminiLiveClient(
                     flushPendingTexts()
                 }
                 is ServerEvent.AudioChunk -> {
+                    // Stale-session audio never plays after a
+                    // disconnect/reconnect (v1.5.22).
+                    if (!isCurrent(webSocket, generation)) {
+                        logEvent("audio_stale_dropped")
+                        return
+                    }
                     touchActivity()
                     audioEngine.playBase64Pcm(event.base64Pcm)
                 }
                 is ServerEvent.InputTranscript -> {
+                    if (!isCurrent(webSocket, generation)) return
                     touchActivity()
+                    synchronized(userTurnBuffer) {
+                        if (userTurnBuffer.isEmpty()) {
+                            userTurnStartedAtMs =
+                                System.currentTimeMillis()
+                        }
+                        userTurnBuffer.append(event.text)
+                    }
                     appendTranscript(ChatRole.USER, event.text)
                 }
                 is ServerEvent.OutputTranscript -> {
+                    if (!isCurrent(webSocket, generation)) return
                     touchActivity()
                     appendTranscript(ChatRole.SHADOW, event.text)
                 }
@@ -1106,6 +1144,24 @@ class GeminiLiveClient(
                 ServerEvent.TurnComplete -> {
                     finalizePartial(ChatRole.USER)
                     finalizePartial(ChatRole.SHADOW)
+                    val userTurn = synchronized(userTurnBuffer) {
+                        val text = userTurnBuffer.toString()
+                        userTurnBuffer.setLength(0)
+                        text
+                    }
+                    if (userTurn.isNotBlank()) {
+                        try {
+                            onUserInstruction(
+                                userTurn, userTurnStartedAtMs
+                            )
+                        } catch (error: Exception) {
+                            logEvent(
+                                "user_instruction_callback_failed",
+                                "error=" +
+                                    error.javaClass.simpleName
+                            )
+                        }
+                    }
                 }
                 is ServerEvent.ToolCalls -> {
                     if (!isCurrent(webSocket, generation)) {
@@ -1173,6 +1229,26 @@ class GeminiLiveClient(
                     .CancellationException
                 ) {
                     logEvent("tool_cancelled", "tool=${call.name}")
+                    // Cancelled tools still send a toolResponse
+                    // (v1.5.22) so the session never stalls
+                    // waiting for a call id that will never
+                    // answer. Only on the still-current socket.
+                    if (isCurrent(socket, generation)) {
+                        sendChecked(
+                            socket,
+                            LiveProtocol.buildToolResponseJson(
+                                call,
+                                ToolOutcome(
+                                    ToolDecision.EXECUTE,
+                                    "Tool cancelled by the user " +
+                                        "(emergency stop). Do " +
+                                        "not continue the " +
+                                        "previous task."
+                                )
+                            ),
+                            "tool_response_cancelled"
+                        )
+                    }
                     throw error
                 } catch (error: Exception) {
                     logEvent("tool_failed",
@@ -1286,14 +1362,26 @@ class GeminiLiveClient(
             }
         }
 
-        /** Caller holds [lifecycleLock]; detaches this socket. */
+        /**
+         * Caller holds [lifecycleLock]; detaches this socket.
+         * Transport failure stops playback AND tools and
+         * bumps the generation (v1.5.22), so no stale event
+         * from the dead socket can play audio, run a tool, or
+         * answer into the next session.
+         */
         private fun clearSocketLocked() {
+            sessionGeneration.incrementAndGet()
             setupComplete = false
             setupTimeoutJob?.cancel()
             setupTimeoutJob = null
             idleJob?.cancel()
             idleJob = null
             this@GeminiLiveClient.webSocket = null
+            cancelActiveTools()
+            audioEngine.flushPlayback()
+            synchronized(userTurnBuffer) {
+                userTurnBuffer.setLength(0)
+            }
             stopMicLocked()
             stopRouterLogged()
         }

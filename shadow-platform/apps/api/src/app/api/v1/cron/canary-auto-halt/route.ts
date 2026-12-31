@@ -11,7 +11,7 @@ export async function GET(req: NextRequest) {
   if (!cronAuthorized(req)) return apiError(req, "UNAUTHORIZED", "bad cron secret");
   const releases = await db.appRelease.findMany({
     where: {
-      channel: "STABLE", status: { in: ["PUBLISHED", "STAGED"] },
+      channel: "STABLE", status: "PUBLISHED", isKillSwitched: false,
       publishedAt: { not: null },
       rolloutPercentage: { gt: 0, lt: 100 }, autoHaltedAt: null,
     },

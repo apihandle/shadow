@@ -3,16 +3,14 @@ package com.shadow.agent.update
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.shadow.agent.BuildConfig
 import com.shadow.agent.core.PreferencesStore
+import com.shadow.agent.adminsync.AdminSyncLogic
+import com.shadow.agent.adminsync.SignatureVerdict
 import java.io.File
-import java.security.KeyFactory
-import java.security.Signature
-import java.security.spec.X509EncodedKeySpec
-import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -124,7 +122,11 @@ class AppUpdateManager(
         }
         try {
             val request = Request.Builder()
-                .url(UpdateLogic.LATEST_URL)
+                .url(
+                    UpdateLogic.latestUrl(
+                        rolloutBucket(), currentVersionCode
+                    )
+                )
                 .header("Accept", "application/json")
                 .build()
             httpClient.newCall(request).execute().use { response ->
@@ -145,18 +147,9 @@ class AppUpdateManager(
                         dismissedVersion = prefs.dismissedUpdateVersion
                     )
                 }
-                val release = UpdateLogic.parseRelease(body)
-                if (release == null ||
-                    !UpdateLogic.isNewer(
-                        currentVersionName, currentVersionCode, release
-                    )
-                ) {
-                    _uiState.update { it.copy(release = null) }
-                    transition(UpdateEvent.CHECK_UP_TO_DATE)
-                    cleanupOldApks()
-                    return
-                }
-                // Ed25519 verify before offering anything.
+                // Ed25519 verify FIRST, fail-closed: missing headers,
+                // stale timestamp, revoked/unknown key, unreachable
+                // or untrusted key list all block the update.
                 val warning = verifySignature(
                     signatureB64 = response.header("X-Shadow-Signature"),
                     kid = response.header("X-Shadow-Key-Id"),
@@ -165,13 +158,29 @@ class AppUpdateManager(
                 )
                 if (warning != null) {
                     _uiState.update {
-                        it.copy(release = release,
+                        it.copy(release = null,
                             signatureWarning = warning)
                     }
                     transition(UpdateEvent.CHECK_FAILED)
                     _uiState.update {
                         it.copy(error = warning)
                     }
+                    return
+                }
+                val release = UpdateLogic.parseRelease(body)
+                if (release == null ||
+                    !UpdateLogic.isEligibleForInstall(
+                        release, rolloutBucket(), currentVersionCode
+                    ) ||
+                    !UpdateLogic.isNewer(
+                        currentVersionName, currentVersionCode, release
+                    )
+                ) {
+                    // Kill-switched / staged / out-of-cohort / not
+                    // newer: nothing offered.
+                    _uiState.update { it.copy(release = null) }
+                    transition(UpdateEvent.CHECK_UP_TO_DATE)
+                    cleanupOldApks()
                     return
                 }
                 _uiState.update { it.copy(release = release) }
@@ -198,9 +207,13 @@ class AppUpdateManager(
     }
 
     /**
-     * Returns null when verified/skipped (no headers, or SDK < 33
-     * where java.security Ed25519 is unavailable), else a warning.
-     * Unknown kid (rotation) refetches keys once before warning.
+     * Returns null ONLY when the payload signature verifies against
+     * an ACTIVE/ROTATING key from a fresh ROOT-signed key list
+     * (pinned root in [UpdateLogic]), with a fresh timestamp, on
+     * every API level via the pure-Kotlin Ed25519 verifier. Every
+     * other outcome — missing headers, stale/replayed timestamp,
+     * unknown or REVOKED kid, bad signature, unreachable or
+     * untrusted keys — returns a blocking warning. Fail-closed.
      */
     private fun verifySignature(
         signatureB64: String?,
@@ -210,52 +223,72 @@ class AppUpdateManager(
     ): String? {
         if (signatureB64.isNullOrBlank() || kid.isNullOrBlank() ||
             timestamp.isNullOrBlank()
-        ) return null
-        if (Build.VERSION.SDK_INT < 33) return null
-        repeat(2) { attempt ->
-            val keys = fetchKeys() ?: return if (attempt == 0) {
-                null // keys endpoint unreachable: do not block/crash
-            } else {
-                "Signature verification failed: keys unavailable."
-            }
-            val key = keys.firstOrNull { it.kid == kid }
-            if (key == null) {
-                if (attempt == 0) return@repeat // rotation: refetch once
-                return "Signature verification failed: unknown key $kid."
-            }
-            val ok = runCatching {
-                val raw = Base64.getDecoder().decode(key.publicKeyBase64)
-                // Raw 32-byte key -> X.509 SubjectPublicKeyInfo wrap.
-                val spki = byteArrayOf(
-                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65,
-                    0x70, 0x03, 0x21, 0x00
-                ) + raw
-                val publicKey = KeyFactory.getInstance("Ed25519")
-                    .generatePublic(X509EncodedKeySpec(spki))
-                Signature.getInstance("Ed25519").run {
-                    initVerify(publicKey)
-                    update("$timestamp.$body".toByteArray(Charsets.UTF_8))
-                    verify(Base64.getDecoder().decode(signatureB64))
-                }
-            }.getOrDefault(false)
-            return if (ok) null else
-                "Signature verification failed — update blocked."
+        ) {
+            return "Signature verification failed: unsigned update " +
+                "blocked."
         }
-        return "Signature verification failed — update blocked."
+        val keys = fetchTrustedKeys()
+            ?: return "Signature verification failed: trusted keys " +
+                "unavailable — update blocked."
+        val verdict = AdminSyncLogic.verifySigned(
+            body = body, kid = kid, timestamp = timestamp,
+            signatureBase64 = signatureB64, keys = keys,
+            nowSeconds = System.currentTimeMillis() / 1000
+        )
+        return when (verdict) {
+            SignatureVerdict.OK -> null
+            SignatureVerdict.STALE_TIMESTAMP ->
+                "Signature verification failed: stale update " +
+                    "payload blocked."
+            SignatureVerdict.REVOKED_KEY ->
+                "Signature verification failed: revoked key — " +
+                    "update blocked."
+            else -> "Signature verification failed — update blocked."
+        }
     }
 
-    private fun fetchKeys(): List<SigningKeyInfo>? = runCatching {
-        val request = Request.Builder().url(UpdateLogic.KEYS_URL).build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            UpdateLogic.parseKeys(response.body?.string().orEmpty())
-        }
-    }.getOrNull()
+    /** Fresh root-signed key list or null (never cached here, never
+     *  keys asserted by the endpoint without the pinned root). */
+    private fun fetchTrustedKeys(): List<SigningKeyInfo>? =
+        runCatching {
+            val request = Request.Builder()
+                .url(UpdateLogic.KEYS_URL).build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body?.string() ?: return@use null
+                AdminSyncLogic.trustedKeysFromSignedList(
+                    body = body,
+                    kid = response.header("X-Shadow-Key-Id"),
+                    timestamp = response.header("X-Shadow-Timestamp"),
+                    signatureBase64 =
+                        response.header("X-Shadow-Signature"),
+                    nowSeconds = System.currentTimeMillis() / 1000
+                )
+            }
+        }.getOrNull()
+
+    /** Same persisted cohort bucket AdminSync uses (0-99). */
+    private fun rolloutBucket(): Int {
+        val prefs = appContext.getSharedPreferences(
+            "admin_sync", Context.MODE_PRIVATE
+        )
+        val existing = prefs.getInt("rollout_bucket", -1)
+        if (existing in 0..99) return existing
+        val bucket = UpdateLogic.rolloutBucketFor(
+            UUID.randomUUID().toString()
+        )
+        prefs.edit().putInt("rollout_bucket", bucket).apply()
+        return bucket
+    }
 
     /** Stream-download + SHA-256 verify. Progress in [uiState]. */
     fun download() {
         val release = _uiState.value.release ?: return
         if (_uiState.value.signatureWarning != null) return
+        if (!UpdateLogic.isEligibleForInstall(
+                release, rolloutBucket(), currentVersionCode
+            )
+        ) return
         transition(UpdateEvent.DOWNLOAD_REQUESTED)
         _uiState.update {
             it.copy(error = null, downloadedBytes = 0L,

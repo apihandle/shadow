@@ -89,9 +89,18 @@ class NovaProcessTextActivity : androidx.appcompat.app.AppCompatActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        val raw = intent?.getCharSequenceExtra(
-            Intent.EXTRA_PROCESS_TEXT
-        )?.toString()
+        // Exported activity: only the real PROCESS_TEXT
+        // action carries text, and nothing is sent to Gemini
+        // until the user taps an action chip below.
+        val raw = if (
+            intent?.action == Intent.ACTION_PROCESS_TEXT
+        ) {
+            intent.getCharSequenceExtra(
+                Intent.EXTRA_PROCESS_TEXT
+            )?.toString()
+        } else {
+            null
+        }
         readonly = intent?.getBooleanExtra(
             Intent.EXTRA_PROCESS_TEXT_READONLY, true
         ) ?: true
@@ -105,7 +114,8 @@ class NovaProcessTextActivity : androidx.appcompat.app.AppCompatActivity() {
                 "Sensitive hissa (OTP/card) hata diya gaya hai."
             sanitized.truncated ->
                 "Text lamba tha, pehle 4,000 characters liye."
-            else -> null
+            else ->
+                "Gemini ko bhejne ke liye ek action chuno."
         }
     }
 

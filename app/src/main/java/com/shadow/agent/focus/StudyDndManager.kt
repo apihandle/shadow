@@ -71,6 +71,40 @@ object StudyDndLogic {
             NotificationManager.INTERRUPTION_FILTER_ALARMS
         )
 
+    /**
+     * Study-visit DND ownership (v1.5.22). A Study visit owns
+     * DND only when entering Study actually turned it on
+     * ([StudyDndManager.Outcome.ENABLED]); ALREADY_ON means
+     * someone else (manual toggle, Pomodoro) owns it and a
+     * Study exit must not restore over them.
+     */
+    fun visitOwnsDnd(outcome: StudyDndManager.Outcome): Boolean =
+        outcome == StudyDndManager.Outcome.ENABLED
+
+    /**
+     * Whether leaving a Study visit for Home must restore the
+     * prior filter: only when the visit is still active AND it
+     * owns DND. Study -> Settings keeps the visit active (no
+     * restore yet); Settings -> Back/Home ends it (restore).
+     * A Settings visit that never went through Study never
+     * touches a manually-enabled DND.
+     */
+    fun shouldRestoreOnStudyExit(
+        studyVisitActive: Boolean,
+        visitOwnsDnd: Boolean
+    ): Boolean = studyVisitActive && visitOwnsDnd
+
+    /**
+     * The async enable race: Study's enable can land after the
+     * user already left (prefs read was slow). If ownership is
+     * reported while no Study visit is active any more, the
+     * filter must be restored immediately instead of leaking.
+     */
+    fun shouldRestoreLateEnable(
+        studyVisitActive: Boolean,
+        visitOwnsDnd: Boolean
+    ): Boolean = !studyVisitActive && visitOwnsDnd
+
     /** Hinglish result lines (honest, no fake success). */
     fun resultText(outcome: StudyDndManager.Outcome): String =
         when (outcome) {

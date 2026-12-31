@@ -25,6 +25,7 @@ import com.shadow.agent.ShadowApplication
 import com.shadow.agent.core.ThermalLogic
 import com.shadow.agent.live.ConnectionState
 import com.shadow.agent.overlay.OverlayVisibility
+import com.shadow.agent.safety.InternalLaunchTokens
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -92,6 +93,11 @@ class NovaWakeWordService : Service() {
     /** Level-publish throttle (100 ms frames, 250 ms UI). */
     @Volatile private var lastLevelPublishMs = 0L
     @Volatile private var lastGateOpen = false
+    /** Wake heard: start Live mic once CONNECTED (bug #10). */
+    @Volatile private var pendingWakeMicStart = false
+    /** Authoritative Live state name for flag reconcile. */
+    @Volatile private var sessionStateName = "DISCONNECTED"
+    @Volatile private var connectingSinceMs: Long? = null
 
     private val envReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -104,6 +110,24 @@ class NovaWakeWordService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // Fresh service = fresh pause flags (v1.5.22): a
+        // restart must never inherit a stuck session/speaking/
+        // overlay/test pause from the previous instance.
+        testPaused = false
+        sessionActive = false
+        liveSpeaking = false
+        ttsSpeaking = false
+        overlayVisible = false
+        speechEndedAtMs = null
+        pendingWakeMicStart = false
+        sessionStateName = "DISCONNECTED"
+        connectingSinceMs = null
+        WakeWordRuntime.update {
+            it.copy(
+                serviceState = WakeServiceState.RUNNING,
+                micCaptureActive = false
+            )
+        }
         if (!startForegroundCompat()) {
             // e.g. mic-type FGS without RECORD_AUDIO (API 34+):
             // surface the exact reason, never die silently.
@@ -136,13 +160,13 @@ class NovaWakeWordService : Service() {
                     audioPreProcessingEnabled
                 engine?.softVoiceBoost = softVoiceBoost
                 if (!optedIn) {
-                    WakeWordRuntime.publish(
-                        WakeWordRuntime.Status(
-                            running = false,
-                            reason = "Wake word band hai (Settings se ON karo)",
-                            threshold = threshold
+                    WakeWordRuntime.update {
+                        WakeWordRuntime.stopped(
+                            it,
+                            "Wake word band hai (Settings se ON karo)",
+                            threshold
                         )
-                    )
+                    }
                     stopSelf()
                 } else {
                     refreshEngine()
@@ -164,9 +188,48 @@ class NovaWakeWordService : Service() {
         scope.launch {
             app.container.geminiLiveClient.connectionState
                 .collect { state ->
-                    sessionActive =
-                        state == ConnectionState.CONNECTING ||
-                        state == ConnectionState.CONNECTED
+                    sessionStateName = state.name
+                    connectingSinceMs =
+                        if (state ==
+                            ConnectionState.CONNECTING
+                        ) {
+                            connectingSinceMs
+                                ?: System.currentTimeMillis()
+                        } else {
+                            null
+                        }
+                    // Bug #10: wake trigger queued the mic;
+                    // session connected -> startMic() now,
+                    // not just an animated orb.
+                    if (state == ConnectionState.CONNECTED &&
+                        pendingWakeMicStart
+                    ) {
+                        pendingWakeMicStart = false
+                        if (ContextCompat.checkSelfPermission(
+                                this@NovaWakeWordService,
+                                Manifest.permission.RECORD_AUDIO
+                            ) ==
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            val started = app.container
+                                .geminiLiveClient.startMic()
+                            Log.i(TAG, "wake startMic=$started")
+                        }
+                    }
+                    if (state == ConnectionState.ERROR ||
+                        state ==
+                            ConnectionState.DISCONNECTED
+                    ) {
+                        // Live error/end: clear stuck flags so
+                        // wake re-arms (echo tail still runs
+                        // from speechEndedAtMs if she spoke).
+                        if (liveSpeaking) {
+                            speechEndedAtMs =
+                                System.currentTimeMillis()
+                        }
+                        liveSpeaking = false
+                        pendingWakeMicStart = false
+                    }
                     refreshEngine()
                 }
         }
@@ -233,23 +296,65 @@ class NovaWakeWordService : Service() {
         refreshEngine()
     }
 
-    private fun pauseReason(): WakePauseLogic.Reason =
-        WakePauseLogic.reason(
+    private fun pauseReason(): WakePauseLogic.Reason {
+        // Reconcile mirrored flags against authoritative
+        // state first (v1.5.22): Live ERROR/DISCONNECTED, a
+        // stale CONNECTING, or a leaked overlay flag must
+        // never pause wake forever.
+        val flags = WakePauseRecoveryLogic.reconcile(
+            sessionStateName = sessionStateName,
+            connectingSinceMs = connectingSinceMs,
+            liveSpeaking = liveSpeaking,
+            overlayVisible = overlayVisible,
+            overlayTokenHeld = OverlayVisibility.visible.value,
+            nowMs = System.currentTimeMillis()
+        )
+        sessionActive = flags.sessionActive
+        liveSpeaking = flags.liveSpeaking
+        overlayVisible = flags.overlayVisible
+        return WakePauseLogic.reason(
             sessionActive = sessionActive,
             speaking = isSpeaking(),
             overlayVisible = overlayVisible,
             nowMs = System.currentTimeMillis(),
             speechEndedAtMs = speechEndedAtMs
         )
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            // Notification Stop = opt out, so it stays off.
-            scope.launch {
-                (application as ShadowApplication).container
-                    .preferencesStore.setWakeWordOptIn(false)
+            // Notification Stop = opt out (bug #16): latch
+            // FIRST so MainActivity auto-start cannot re-arm,
+            // persist on the APPLICATION scope (this service's
+            // scope is cancelled in onDestroy — the old code
+            // cancelled the write before it landed), and only
+            // stopSelf after the opt-out is durable.
+            stopOptOutLatched = true
+            optedIn = false
+            pendingWakeMicStart = false
+            engine?.stop()
+            WakeWordRuntime.update {
+                WakeWordRuntime.stopped(
+                    it,
+                    "Wake word band hai (Settings se ON karo)",
+                    threshold
+                )
             }
-            stopSelf()
+            val container =
+                (application as ShadowApplication).container
+            container.applicationScope.launch {
+                runCatching {
+                    container.preferencesStore
+                        .setWakeWordOptIn(false)
+                }.onSuccess {
+                    // Prefs now say OFF; latch can clear.
+                    stopOptOutLatched = false
+                }.onFailure {
+                    Log.e(TAG, "wake opt-out persist failed", it)
+                    // Keep the latch: Stop must stay stopped.
+                }
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
         if (!startForegroundCompat()) {
@@ -267,7 +372,20 @@ class NovaWakeWordService : Service() {
         engine = null
         if (!WakeWordRuntime.status.value.testMode) {
             WakeWordRuntime.update {
-                it.copy(running = false, rms = 0f, confidence = 0f)
+                // Preserve an ERROR diagnostic across destroy;
+                // otherwise plain STOPPED.
+                if (it.engineState == WakeEngineState.ERROR) {
+                    it.copy(
+                        running = false, rms = 0f,
+                        confidence = 0f,
+                        serviceState = WakeServiceState.STOPPED,
+                        micCaptureActive = false
+                    )
+                } else {
+                    WakeWordRuntime.stopped(
+                        it, it.reason, threshold
+                    )
+                }
             }
         }
         scope.cancel()
@@ -278,6 +396,11 @@ class NovaWakeWordService : Service() {
     private fun refreshEngine() {
         if (testPaused) {
             engine?.stop()
+            WakeWordRuntime.update {
+                WakeWordRuntime.paused(
+                    it, "Wake word test chal raha hai", threshold
+                )
+            }
             return
         }
         if (!optedIn) {
@@ -286,12 +409,13 @@ class NovaWakeWordService : Service() {
         }
         if (thermalPaused) {
             engine?.stop()
-            WakeWordRuntime.publish(
-                WakeWordRuntime.Status(
-                    running = false, threshold = threshold,
-                    reason = "Phone garam hai — wake word pause hai"
+            WakeWordRuntime.update {
+                WakeWordRuntime.paused(
+                    it,
+                    "Phone garam hai — wake word pause hai",
+                    threshold
                 )
-            )
+            }
             return
         }
         // Hard-pause (v1.5.18): live session / Nova speaking /
@@ -304,11 +428,9 @@ class NovaWakeWordService : Service() {
         if (pause != WakePauseLogic.Reason.NONE) {
             engine?.stop()
             WakeWordRuntime.update {
-                it.copy(
-                    running = false, rms = 0f, confidence = 0f,
-                    gateOpen = false, gateFrames = 0,
-                    threshold = threshold,
-                    reason = WakePauseLogic.statusText(pause)
+                WakeWordRuntime.paused(
+                    it, WakePauseLogic.statusText(pause),
+                    threshold
                 )
             }
             return
@@ -326,15 +448,16 @@ class NovaWakeWordService : Service() {
                 InvocationLogic.WakeDecision.MODEL_NOT_BUNDLED
         ) {
             engine?.stop()
-            WakeWordRuntime.publish(
-                WakeWordRuntime.Status(
-                    running = false, threshold = threshold,
-                    reason = WakeWordRuntime.reasonFor(
+            WakeWordRuntime.update {
+                WakeWordRuntime.paused(
+                    it,
+                    WakeWordRuntime.reasonFor(
                         NovaWakeWordEngine.StartResult.NOT_READY,
                         decision
-                    )
+                    ),
+                    threshold
                 )
-            )
+            }
             return
         }
         val current = engine ?: NovaWakeWordEngine(
@@ -366,7 +489,12 @@ class NovaWakeWordService : Service() {
                             peakConfidence = maxOf(
                                 it.peakConfidence,
                                 level.confidence
-                            )
+                            ),
+                            micCaptureActive = true,
+                            engineState =
+                                WakeEngineState.LISTENING,
+                            serviceState =
+                                WakeServiceState.RUNNING
                         )
                     }
                 }
@@ -381,8 +509,9 @@ class NovaWakeWordService : Service() {
         current.softVoiceBoost = softVoiceBoost
         if (current.isRunning) {
             WakeWordRuntime.update {
-                it.copy(running = true, threshold = threshold,
-                    reason = "Listening")
+                WakeWordRuntime.listening(
+                    it, current.currentAudioSource, threshold
+                )
             }
             return
         }
@@ -393,19 +522,34 @@ class NovaWakeWordService : Service() {
         Log.i(TAG, "engine start result=$result " +
             "decision=${current.lastDecision} " +
             "detail=${current.lastFailureDetail}")
-        WakeWordRuntime.publish(
-            WakeWordRuntime.Status(
-                running = result ==
-                    NovaWakeWordEngine.StartResult.STARTED ||
-                    result ==
-                    NovaWakeWordEngine.StartResult.ALREADY_RUNNING,
-                reason = WakeWordRuntime.reasonFor(
-                    result, current.lastDecision,
-                    current.lastFailureDetail
-                ),
-                threshold = threshold
-            )
+        val startReason = WakeWordRuntime.reasonFor(
+            result, current.lastDecision,
+            current.lastFailureDetail
         )
+        WakeWordRuntime.update {
+            when (result) {
+                NovaWakeWordEngine.StartResult.STARTED,
+                NovaWakeWordEngine.StartResult
+                    .ALREADY_RUNNING ->
+                    WakeWordRuntime.listening(
+                        it, current.currentAudioSource,
+                        threshold
+                    )
+                NovaWakeWordEngine.StartResult.MODEL_MISSING,
+                NovaWakeWordEngine.StartResult.MODEL_INVALID ->
+                    WakeWordRuntime.error(
+                        it, startReason, threshold,
+                        modelError = true
+                    )
+                NovaWakeWordEngine.StartResult.NOT_READY ->
+                    WakeWordRuntime.paused(
+                        it, startReason, threshold
+                    )
+                else -> WakeWordRuntime.error(
+                    it, startReason, threshold
+                )
+            }
+        }
         if (result == NovaWakeWordEngine.StartResult.MODEL_MISSING ||
             result == NovaWakeWordEngine.StartResult.MODEL_INVALID ||
             result == NovaWakeWordEngine.StartResult.NO_PERMISSION
@@ -448,6 +592,7 @@ class NovaWakeWordService : Service() {
             it.copy(
                 running = false, rms = 0f, confidence = 0f,
                 reason = "Hey Nova suna gaya!",
+                micCaptureActive = false,
                 wakePulseAtMs = System.currentTimeMillis()
             )
         }
@@ -477,10 +622,28 @@ class NovaWakeWordService : Service() {
             acquireWakeScreenLock()
         }
         if (decision.startLiveInHome) {
-            // MainActivity routes to Home; session starts here.
+            // MainActivity routes to Home; session AND mic
+            // start here (bug #10: connect alone left the orb
+            // animated with no mic). Already CONNECTED ->
+            // startMic now; CONNECTING/new -> pending flag,
+            // the connectionState collector starts the mic
+            // the moment setup completes.
             WakeDispatch.requestHomeLive()
             if (container.apiKeyStore.hasApiKey()) {
+                pendingWakeMicStart = true
                 container.connectLive()
+                if (container.geminiLiveClient
+                        .connectionState.value ==
+                    ConnectionState.CONNECTED &&
+                    ContextCompat.checkSelfPermission(
+                        this, Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    pendingWakeMicStart = false
+                    val started = container.geminiLiveClient
+                        .startMic()
+                    Log.i(TAG, "wake fg startMic=$started")
+                }
             }
         } else {
             // Start the session from the service too, so it
@@ -496,6 +659,15 @@ class NovaWakeWordService : Service() {
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
             ).putExtra(EXTRA_WAKE, true)
+                // One-time internal token (v1.5.22): the
+                // exported assist activity honours EXTRA_WAKE
+                // (auto mic + over lock screen) only with a
+                // fresh token or same-package referrer; a
+                // background service launch has no referrer.
+                .putExtra(
+                    InternalLaunchTokens.EXTRA_TOKEN,
+                    InternalLaunchTokens.mint()
+                )
             runCatching { startActivity(intent) }
                 .onFailure {
                     Log.w(TAG, "compact overlay launch failed", it)
@@ -617,7 +789,11 @@ class NovaWakeWordService : Service() {
                 .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
                 .build()
         return runCatching {
-            if (Build.VERSION.SDK_INT >= 34) {
+            // Microphone FGS type from API 29 (v1.5.22; was
+            // 34+, leaving API 29-33 without the declared
+            // type at start). Persistent ongoing notification
+            // above; START_STICKY in onStartCommand.
+            if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(
                     NOTIFICATION_ID, notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -628,14 +804,17 @@ class NovaWakeWordService : Service() {
             true
         }.onFailure {
             Log.e(TAG, "startForeground failed", it)
-            WakeWordRuntime.publish(
-                WakeWordRuntime.Status(
-                    running = false, threshold = threshold,
-                    reason = "Wake service start fail: " +
+            WakeWordRuntime.update {
+                WakeWordRuntime.error(
+                    it,
+                    "Wake service start fail: " +
                         (it.message ?: it.javaClass.simpleName) +
-                        " (mic permission check karo)"
+                        " (mic permission check karo)",
+                    threshold
+                ).copy(
+                    serviceState = WakeServiceState.STOPPED
                 )
-            )
+            }
         }.getOrDefault(false)
     }
 
@@ -643,6 +822,17 @@ class NovaWakeWordService : Service() {
         private const val TAG = "NovaWakeWord"
         @Volatile private var instance: NovaWakeWordService? = null
         @Volatile private var testPaused = false
+        /**
+         * Notification-Stop opt-out latch (bug #16): set the
+         * moment Stop is tapped, cleared only after the
+         * opt-out persist lands or the user opts in again
+         * from Settings. Auto-start/re-arm respect it.
+         */
+        @Volatile var stopOptOutLatched = false
+            private set
+
+        /** True while the service instance is alive. */
+        val isServiceRunning: Boolean get() = instance != null
 
         /** Settings test meter owns the mic while it runs. */
         fun pauseForTest() {
@@ -673,20 +863,32 @@ class NovaWakeWordService : Service() {
          * FGS without RECORD_AUDIO throws on API 34+ and was
          * the silent-death path. Failure reason is published.
          */
-        fun start(context: Context): Boolean {
+        fun start(
+            context: Context,
+            userInitiated: Boolean = false
+        ): Boolean {
+            if (userInitiated) {
+                // Explicit Settings opt-in beats the Stop latch.
+                stopOptOutLatched = false
+            } else if (stopOptOutLatched) {
+                Log.w(TAG, "start refused: Stop opt-out latched")
+                return false
+            }
             if (ContextCompat.checkSelfPermission(
                     context, Manifest.permission.RECORD_AUDIO
                 ) != PackageManager.PERMISSION_GRANTED
             ) {
-                WakeWordRuntime.publish(
-                    WakeWordRuntime.Status(
-                        running = false,
-                        reason = WakeWordRuntime.reasonFor(
+                WakeWordRuntime.update {
+                    WakeWordRuntime.error(
+                        it,
+                        WakeWordRuntime.reasonFor(
                             NovaWakeWordEngine.StartResult
                                 .NO_PERMISSION
                         )
+                    ).copy(
+                        serviceState = WakeServiceState.STOPPED
                     )
-                )
+                }
                 Log.w(TAG, "start refused: no RECORD_AUDIO")
                 return false
             }
@@ -698,14 +900,16 @@ class NovaWakeWordService : Service() {
                 true
             }.onFailure {
                 Log.e(TAG, "startForegroundService failed", it)
-                WakeWordRuntime.publish(
-                    WakeWordRuntime.Status(
-                        running = false,
-                        reason = "Wake service start fail: " +
+                WakeWordRuntime.update {
+                    WakeWordRuntime.error(
+                        it,
+                        "Wake service start fail: " +
                             (it.message
                                 ?: it.javaClass.simpleName)
+                    ).copy(
+                        serviceState = WakeServiceState.STOPPED
                     )
-                )
+                }
             }.getOrDefault(false)
         }
 
@@ -717,8 +921,40 @@ class NovaWakeWordService : Service() {
          * No overlay is shown here; listening just resumes.
          */
         fun rearmAfterSleep(context: Context) {
+            if (stopOptOutLatched) return
             val svc = instance
-            if (svc != null) svc.refreshEngine() else start(context)
+            if (svc != null) {
+                // Sleep re-arm clears stale pause mirrors;
+                // collectors re-feed the authoritative state.
+                svc.liveSpeaking = false
+                svc.speechEndedAtMs = null
+                svc.refreshEngine()
+            } else {
+                start(context)
+            }
+        }
+
+        /**
+         * 1-tap Restart Wake Word Service (Settings
+         * diagnostics, v1.5.22): clears test-pause + stuck
+         * pause mirrors, stops the engine (generation-safe),
+         * and re-runs the full guard/start path. Starts the
+         * service if it is not running. Caller has already
+         * confirmed opt-in; guards re-check everything.
+         */
+        fun restart(context: Context): Boolean {
+            testPaused = false
+            val svc = instance
+            if (svc == null) return start(context)
+            svc.engine?.stop()
+            svc.sessionActive = false
+            svc.liveSpeaking = false
+            svc.ttsSpeaking = false
+            svc.overlayVisible = false
+            svc.speechEndedAtMs = null
+            svc.pendingWakeMicStart = false
+            svc.refreshEngine()
+            return true
         }
 
         fun stop(context: Context) {

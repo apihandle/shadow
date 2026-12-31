@@ -11,7 +11,7 @@ export async function GET(req: NextRequest) {
   const [models, release, rules, flags, keys] = await Promise.all([
     db.modelCatalogItem.findMany({ where: { isActive: true } }),
     db.appRelease.findFirst({
-      where: { channel: "STABLE", status: { in: ["PUBLISHED", "STAGED"] },
+      where: { channel: "STABLE", status: "PUBLISHED", isKillSwitched: false,
         publishedAt: { not: null } },
       orderBy: { versionCode: "desc" },
     }),

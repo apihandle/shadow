@@ -92,8 +92,12 @@ import com.shadow.agent.ocr.NovaOcrEngine
 import com.shadow.agent.ocr.OcrFrameHolder
 import com.shadow.agent.ocr.OcrLogic
 import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -184,6 +188,16 @@ class ToolExecutor(
     private var lastSentElements: List<com.shadow.agent.accessibility.RawNode> =
         emptyList()
 
+    /**
+     * When that snapshot was captured (v1.5.22 stale-screen
+     * guard): the delta cache carries package + timestamp and
+     * is rejected when stale or the foreground package changed
+     * — see SnapshotFreshness. A screen-question turn clears
+     * it outright so the next observation is FULL and fresh.
+     */
+    @Volatile
+    private var lastSentAtMs: Long = 0L
+
     /** Package Nova expects to be in (ad-jump recovery). */
     @Volatile
     private var expectedPackage: String? = null
@@ -192,25 +206,133 @@ class ToolExecutor(
     private val stepBudget = StepBudget()
     private val stuckDetector = StuckLoopDetector()
 
-    @Volatile
-    private var emergencyStoppedAtMs = 0L
+    /**
+     * Emergency-stop latch (v1.5.22): once stopped, EVERY
+     * queued tool is refused until the user resumes with a
+     * new instruction ([noteUserInstruction] / [resetGuards]).
+     * The old code refused only the first tool, then cleared.
+     */
+    private val emergencyLatch =
+        com.shadow.agent.safety.EmergencyStopLatch()
 
     /**
-     * Emergency stop (double Volume-Down / voice barge-in): the
-     * next tool call is refused and guards reset. In-flight work
-     * is cancelled by the Live client cancelling its tool jobs.
+     * Confirmation provenance (v1.5.22): a model-supplied
+     * confirmed=true is honoured only when this tracker
+     * proves a prior ask + fresh user answer, an exact user
+     * instruction recorded in code, or a real UI tap grant.
+     */
+    private val confirmationTracker =
+        com.shadow.agent.safety.ConfirmationTracker()
+
+    /**
+     * Serializes ALL tool execution (Live, local commands,
+     * widget routine): one device action at a time, so local
+     * and Live calls can never race each other.
+     */
+    private val executionMutex = Mutex()
+
+    /**
+     * Emergency stop (double Volume-Down / voice barge-in):
+     * latch shut and reset guards. In-flight work is
+     * cancelled by the Live client cancelling its tool jobs;
+     * every queued call after that is refused by [execute]
+     * until the user gives a new instruction.
      */
     fun emergencyStop() {
-        emergencyStoppedAtMs = System.currentTimeMillis()
+        emergencyLatch.stop(System.currentTimeMillis())
+        confirmationTracker.clear()
         stepBudget.reset()
         stuckDetector.reset()
     }
 
-    /** Fresh user request: reset budget/loop guards. */
+    /** Fresh user request: resume + reset budget/loop guards. */
     fun resetGuards() {
-        emergencyStoppedAtMs = 0L
+        emergencyLatch.resume()
         stepBudget.reset()
         stuckDetector.reset()
+    }
+
+    /**
+     * A real user instruction arrived (typed text or a
+     * finished voice turn, wired in code — never from the
+     * model): resumes after an emergency stop and makes a
+     * pending confirmation answerable.
+     */
+    fun noteUserInstruction(
+        text: String,
+        startedAtMs: Long = System.currentTimeMillis()
+    ) {
+        if (text.isBlank()) return
+        emergencyLatch.resume()
+        confirmationTracker.noteUserInstruction(
+            text, System.currentTimeMillis(), startedAtMs
+        )
+        // Stale-screen guard (v1.5.22): "screen par kya hai /
+        // ab dekho" must be answered from a fresh observation
+        // in this turn, never a delta against (or memory of) a
+        // screen the user may have left. Invalidate the delta
+        // cache and the indexed snapshot now, so the model's
+        // get_screen_elements/see_screen call returns a FULL
+        // fresh capture of the current foreground package.
+        if (com.shadow.agent.accessibility.ScreenQuestionIntent
+                .isScreenQuestion(text)
+        ) {
+            lastSentPackage = ""
+            lastSentElements = emptyList()
+            lastSentAtMs = 0L
+            ShadowAccessibilityService.instance
+                ?.indexedCache?.clear()
+        }
+    }
+
+    /**
+     * Real confirmation-UI tap grant for one exact call
+     * (e.g. the orb routine button): its confirmed=true is
+     * then legitimate exactly once.
+     */
+    fun grantConfirmationFromUserTap(
+        toolName: String,
+        args: Map<String, String>
+    ) {
+        emergencyLatch.resume()
+        confirmationTracker.grantFromUserTap(
+            confirmationTracker.fingerprint(toolName, args),
+            System.currentTimeMillis()
+        )
+    }
+
+    /**
+     * Strips a model-supplied confirmed=true that the
+     * tracker cannot prove, and injects confirmed=true for
+     * unlock_phone only when the user's exact recorded
+     * instruction asked for it (biometric still gates it).
+     */
+    private fun sanitizeConfirmation(call: ToolCall): ToolCall {
+        val now = System.currentTimeMillis()
+        val claimed = ScrollLogic.boolArg(call.args["confirmed"])
+        if (claimed) {
+            val legitimate =
+                confirmationTracker.consumeIfLegitimate(
+                    call.name, call.args, true, now
+                )
+            return if (legitimate) {
+                call
+            } else {
+                call.copy(
+                    args = call.args + ("confirmed" to "false")
+                )
+            }
+        }
+        if (call.name == "unlock_phone" &&
+            confirmationTracker.consumeIfLegitimate(
+                call.name, call.args, true, now
+            )
+        ) {
+            return call.copy(
+                args = call.args + ("confirmed" to "true")
+            )
+        }
+        return call
     }
 
     /** Nova Study Mode profile store (save_study_profile tool). */
@@ -237,13 +359,49 @@ class ToolExecutor(
         return outcome
     }
 
-    suspend fun execute(call: ToolCall): ToolOutcome {
-        // Refuse tool calls still queued from the stopped turn
-        // (5 s window); a later fresh request runs normally.
-        if (emergencyStoppedAtMs != 0L &&
-            System.currentTimeMillis() - emergencyStoppedAtMs < 5_000L
-        ) {
-            emergencyStoppedAtMs = 0L
+    /**
+     * Serialized, time-bounded entry for EVERY caller (Live,
+     * local commands, widget): one tool at a time behind
+     * [executionMutex], each with a per-tool timeout that
+     * fails honestly instead of hanging the session.
+     */
+    suspend fun execute(rawCall: ToolCall): ToolOutcome =
+        executionMutex.withLock {
+            val call = sanitizeConfirmation(rawCall)
+            try {
+                withTimeout(
+                    com.shadow.agent.safety.ToolTimeoutLogic
+                        .timeoutMs(call.name)
+                ) {
+                    executeGuarded(call)
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                logged(
+                    call,
+                    wrapContract(
+                        call,
+                        ToolOutcome(
+                            ToolDecision.EXECUTE,
+                            "Tool timed out after " +
+                                com.shadow.agent.safety
+                                    .ToolTimeoutLogic
+                                    .timeoutMs(call.name) / 1000 +
+                                "s and was cancelled. Do not " +
+                                "claim it succeeded; tell the " +
+                                "user and wait."
+                        ),
+                        beforeHash = null, beforePackage = ""
+                    )
+                )
+            }
+        }
+
+    private suspend fun executeGuarded(
+        call: ToolCall
+    ): ToolOutcome {
+        // Emergency latch: refuse EVERY queued tool until the
+        // user resumes with a new instruction.
+        if (emergencyLatch.isStopped()) {
             return logged(
                 call,
                 wrapContract(
@@ -251,7 +409,9 @@ class ToolExecutor(
                     ToolOutcome(
                         ToolDecision.EXECUTE,
                         "Stopped by the user (emergency stop). " +
-                            "Do not continue the previous task."
+                            "Do not continue the previous task. " +
+                            "Wait for the user's next " +
+                            "instruction."
                     ),
                     beforeHash = null, beforePackage = ""
                 )
@@ -307,6 +467,19 @@ class ToolExecutor(
             )
         }
         val outcome = executeInternal(call)
+        // Confirmation provenance: an ask the user still has
+        // to answer. Only a fresh user instruction after this
+        // point makes a confirmed=true retry legitimate.
+        if (outcome.decision ==
+            ToolDecision.NEEDS_CONFIRMATION
+        ) {
+            confirmationTracker.recordPending(
+                confirmationTracker.fingerprint(
+                    call.name, call.args
+                ),
+                System.currentTimeMillis()
+            )
+        }
         var stuckHint = ""
         if (guarded && call.name in SCREEN_TOOLS) {
             val service = ShadowAccessibilityService.instance
@@ -513,7 +686,8 @@ class ToolExecutor(
             "ocr failed", "could not be decoded",
             "needs front", "contentchanged=false",
             "tapped=false", "foreground is",
-            "still loading", "unverified"
+            "still loading", "unverified", "timed out",
+            "tool cancelled", "stopped by the user"
         )
         if ("clipboard blocked" in head) {
             return VerifiedContract.BLOCKED_BY_SAFETY_GATE to
@@ -726,6 +900,53 @@ class ToolExecutor(
         val planned = LiveProtocol.plannedActionFor(call)
             ?: return LiveProtocol.decideTool(call, null, false)
 
+        // Universal SafetyGate verdict for the early/local
+        // tools (v1.5.22): study profile, DND, language,
+        // web_search, flashcards, OCR, focus stats, pomodoro
+        // and settings no longer skip the gate. Argument text
+        // is screened too, so a secret cannot leave via a
+        // web_search query or be saved into a study profile.
+        if (call.name in EARLY_GATED_TOOLS) {
+            val snap = runCatching {
+                ShadowAccessibilityService.instance
+                    ?.captureSnapshot()
+            }.getOrNull()
+            val verdict = safetyGate.evaluate(
+                action = planned,
+                target = null,
+                packageName = snap?.packageName.orEmpty(),
+                screenText = snap?.compactPromptText.orEmpty(),
+                strictMode = strictMode()
+            )
+            val argBlock = safetyGate.draftBlockReason(
+                call.args.values.joinToString(" ")
+            )
+            when {
+                verdict.level == RiskLevel.BLOCKED ->
+                    return ToolOutcome(
+                        ToolDecision.BLOCKED, verdict.reason
+                    )
+                argBlock != null -> return ToolOutcome(
+                    ToolDecision.BLOCKED, argBlock
+                )
+                verdict.level ==
+                    RiskLevel.CONFIRM_REQUIRED &&
+                    !ScrollLogic.boolArg(
+                        call.args["confirmed"]
+                    ) -> {
+                    onConfirmationNeeded(verdict.reason)
+                    return ToolOutcome(
+                        ToolDecision.NEEDS_CONFIRMATION,
+                        "Needs the user's confirmation first: " +
+                            verdict.reason +
+                            ". Ask the user, then retry " +
+                            "with confirmed=true on their yes."
+                    )
+                }
+                else -> Unit
+            }
+        }
+
         if (call.name == "open_settings") {
             return openSettings(call.args["setting"].orEmpty())
         }
@@ -780,6 +1001,28 @@ class ToolExecutor(
         // argument the model invents (e.g. a PIN) is ignored
         // unread — the stored credential is entered locally.
         if (call.name in LOCK_SLEEP_TOOLS) {
+            // unlock_phone is Tier-2 (v1.5.22): confirmation
+            // first (tracker-proven, never model-supplied
+            // alone), then biometric inside lockSleepTool
+            // before any PIN/pattern entry. No phrase-only
+            // unlock.
+            if (call.name == "unlock_phone" &&
+                !ScrollLogic.boolArg(call.args["confirmed"])
+            ) {
+                onConfirmationNeeded(
+                    "Phone unlock karun? Fingerprint/face " +
+                        "confirm lagega."
+                )
+                return ToolOutcome(
+                    ToolDecision.NEEDS_CONFIRMATION,
+                    "Tier-2: ask the user to confirm phone " +
+                        "unlock, then retry unlock_phone " +
+                        "with confirmed=true on their yes. " +
+                        "Biometric confirmation will still " +
+                        "be required before any PIN/pattern " +
+                        "entry."
+                )
+            }
             val verdict = safetyGate.evaluate(
                 action = planned,
                 target = null,
@@ -856,8 +1099,11 @@ class ToolExecutor(
                 call, verdict0, accessibilityAvailable = true
             )
             if (decision0.decision == ToolDecision.BLOCKED ||
-                decision0.decision ==
-                ToolDecision.NEEDS_CONFIRMATION
+                (decision0.decision ==
+                    ToolDecision.NEEDS_CONFIRMATION &&
+                    !ScrollLogic.boolArg(
+                        call.args["confirmed"]
+                    ))
             ) {
                 if (decision0.decision ==
                     ToolDecision.NEEDS_CONFIRMATION
@@ -928,11 +1174,50 @@ class ToolExecutor(
 
         if (call.name == "get_screen_elements") {
             val snap = service.captureSnapshot()
+            // Same privacy block as see_screen (v1.5.22):
+            // banking/UPI/payment foreground or a focused
+            // password/OTP field never reaches Gemini as
+            // element text either.
+            val rawNodes = snap.elements.map { it.toRawNode() }
+            if (AgentLogic.screenshotBlocked(
+                    snap.packageName, rawNodes
+                ) || safetyGate.visionBlockReason(
+                    packageName = snap.packageName,
+                    focusedIsPassword = snap.elements.any {
+                        it.isFocused && it.isPassword
+                    },
+                    focusedSensitiveLabel =
+                        snap.elements.any { element ->
+                            element.isFocused &&
+                                element.isEditable &&
+                                ScreenLogic.isSensitiveLabel(
+                                    element.toRawNode()
+                                )
+                        }
+                ) != null
+            ) {
+                return ToolOutcome(
+                    ToolDecision.BLOCKED,
+                    AgentLogic.SCREENSHOT_BLOCKED_MESSAGE +
+                        ": password/OTP field or banking/" +
+                        "UPI/payment app is on screen. " +
+                        "Screen elements were NOT sent. " +
+                        "Do not retry here."
+                )
+            }
             service.rememberSnapshot(snap)
             expectedPackage = snap.packageName
             return ToolOutcome(
                 ToolDecision.EXECUTE,
-                "Screen elements (tap by index; " +
+                // Fresh-observation stamp (v1.5.22): this
+                // capture was taken just now from the current
+                // foreground package and overrides any earlier
+                // screen description in the conversation.
+                "FRESH OBSERVATION just now: foreground " +
+                    "package=${snap.packageName}. This " +
+                    "overrides any earlier screen description; " +
+                    "describe only this. Screen elements " +
+                    "(tap by index; " +
                     "occludedByKeyboard elements are behind the " +
                     "keyboard, never tap them):\n" +
                     snapshotBody(snap)
@@ -966,10 +1251,18 @@ class ToolExecutor(
         when (decision.decision) {
             ToolDecision.BLOCKED -> return decision
             ToolDecision.NEEDS_CONFIRMATION -> {
-                onConfirmationNeeded(
-                    "${action.describe(target?.text.orEmpty())} — ${verdict.reason}"
-                )
-                return decision
+                // Tracker-proven confirmed=true satisfies the
+                // verdict; a model self-confirm was already
+                // stripped in execute().
+                if (!ScrollLogic.boolArg(
+                        call.args["confirmed"]
+                    )
+                ) {
+                    onConfirmationNeeded(
+                        "${action.describe(target?.text.orEmpty())} — ${verdict.reason}"
+                    )
+                    return decision
+                }
             }
             else -> Unit
         }
@@ -1182,7 +1475,10 @@ class ToolExecutor(
             action = action,
             snapshot = snapshot,
             strictMode = strictMode(),
-            safetyPreApproved = true
+            safetyPreApproved =
+                !AgentLogic.isPaymentPackage(
+                    snapshot.packageName
+                )
         )) {
             ExecutionResult.Success -> ToolOutcome(
                 ToolDecision.EXECUTE,
@@ -1457,18 +1753,51 @@ class ToolExecutor(
      */
     private fun snapshotBody(snap: ScreenSnapshot): String {
         val rawNodes = snap.elements.map { it.toRawNode() }
-        val body = UiSnapshotText.renderDelta(
-            lastSentPackage, lastSentElements,
-            snap.packageName, rawNodes,
-            snap.keyboardOpen, snap.keyboardTopNorm
-        ) ?: UiSnapshotText.renderFull(
+        // Post-action suffixes obey the same privacy block:
+        // a tap that lands in a banking/UPI app or on an
+        // OTP screen must not leak its elements to Gemini.
+        if (AgentLogic.screenshotBlocked(
+                snap.packageName, rawNodes
+            )
+        ) {
+            lastSentPackage = snap.packageName
+            lastSentElements = emptyList()
+            lastSentAtMs = System.currentTimeMillis()
+            return "[Screen elements hidden: password/OTP " +
+                "field or banking/UPI/payment app is on " +
+                "screen. Do not act here.]"
+        }
+        // Stale-screen guard (v1.5.22): a delta is allowed
+        // only against a same-package snapshot captured
+        // recently. Package change (user switched apps
+        // himself) or an old stamp forces the FULL fresh
+        // snapshot, so "no changes" can never describe a
+        // screen that is no longer there.
+        val deltaUsable =
+            com.shadow.agent.accessibility.SnapshotFreshness
+                .isUsable(
+                    cachedPackage = lastSentPackage,
+                    capturedAtMs = lastSentAtMs,
+                    foregroundPackage = snap.packageName,
+                    nowMs = System.currentTimeMillis()
+                )
+        val body = (if (deltaUsable) {
+            UiSnapshotText.renderDelta(
+                lastSentPackage, lastSentElements,
+                snap.packageName, rawNodes,
+                snap.keyboardOpen, snap.keyboardTopNorm
+            )
+        } else {
+            null
+        }) ?: UiSnapshotText.renderFull(
             snap.packageName, rawNodes,
             snap.keyboardOpen, snap.keyboardTopNorm,
             snap.isDismissiblePopup
         )
         lastSentPackage = snap.packageName
         lastSentElements = rawNodes
-        return body
+        lastSentAtMs = System.currentTimeMillis()
+        return SafetyGate.redactSensitiveText(body)
     }
 
     /**
@@ -1949,7 +2278,13 @@ class ToolExecutor(
         onScreenImage(jpeg)
         return ToolOutcome(
             ToolDecision.EXECUTE,
-            "Screenshot sent (${jpeg.size} bytes JPEG). Read it " +
+            // Fresh-observation stamp (v1.5.22), as in
+            // get_screen_elements: overrides earlier context.
+            "FRESH OBSERVATION just now: foreground " +
+                "package=${snap.packageName}. This overrides " +
+                "any earlier screen description; describe " +
+                "only this. Screenshot sent (${jpeg.size} " +
+                "bytes JPEG). Read it " +
                 "visually, then act with tap_element index if an " +
                 "element matches, else tap_coordinates (0..1000)."
         )
@@ -2291,7 +2626,12 @@ class ToolExecutor(
         val result = if (call.name == "lock_phone") {
             phoneLockController.lock()
         } else {
-            phoneLockController.unlock()
+            // Owner gate BEFORE credential read/entry,
+            // always — not only when the opt-in biometric
+            // lock is on.
+            phoneLockController.unlock {
+                biometricGate("Phone unlock confirm karo")
+            }
         }
         val status = when {
             result.verified -> VerifiedContract.VERIFIED_SUCCESS
@@ -2300,7 +2640,10 @@ class ToolExecutor(
                     .ACCESSIBILITY_OFF ||
                 result.status ==
                 com.shadow.agent.security.LockStatus
-                    .NO_CREDENTIAL ->
+                    .NO_CREDENTIAL ||
+                result.status ==
+                com.shadow.agent.security.LockStatus
+                    .OWNER_AUTH_REQUIRED ->
                 VerifiedContract.PERMISSION_MISSING
             else -> VerifiedContract.FAILED_NO_EFFECT
         }
@@ -3520,9 +3863,30 @@ class ToolExecutor(
                 if (kv.size == 2) kv[0].trim() to kv[1].trim()
                 else null
             }.toMap()
-            val outcome = executeInternal(
+            // Routine steps get the same guards as top-level
+            // calls (v1.5.22): emergency latch, confirmation
+            // provenance stripping, pending-ask recording.
+            // A stored routine can never smuggle a
+            // confirmed=true or run during an emergency stop.
+            if (emergencyLatch.isStopped()) {
+                results += step.tool +
+                    ": stopped by the user (emergency stop)"
+                break
+            }
+            val stepCall = sanitizeConfirmation(
                 ToolCall(step.tool, step.tool, args)
             )
+            val outcome = executeInternal(stepCall)
+            if (outcome.decision ==
+                ToolDecision.NEEDS_CONFIRMATION
+            ) {
+                confirmationTracker.recordPending(
+                    confirmationTracker.fingerprint(
+                        stepCall.name, stepCall.args
+                    ),
+                    System.currentTimeMillis()
+                )
+            }
             results += "${step.tool}: ${outcome.result.take(160)}"
         }
         return ToolOutcome(
@@ -3575,7 +3939,8 @@ class ToolExecutor(
                     "Clipboard blocked: ${read.blockedReason}. " +
                         "Do not guess its contents."
                 read.text.isNullOrEmpty() -> "Clipboard is empty."
-                else -> "Clipboard text: " + read.text
+                else -> "Clipboard text: " +
+                    SafetyGate.redactSensitiveText(read.text)
             }
         )
     }
@@ -8654,6 +9019,15 @@ private val SCREEN_TOOLS = setOf(
     "device_settings", "alarm_control", "social_control",
     "browser_control", "everyday_control", "edit_text",
     "select_text"
+)
+
+/** Early/local tools that must pass SafetyGate (v1.5.22). */
+private val EARLY_GATED_TOOLS = setOf(
+    "open_settings", "web_search", "save_study_profile",
+    "save_study_flashcard", "start_revision_quiz",
+    "extract_text_from_image", "get_focus_stats",
+    "set_nova_language", "set_study_dnd", "pomodoro_timer",
+    "scan_qr_code"
 )
 
 private val LOCK_SLEEP_TOOLS = setOf(

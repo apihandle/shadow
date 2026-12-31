@@ -24,12 +24,20 @@ export function evaluateCanary(input: CanaryInput): CanaryDecision {
 
 export interface LockoutInput { failedAttempts: number; lastFailureAt: Date | null; now: Date }
 export interface LockoutDecision { locked: boolean; retryAfterSeconds: number }
-/** 5 failures -> 15m cooldown, doubling per extra failure (exponential). */
+export const MAX_LOCKOUT_MINUTES = 60;
+/** 5 failures -> 15m cooldown, doubling per extra failure, CAPPED at
+ *  60m. Uncapped doubling let anyone who could trigger failures lock
+ *  an account effectively forever (permanent DoS). Callers scope the
+ *  failure count to (account + IP) and to IP alone, never to the
+ *  account globally, so an attacker cannot lock the owner out from
+ *  the owner's own address. */
 export function evaluateLockout(input: LockoutInput): LockoutDecision {
   if (input.failedAttempts < 5 || !input.lastFailureAt) {
     return { locked: false, retryAfterSeconds: 0 };
   }
-  const cooldownMinutes = 15 * 2 ** (input.failedAttempts - 5);
+  const cooldownMinutes = Math.min(
+    MAX_LOCKOUT_MINUTES, 15 * 2 ** (input.failedAttempts - 5),
+  );
   const unlockAt = input.lastFailureAt.getTime() + cooldownMinutes * 60_000;
   const remainingMs = unlockAt - input.now.getTime();
   return remainingMs > 0
@@ -82,4 +90,72 @@ export function planRollback<T extends { id?: string }>(
     deleteAll: true,
     restore: snapshotPayload.map(({ id: _id, ...rest }) => rest),
   };
+}
+
+// ---------- Public release selection (kill-switch + staged rollout) ----
+
+export interface PublicReleaseLike {
+  versionCode: number;
+  status: string;
+  isKillSwitched: boolean;
+  isForceUpdate: boolean;
+  rolloutPercentage: number;
+  minSupportedVersionCode: number;
+  autoHaltedAt: Date | string | null;
+  publishedAt: Date | string | null;
+}
+
+/** A release may be offered publicly only when PUBLISHED (never STAGED/
+ *  DRAFT/ARCHIVED), not kill-switched, actually published, and — when
+ *  the client sends its deterministic rollout bucket (0-99) — inside
+ *  the rollout cohort. A halted partial rollout offers nothing new.
+ *  Force-update below minSupportedVersionCode bypasses the bucket
+ *  (security floor) but NEVER the kill-switch. Without a bucket (web
+ *  download page) the newest published non-kill-switched release is
+ *  shown; Android always sends bucket + currentVersionCode and also
+ *  enforces eligibility locally. */
+export function releaseEligibleFor(
+  release: PublicReleaseLike,
+  opts: { bucket?: number | null; currentVersionCode?: number | null; now?: Date } = {},
+): boolean {
+  if (release.status !== "PUBLISHED") return false;
+  if (release.isKillSwitched) return false;
+  if (!release.publishedAt) return false;
+  const publishedAt = new Date(release.publishedAt).getTime();
+  if (!Number.isFinite(publishedAt) || publishedAt > (opts.now ?? new Date()).getTime()) {
+    return false;
+  }
+  const rollout = Math.min(100, Math.max(0, release.rolloutPercentage));
+  if (release.autoHaltedAt && rollout < 100) return false;
+  if (opts.bucket === undefined || opts.bucket === null) return true;
+  const bucket = Math.min(99, Math.max(0, Math.floor(opts.bucket)));
+  if (bucket < rollout) return true;
+  return release.isForceUpdate
+    && opts.currentVersionCode !== undefined && opts.currentVersionCode !== null
+    && opts.currentVersionCode < release.minSupportedVersionCode;
+}
+
+/** Newest eligible release, falling back to older eligible ones when
+ *  the newest is kill-switched / staged / outside the bucket. */
+export function selectLatestRelease<T extends PublicReleaseLike>(
+  releases: T[],
+  opts: { bucket?: number | null; currentVersionCode?: number | null; now?: Date } = {},
+): T | null {
+  const eligible = releases
+    .filter((r) => releaseEligibleFor(r, opts))
+    .sort((a, b) => b.versionCode - a.versionCode);
+  return eligible[0] ?? null;
+}
+
+// ---------- TOTP replay protection --------------------------------------
+
+/** Absolute TOTP step for a validate() delta (-1/0/+1 window). A code
+ *  is accepted only for a step strictly greater than the last used
+ *  step, so the same 6-digit code can never be replayed inside its
+ *  validity window. */
+export function totpStep(nowMs: number, delta: number, periodSeconds = 30): number {
+  return Math.floor(nowMs / 1000 / periodSeconds) + delta;
+}
+export function totpStepAcceptable(step: number, lastUsedStep: number | null): boolean {
+  return lastUsedStep === null || step > lastUsedStep;
 }

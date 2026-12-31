@@ -99,8 +99,11 @@ async function main() {
     create: { key: "telemetry_opt_in", description: "Anonymous opt-in telemetry ingest", isEnabled: true },
   });
 
-  const activeKey = await db.signingKey.findFirst({ where: { status: "ACTIVE" } });
-  if (!activeKey) {
+  // Seed a signing key ONLY when none exists at all. If every key was
+  // revoked/rotated, silently minting a fresh ACTIVE root on deploy
+  // would resurrect trust Android never pinned.
+  const anyKey = await db.signingKey.findFirst();
+  if (!anyKey) {
     const secret = process.env.KEYSTORE_MASTER_SECRET;
     if (!secret) throw new Error("KEYSTORE_MASTER_SECRET required to seed signing key");
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -122,19 +125,23 @@ async function main() {
   const email = process.env.SEED_ADMIN_EMAIL;
   const password = process.env.SEED_ADMIN_PASSWORD;
   if (email && password) {
-    // Upsert: rotating SEED_ADMIN_PASSWORD in env rotates the login on deploy.
-    await db.adminUser.upsert({
-      where: { email },
-      update: {
-        role: "SUPER_ADMIN", isActive: true,
-        passwordHash: await hash(password, { memoryCost: 19456, timeCost: 2, parallelism: 1 }),
-      },
-      create: {
-        email, role: "SUPER_ADMIN",
-        passwordHash: await hash(password, { memoryCost: 19456, timeCost: 2, parallelism: 1 }),
-      },
+    // Bootstrap ONLY if absent. This seed runs on every deploy; it must
+    // never resurrect, re-promote, reactivate or reset the password of
+    // an existing admin (demotion/deactivation/rotation must stick).
+    const existing = await db.adminUser.findFirst({
+      where: { email: { equals: email, mode: "insensitive" } },
     });
-    console.log(`seeded SUPER_ADMIN ${email}`);
+    if (existing) {
+      console.log("bootstrap admin already exists — leaving role/active/password untouched");
+    } else {
+      await db.adminUser.create({
+        data: {
+          email: email.toLowerCase(), role: "SUPER_ADMIN",
+          passwordHash: await hash(password, { memoryCost: 19456, timeCost: 2, parallelism: 1 }),
+        },
+      });
+      console.log(`seeded SUPER_ADMIN ${email.toLowerCase()}`);
+    }
   } else {
     console.log("SEED_ADMIN_EMAIL/PASSWORD not set — skipping admin seed");
   }

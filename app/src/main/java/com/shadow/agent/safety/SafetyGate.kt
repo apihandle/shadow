@@ -65,6 +65,22 @@ class SafetyGate {
             )
         }
 
+        // Payment-package hard stop (v1.5.22): EVERY path that
+        // evaluates here — precise tap_element, type, long
+        // press, swipe/scroll inside a banking/UPI/payment app
+        // — is blocked, not just blind gestures. Checkout and
+        // payment are the user's own hands; only leaving the
+        // app (BACK/HOME) and opening it (CONFIRM below) pass.
+        if (AgentLogic.isPaymentPackage(packageName) &&
+            action.type in PAYMENT_BLOCKED_ACTIONS
+        ) {
+            return SafetyVerdict(
+                RiskLevel.BLOCKED,
+                "Nova never taps or types inside banking, UPI " +
+                    "or payment apps — payment khud karo"
+            )
+        }
+
         // ---- Remote rules (AdminSync, signed) -----------------------
         // Additive only: a synced rule can escalate to BLOCKED /
         // CONFIRM_REQUIRED, never downgrade a built-in verdict and
@@ -180,10 +196,8 @@ class SafetyGate {
      * Hard block for text injection: password field, or an
      * OTP/PIN/CVV/UPI-PIN field/screen (matched on the field
      * label AND the screen, mirroring evaluate()'s TYPE rule),
-     * or a factory-reset/device-admin screen. Typing ordinary
-     * text inside a payment app (e.g. a search box) is not
-     * hard-blocked here; the payment action itself still goes
-     * through evaluate()'s confirmation.
+     * or a factory-reset/device-admin screen, or any typing
+     * inside a banking/UPI/payment app (v1.5.22 hard stop).
      */
     fun typeBlockReason(
         packageName: String,
@@ -205,6 +219,10 @@ class SafetyGate {
             containsAny(screen, CODE_ENTRY_PHRASES)
         ) {
             return "Nova never enters OTP or PIN codes"
+        }
+        if (AgentLogic.isPaymentPackage(packageName)) {
+            return "Nova never types inside banking, UPI or " +
+                "payment apps"
         }
         return null
     }
@@ -305,6 +323,15 @@ class SafetyGate {
     companion object {
         private const val SHADOW_PACKAGE = "com.shadow.agent"
 
+        /** Actions hard-blocked inside payment packages. */
+        private val PAYMENT_BLOCKED_ACTIONS = setOf(
+            AgentActionType.TAP,
+            AgentActionType.LONG_PRESS,
+            AgentActionType.TYPE,
+            AgentActionType.SWIPE,
+            AgentActionType.SCROLL
+        )
+
         /** One signed remote safety rule (AdminSync). */
         data class RemoteSafetyRule(
             val name: String,
@@ -367,6 +394,27 @@ class SafetyGate {
                 .replace(out, SuperAssistantLogic.REDACTED)
             // OpenAI-style keys: sk-...
             out = Regex("""sk-[A-Za-z0-9_\-]{16,}""")
+                .replace(out, SuperAssistantLogic.REDACTED)
+            // GitHub tokens: ghp_/gho_/ghu_/ghs_/ghr_ + PAT.
+            out = Regex("""gh[pousr]_[A-Za-z0-9]{20,}""")
+                .replace(out, SuperAssistantLogic.REDACTED)
+            out = Regex("""github_pat_[A-Za-z0-9_]{20,}""")
+                .replace(out, SuperAssistantLogic.REDACTED)
+            // JWTs: three base64url segments, header starts eyJ.
+            out = Regex(
+                """eyJ[A-Za-z0-9_\-]{8,}\.""" +
+                    """[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"""
+            ).replace(out, SuperAssistantLogic.REDACTED)
+            // Bearer tokens.
+            out = Regex("""(?i)(bearer\s+)[A-Za-z0-9._\-]{12,}""")
+                .replace(out) { m ->
+                    "${m.groupValues[1]}" +
+                        SuperAssistantLogic.REDACTED
+                }
+            // Slack / AWS style tokens.
+            out = Regex("""xox[baprs]-[A-Za-z0-9\-]{10,}""")
+                .replace(out, SuperAssistantLogic.REDACTED)
+            out = Regex("""AKIA[A-Z0-9]{16}""")
                 .replace(out, SuperAssistantLogic.REDACTED)
             // Labelled keys: api_key: <value>, API-Key = <value>, ...
             out = Regex("""(?i)(api[ _\-]?key\s*[:=]\s*)\S+""")

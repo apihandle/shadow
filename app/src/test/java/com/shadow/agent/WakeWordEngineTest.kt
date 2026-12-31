@@ -72,7 +72,7 @@ class WakeWordEngineTest {
     fun hitTracker_subThresholdResetsRun() {
         val tracker = WakeHitTracker()
         assertFalse(tracker.feed(0.60f, 0L))
-        assertFalse(tracker.feed(0.57f, 250L)) // resets run
+        assertFalse(tracker.feed(0.54f, 250L)) // resets run
         assertFalse(tracker.feed(0.60f, 500L))
         assertTrue(tracker.feed(0.58f, 750L))
     }
@@ -109,7 +109,7 @@ class WakeWordEngineTest {
         assertEquals(320, config.frameStep)
         assertEquals(1024, config.fftLength)
         assertEquals(40, config.melBins)
-        assertEquals(0.58f, config.threshold)
+        assertEquals(0.55f, config.threshold)
         assertEquals(2, config.consecutiveHits)
         assertEquals(3500L, config.cooldownMs)
         assertEquals(74, config.melFrames)
@@ -138,7 +138,7 @@ class WakeWordEngineTest {
             "{\"threshold\": 0.72, \"consecutive_hits\": 1," +
                 " \"cooldown_seconds\": 2.5}"
         )
-        assertEquals(0.58f, stale.threshold)
+        assertEquals(0.55f, stale.threshold)
         assertEquals(2, stale.consecutiveHits)
         assertEquals(3500L, stale.cooldownMs)
     }

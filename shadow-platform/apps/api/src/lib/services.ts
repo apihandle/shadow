@@ -4,7 +4,8 @@ import { db } from "./db";
 import {
   decryptWithKeystore, etagForBody, ifNoneMatchHits, signPayload, verifyPayload,
 } from "./crypto";
-import { log } from "./http";
+import { apiError, log } from "./http";
+import { corsOrigins } from "./env";
 import { REMOTE_CONFIG_DEFAULTS } from "./super-admin";
 
 export interface SignedPayload {
@@ -18,13 +19,24 @@ export interface SignedPayload {
 
 /** Build + sign a payload exactly as public sync serves it, and verify the
  *  signature back against the public key (catalog inspector reuses this). */
-export async function buildSignedPayload(data: unknown): Promise<SignedPayload> {
+export async function buildSignedPayload(
+  data: unknown, signer: "ACTIVE" | "ROOT" = "ACTIVE",
+): Promise<SignedPayload> {
   const body = JSON.stringify(jsonSafe(data));
-  const key = await db.signingKey.findFirst({
-    where: { status: "ACTIVE" }, orderBy: { createdAt: "desc" },
-  });
+  // ROOT = earliest non-revoked key: the key Android pins. The key list
+  // itself is signed by ROOT so a rotated successor is delegated by
+  // the pinned key, never self-asserted by the same unauthenticated
+  // endpoint that serves it.
+  const key = signer === "ROOT"
+    ? await db.signingKey.findFirst({
+        where: { status: { in: ["ACTIVE", "ROTATING"] } },
+        orderBy: { createdAt: "asc" },
+      })
+    : await db.signingKey.findFirst({
+        where: { status: "ACTIVE" }, orderBy: { createdAt: "desc" },
+      });
   if (!key) {
-    log("warn", "no ACTIVE signing key; serving unsigned payload");
+    log("warn", "no signing key for signer", { signer });
     return { body, timestamp: null, kid: null, signature: null, verified: false };
   }
   const timestamp = Math.floor(Date.now() / 1000).toString();
@@ -39,8 +51,18 @@ export async function buildSignedPayload(data: unknown): Promise<SignedPayload> 
  *  verify against GET /api/v1/public/keys, including during rotation.
  *  ETag/If-None-Match: unchanged payloads answer 304 with no body, so
  *  the app reuses its previously signature-verified cached copy. */
-export async function signedJson(req: NextRequest, data: unknown) {
-  const signed = await buildSignedPayload(data);
+export async function signedJson(
+  req: NextRequest, data: unknown, signer: "ACTIVE" | "ROOT" = "ACTIVE",
+) {
+  const signed = await buildSignedPayload(data, signer);
+  // FAIL CLOSED: a signed endpoint must never answer unsigned 200.
+  // No ACTIVE (or ROOT) key = server misconfiguration = error, so
+  // clients keep their last verified cache instead of trusting
+  // an unsigned payload.
+  if (!signed.kid || !signed.timestamp || !signed.signature || !signed.verified) {
+    log("error", "signed payload unavailable; refusing unsigned 200", { signer });
+    return apiError(req, "INTERNAL_ERROR", "signing key unavailable");
+  }
   const body = signed.body;
   const etag = etagForBody(body);
   const headers: Record<string, string> = {
@@ -54,7 +76,7 @@ export async function signedJson(req: NextRequest, data: unknown) {
     headers["X-Shadow-Signature"] = signed.signature;
   }
   const origin = req.headers.get("origin") ?? "";
-  if (origin) {
+  if (origin && corsOrigins().includes(origin)) {
     headers["Access-Control-Allow-Origin"] = origin;
     headers["Access-Control-Expose-Headers"] =
       "ETag, X-Shadow-Timestamp, X-Shadow-Key-Id, X-Shadow-Signature";
@@ -73,7 +95,7 @@ export async function isMaintenanceMode(): Promise<boolean> {
 
 /** Dispatch an alert to every active webhook subscribed to the event. */
 export async function dispatchAlerts(event: string, payload: Record<string, unknown>) {
-  const hooks = await db.alertWebhook.findMany({ where: { isActive: true } });
+  const hooks = (await db.alertWebhook.findMany({ where: { isActive: true } })).slice(0, 20);
   for (const hook of hooks) {
     if (!hook.subscribedEvents.includes(event) && !hook.subscribedEvents.includes("*")) continue;
     let statusCode = 0;

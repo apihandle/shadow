@@ -81,7 +81,10 @@ object BrainLogic {
 
     // ---- Privacy filter -------------------------------------------
 
-    private val SECRET_WORDS = listOf(
+    // Word-boundary secret phrases: "footpath" (contains
+    // "otp") and "stupid" (contains "upi") must pass, while a
+    // standalone otp/upi/password/... never does.
+    private val SECRET_PHRASES = listOf(
         "otp", "cvv", "mpin", "upi", "password", "passwd",
         "passcode", "pattern lock", "lock pattern", "pin code",
         "upi pin", "bank account", "account number",
@@ -89,7 +92,19 @@ object BrainLogic {
         "card number", "aadhaar", "aadhar", "pan card",
         "api key", "secret key", "private key", "seed phrase",
         "recovery code", "verification code", "login code",
-        "one time password", "one-time password"
+        "one time password", "gate code", "door code",
+        "lock code", "secret code", "security code",
+        "access code", "unlock code", "pattern is",
+        "my pattern", "mera pattern"
+    )
+    private val SECRET_PHRASE_REGEX = Regex(
+        "(?i)(?<![\\p{L}\\p{N}])(?:" +
+            SECRET_PHRASES.joinToString("|") { phrase ->
+                phrase.split(' ').joinToString("[\\s\\-]+") {
+                    Regex.escape(it)
+                }
+            } +
+            ")(?![\\p{L}\\p{N}])"
     )
 
     // Standalone "pin" (word-boundary) — "pinterest"/"spinning" pass.
@@ -98,28 +113,127 @@ object BrainLogic {
     // digit runs: any bare run of 9+ digits is refused.
     private val LONG_DIGITS = Regex("""\d[\d\s-]{7,}\d""")
     private val BARE_DIGITS = Regex("""\b\d{9,}\b""")
+    // Pattern-lock sequences: 0-1-2-5-8, 1.2.3.6.9, 14789-style
+    // separated single digits (4+ dots in a row).
+    private val PATTERN_SEQUENCE =
+        Regex("""\b[0-8](?:\s*[-.>]\s*[0-8]){3,}\b""")
+    // A code-ish label followed (within a few words) by digits:
+    // "gate code is 4821", "code 4821", "pattern 1258".
+    private val LABELLED_CODE = Regex(
+        "(?i)\\b(?:code|pin|otp|password|passcode|pattern|" +
+            "gate|door|lock|secret|account|aadhaar|aadhar|" +
+            "phone|mobile|card|cvv|mpin|number|no)\\b" +
+            "(?:\\s+\\w+){0,3}?\\s*[:=]?\\s*\\d{3,}"
+    )
     private val UPI_ID = Regex("""[\w.\-]{2,}@[a-zA-Z]{2,}""")
     private val IFSC = Regex("""\b[A-Za-z]{4}0[A-Za-z0-9]{6}\b""")
     private val EMAIL = Regex("""[\w.+\-]+@[\w\-]+\.[\w.\-]+""")
+    // Token shapes SafetyGate also redacts (defence in depth if
+    // the redactor ever changes): ghp_..., JWT, Bearer, sk-.
+    private val TOKEN_SHAPES = Regex(
+        "(?i)(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\\S+|" +
+            "eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\." +
+            "[A-Za-z0-9_\\-]{8,}|bearer\\s+[A-Za-z0-9._\\-]{12,}|" +
+            "sk-[A-Za-z0-9_\\-]{16,}|AIza[0-9A-Za-z_\\-]{10,}|" +
+            "xox[baprs]-\\S+|AKIA[A-Z0-9]{16})"
+    )
 
     /**
-     * True when [text] must never be stored: secret keywords
-     * (PIN/pattern/password/OTP/CVV/bank/UPI/...), card/account/
-     * phone/Aadhaar digit runs, UPI ids, IFSC, emails, or anything
+     * Normalizes digits an attacker/user might spell out:
+     * Devanagari digits (०-९) become ASCII, and runs of 4+
+     * spelled digit words (English + Roman Hindi: "four eight
+     * two one", "chaar aath do ek") become a digit string so
+     * the numeric checks below see them. Short runs ("ek din",
+     * "do dost") are ordinary speech and stay untouched.
+     */
+    fun normalizeDigits(text: String): String {
+        val devanagari = buildString(text.length) {
+            for (ch in text) {
+                append(
+                    if (ch in '\u0966'..'\u096F') {
+                        '0' + (ch - '\u0966')
+                    } else {
+                        ch
+                    }
+                )
+            }
+        }
+        val words = devanagari.split(Regex("""(\s+)"""))
+        val out = StringBuilder()
+        var run = mutableListOf<String>()
+        fun flushRun() {
+            if (run.size >= 4) {
+                out.append(
+                    run.joinToString("") {
+                        SPELLED_DIGITS[it.lowercase()]
+                            .toString()
+                    }
+                )
+                out.append(' ')
+            } else {
+                run.forEach { out.append(it).append(' ') }
+            }
+            run = mutableListOf()
+        }
+        for (word in words) {
+            val clean = word.trim().lowercase()
+                .trim('.', ',', '!', ':', ';')
+            if (clean in SPELLED_DIGITS) {
+                run += clean
+            } else {
+                flushRun()
+                out.append(word)
+            }
+        }
+        flushRun()
+        return out.toString()
+    }
+
+    private val SPELLED_DIGITS = mapOf(
+        "zero" to 0, "one" to 1, "two" to 2, "three" to 3,
+        "four" to 4, "five" to 5, "six" to 6, "seven" to 7,
+        "eight" to 8, "nine" to 9,
+        "shunya" to 0, "sunya" to 0, "ek" to 1, "do" to 2,
+        "teen" to 3, "tin" to 3, "chaar" to 4, "char" to 4,
+        "paanch" to 5, "panch" to 5, "chhe" to 6, "chhah" to 6,
+        "saat" to 7, "aath" to 8, "nau" to 9, "no" to 9
+    )
+
+    /**
+     * True when [text] must never be stored or injected:
+     * secret keywords (word-boundary), labelled codes, pattern
+     * sequences, card/account/phone/Aadhaar digit runs, UPI
+     * ids, IFSC, emails, API-key/token shapes, Devanagari or
+     * spelled-out digits, or anything
      * [SafetyGate.redactSensitiveText] would redact.
      */
     fun containsSecret(text: String): Boolean {
-        val lower = " " + text.lowercase() + " "
-        if (SECRET_WORDS.any { lower.contains(it) }) return true
-        if (PIN_WORD.containsMatchIn(text)) return true
-        if (BARE_DIGITS.containsMatchIn(text)) return true
-        LONG_DIGITS.findAll(text).forEach { match ->
-            if (match.value.count { it.isDigit() } >= 9) return true
+        val normalized = normalizeDigits(text)
+        if (SECRET_PHRASE_REGEX.containsMatchIn(normalized)) {
+            return true
         }
-        if (UPI_ID.containsMatchIn(text)) return true
-        if (IFSC.containsMatchIn(text)) return true
-        if (EMAIL.containsMatchIn(text)) return true
-        if (SafetyGate.redactSensitiveText(text) != text) return true
+        if (PIN_WORD.containsMatchIn(normalized)) return true
+        if (LABELLED_CODE.containsMatchIn(normalized)) {
+            return true
+        }
+        if (PATTERN_SEQUENCE.containsMatchIn(normalized)) {
+            return true
+        }
+        if (TOKEN_SHAPES.containsMatchIn(normalized)) return true
+        if (BARE_DIGITS.containsMatchIn(normalized)) return true
+        LONG_DIGITS.findAll(normalized).forEach { match ->
+            if (match.value.count { it.isDigit() } >= 9) {
+                return true
+            }
+        }
+        if (UPI_ID.containsMatchIn(normalized)) return true
+        if (IFSC.containsMatchIn(normalized)) return true
+        if (EMAIL.containsMatchIn(normalized)) return true
+        if (SafetyGate.redactSensitiveText(normalized) !=
+            normalized
+        ) {
+            return true
+        }
         return false
     }
 
@@ -389,7 +503,9 @@ object BrainLogic {
                 score(it, query, nowMs)
             }.thenByDescending { it.updatedAt }
         )
-        .take(limit.coerceIn(1, 100))
+        // Full-store ranking is allowed so callers can
+        // paginate with an honest total (v1.5.22).
+        .take(limit.coerceIn(1, MAX_MEMORIES))
 
     /**
      * System-context block (~200-400 tokens when enough memories
@@ -402,12 +518,18 @@ object BrainLogic {
         nowMs: Long,
         maxChars: Int = CONTEXT_MAX_CHARS
     ): String {
-        if (memories.isEmpty()) return ""
+        // Injection-side filter (v1.5.22): a memory stored
+        // before the filter was strengthened must still never
+        // reach Gemini.
+        val safeMemories = memories.filter {
+            !containsSecret(it.text)
+        }
+        if (safeMemories.isEmpty()) return ""
         val header = "NOVA BRAIN — long-term memories about " +
             "the user. Use only when relevant; do not recite " +
             "them unprompted:\n"
         val builder = StringBuilder(header)
-        for (memory in rank(memories, query, nowMs, limit = 40)) {
+        for (memory in rank(safeMemories, query, nowMs, limit = 40)) {
             val line = "- [${memory.category}] ${memory.text}\n"
             if (builder.length + line.length > maxChars) {
                 if (builder.length > header.length) break

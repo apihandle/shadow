@@ -49,13 +49,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,15 +71,21 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shadow.agent.AppContainer
-import com.shadow.agent.brain.NovaBrainRepository
 import com.shadow.agent.ui.theme.LocalShadowPalette
 import com.shadow.agent.ui.theme.ShadowPalette
 import java.io.File
 import java.util.UUID
-import java.util.zip.ZipInputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -97,7 +100,7 @@ import kotlinx.coroutines.withContext
  * copied into cacheDir/chat_tmp only for the request and are
  * deleted in finally; stale copies are cleared on entry.
  */
-private data class ChatTurnUi(
+internal data class ChatTurnUi(
     val id: String = UUID.randomUUID().toString(),
     val fromUser: Boolean,
     val text: String,
@@ -108,7 +111,7 @@ private data class ChatTurnUi(
     val isError: Boolean = false
 )
 
-private data class ChatAttachment(
+internal data class ChatAttachment(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val mimeType: String?,
@@ -118,25 +121,76 @@ private data class ChatAttachment(
     val thumbnail: Bitmap?
 )
 
+/**
+ * Hoisted Chat-tab state (v1.5.22): owned by the root
+ * (MainActivity), NOT by the Chat composition, so switching
+ * tabs (or visiting Settings) no longer destroys the
+ * conversation, draft, attachments or an in-flight send.
+ * Attachments/thumbnails stay RAM/cache-only exactly as
+ * before — nothing here is persisted; process death still
+ * clears the chat and stale cache files are cleaned on the
+ * next entry. The [scope] outlives tab switches so a send
+ * started on Chat finishes while the user is on Brain/Home.
+ */
+internal class ChatTabState {
+    val turnsState = mutableStateOf<List<ChatTurnUi>>(emptyList())
+    val inputState = mutableStateOf("")
+    val attachmentsState =
+        mutableStateOf<List<ChatAttachment>>(emptyList())
+    val sendingState = mutableStateOf(false)
+    val statusState = mutableStateOf<String?>(null)
+    val savedIdsState = mutableStateOf<Set<String>>(emptySet())
+    val attachMenuOpenState = mutableStateOf(false)
+
+    /**
+     * Survives tab switches; cancelled only with the root.
+     * Lazy so constructing state never touches Dispatchers.Main
+     * (unit tests, previews).
+     */
+    private var scopeRef: CoroutineScope? = null
+    val scope: CoroutineScope
+        get() = synchronized(this) {
+            scopeRef ?: CoroutineScope(
+                SupervisorJob() + Dispatchers.Main.immediate
+            ).also { scopeRef = it }
+        }
+
+    /** Serialises attachment adds (hard 20 MB cap, v1.5.22). */
+    val addMutex = Mutex()
+
+    /** Guards [inFlightIds]/[inFlightBytes] across threads. */
+    val lock = Any()
+    val inFlightIds = mutableSetOf<String>()
+    val inFlightPaths = mutableSetOf<String>()
+    var inFlightBytes: Long = 0L
+
+    /** Stale-cache cleanup runs once per process, not per entry. */
+    val staleCleaned = AtomicBoolean(false)
+
+    fun cancel() {
+        synchronized(this) { scopeRef }?.cancel()
+    }
+}
+
 @Composable
 fun ChatScreen(
     container: AppContainer,
-    onOpenSettings: () -> Unit = {}
+    onOpenSettings: () -> Unit = {},
+    state: ChatTabState = remember { ChatTabState() }
 ) {
     val context = LocalContext.current
     val palette = LocalShadowPalette.current
-    val scope = rememberCoroutineScope()
-    var turns by remember { mutableStateOf<List<ChatTurnUi>>(emptyList()) }
-    var input by remember { mutableStateOf("") }
-    var attachments by remember {
-        mutableStateOf<List<ChatAttachment>>(emptyList())
-    }
-    var sending by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf<String?>(null) }
-    var savedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val brainRepository = remember(context) {
-        NovaBrainRepository.create(context)
-    }
+    // Holder scope, not rememberCoroutineScope: work must
+    // survive leaving the Chat tab.
+    val scope = state.scope
+    var turns by state.turnsState
+    var input by state.inputState
+    var attachments by state.attachmentsState
+    var sending by state.sendingState
+    var status by state.statusState
+    var savedIds by state.savedIdsState
+    // One shared Brain instance (same cache as Live/Brain tab).
+    val brainRepository = container.novaBrainRepository
     val listState = rememberLazyListState()
 
     LaunchedEffect(turns.size, turns.lastOrNull()?.text?.length) {
@@ -146,56 +200,91 @@ fun ChatScreen(
     }
 
     // Stale temp copies from a killed process never linger.
+    // Once per process only, and never files this state still
+    // owns — re-entering Chat must not delete live attachments
+    // (the old per-entry sweep did exactly that).
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            chatTmpDir(context).listFiles()?.forEach { it.delete() }
-        }
-    }
-    val latestAttachments = rememberUpdatedState(attachments)
-    val latestTurns = rememberUpdatedState(turns)
-    DisposableEffect(Unit) {
-        onDispose {
-            latestAttachments.value.forEach {
-                it.thumbnail?.recycle()
-                it.file.delete()
+        if (state.staleCleaned.compareAndSet(false, true)) {
+            val owned = synchronized(state.lock) {
+                (attachments.map { it.file.absolutePath } +
+                    state.inFlightPaths).toSet()
             }
-            // Sent-photo thumbnails are RAM-only and owned by
-            // their turn; recycle them when Chat leaves.
-            latestTurns.value.forEach { turn ->
-                turn.thumbnails.forEach { it.recycle() }
+            withContext(Dispatchers.IO) {
+                chatTmpDir(context).listFiles()?.forEach { file ->
+                    if (file.absolutePath !in owned) {
+                        file.delete()
+                    }
+                }
             }
         }
     }
+    // No DisposableEffect cleanup here any more: leaving the
+    // tab keeps turns/attachments alive in the hoisted state.
+    // Files are deleted when an attachment is removed or its
+    // send finishes; thumbnails live with their turn.
 
     fun addAttachments(uris: List<Uri>) {
         if (uris.isEmpty()) return
         scope.launch {
-            var total = attachments.sumOf { it.sizeBytes }
-            val added = mutableListOf<ChatAttachment>()
-            for (uri in uris) {
-                val result = withContext(Dispatchers.IO) {
-                    copyToChatCache(context, uri)
-                }
-                when (result) {
-                    is CopyResult.Ok -> {
-                        val sizeError = ChatLogic.sizeError(
-                            result.attachment.sizeBytes, total
+            // Serialised (v1.5.22): concurrent adds used to each
+            // snapshot the same total and together blow past
+            // the 20 MB cap, and the later commit resurrected
+            // files the user had removed. One batch at a time,
+            // totals read inside the lock, copy itself capped
+            // at the remaining budget.
+            state.addMutex.withLock {
+                for (uri in uris) {
+                    val remaining = synchronized(state.lock) {
+                        ChatLogic.remainingAttachmentBytes(
+                            existingTotalBytes =
+                                attachments.sumOf { it.sizeBytes },
+                            inFlightBytes = state.inFlightBytes
                         )
-                        if (sizeError != null) {
-                            result.attachment.file.delete()
-                            result.attachment.thumbnail?.recycle()
-                            status = sizeError
-                        } else {
-                            total += result.attachment.sizeBytes
-                            added += result.attachment
-                        }
                     }
-                    is CopyResult.Failed -> status = result.message
+                    if (remaining <= 0L) {
+                        status = "Saari files milakar 20 MB se " +
+                            "zyada ho gayi."
+                        break
+                    }
+                    val result = withContext(Dispatchers.IO) {
+                        copyToChatCache(
+                            context, uri,
+                            maxBytes = minOf(
+                                ChatLogic.MAX_ATTACHMENT_BYTES,
+                                remaining
+                            )
+                        )
+                    }
+                    when (result) {
+                        is CopyResult.Ok -> {
+                            val fits = synchronized(state.lock) {
+                                ChatLogic.fitsAttachmentBudget(
+                                    sizeBytes =
+                                        result.attachment.sizeBytes,
+                                    existingTotalBytes =
+                                        attachments.sumOf {
+                                            it.sizeBytes
+                                        },
+                                    inFlightBytes =
+                                        state.inFlightBytes
+                                )
+                            }
+                            if (!fits) {
+                                result.attachment.file.delete()
+                                result.attachment.thumbnail
+                                    ?.recycle()
+                                status = "Saari files milakar " +
+                                    "20 MB se zyada ho gayi."
+                            } else {
+                                attachments =
+                                    attachments + result.attachment
+                                status = null
+                            }
+                        }
+                        is CopyResult.Failed ->
+                            status = result.message
+                    }
                 }
-            }
-            if (added.isNotEmpty()) {
-                attachments = attachments + added
-                status = null
             }
         }
     }
@@ -221,7 +310,21 @@ fun ChatScreen(
             onOpenSettings()
             return
         }
-        val sentAttachments = attachments
+        // Claim the attachments atomically (v1.5.22): they
+        // leave the editable list NOW, so the chip X can no
+        // longer delete/recycle a file mid-send (which broke
+        // the request and the sent thumbnail). Their bytes
+        // still count against the 20 MB budget while in flight.
+        val sentAttachments = synchronized(state.lock) {
+            val claimed = attachments
+            attachments = emptyList()
+            state.inFlightIds.addAll(claimed.map { it.id })
+            state.inFlightPaths.addAll(
+                claimed.map { it.file.absolutePath }
+            )
+            state.inFlightBytes += claimed.sumOf { it.sizeBytes }
+            claimed
+        }
         val history = turns.filter { !it.isError }.map {
             ChatLogic.Turn(
                 it.fromUser,
@@ -310,16 +413,23 @@ fun ChatScreen(
                 }
             } finally {
                 // Temp cache cleanup after the request, always.
+                // Photo thumbnails belong to the sent turn
+                // (RAM chip) and are not recycled here.
                 withContext(Dispatchers.IO) {
                     sentAttachments.forEach { it.file.delete() }
                 }
-                // Photo thumbnails now belong to the sent
-                // turn (RAM chip); do not recycle them here.
-                // DisposableEffect recycles them on exit.
-                attachments = attachments.filterNot {
-                    attachment -> sentAttachments.any {
-                        it.id == attachment.id
-                    }
+                synchronized(state.lock) {
+                    state.inFlightIds.removeAll(
+                        sentAttachments.map { it.id }.toSet()
+                    )
+                    state.inFlightPaths.removeAll(
+                        sentAttachments
+                            .map { it.file.absolutePath }.toSet()
+                    )
+                    state.inFlightBytes = (
+                        state.inFlightBytes -
+                            sentAttachments.sumOf { it.sizeBytes }
+                        ).coerceAtLeast(0L)
                 }
                 sending = false
             }
@@ -419,10 +529,22 @@ fun ChatScreen(
                         palette = palette,
                         attachment = attachment,
                         onRemove = {
-                            attachment.file.delete()
-                            attachment.thumbnail?.recycle()
-                            attachments = attachments.filterNot {
-                                it.id == attachment.id
+                            val removed = synchronized(state.lock) {
+                                if (attachment.id in
+                                    state.inFlightIds
+                                ) {
+                                    false
+                                } else {
+                                    attachments =
+                                        attachments.filterNot {
+                                            it.id == attachment.id
+                                        }
+                                    true
+                                }
+                            }
+                            if (removed) {
+                                attachment.file.delete()
+                                attachment.thumbnail?.recycle()
                             }
                         }
                     )
@@ -438,9 +560,7 @@ fun ChatScreen(
         ) {
             // Single "+" attach button + menu (v1.5.21):
             // Photo/Gallery, PDF/Document, Audio. No mic icon.
-            var attachMenuOpen by remember {
-                mutableStateOf(false)
-            }
+            var attachMenuOpen by state.attachMenuOpenState
             Box {
                 ChatIconButton(
                     palette, Icons.Filled.Add, "Attach"
@@ -956,7 +1076,11 @@ private sealed interface CopyResult {
  * classifies it, and decodes a small image thumbnail.
  * Unsupported/oversized files are deleted immediately.
  */
-private fun copyToChatCache(context: Context, uri: Uri): CopyResult {
+private suspend fun copyToChatCache(
+    context: Context,
+    uri: Uri,
+    maxBytes: Long = ChatLogic.MAX_ATTACHMENT_BYTES
+): CopyResult {
     val resolver = context.contentResolver
     val mime = resolver.getType(uri)
     var name = "attachment"
@@ -993,9 +1117,13 @@ private fun copyToChatCache(context: Context, uri: Uri): CopyResult {
                 "DOCX ya audio bhejo."
         )
     }
-    if (declaredSize > ChatLogic.MAX_ATTACHMENT_BYTES) {
+    if (declaredSize > maxBytes) {
         return CopyResult.Failed(
-            "\"$name\" 12 MB se badi hai — chhoti file bhejo."
+            if (maxBytes >= ChatLogic.MAX_ATTACHMENT_BYTES) {
+                "\"$name\" 12 MB se badi hai — chhoti file bhejo."
+            } else {
+                "Saari files milakar 20 MB se zyada ho gayi."
+            }
         )
     }
     val ext = name.substringAfterLast('.', "")
@@ -1014,21 +1142,33 @@ private fun copyToChatCache(context: Context, uri: Uri): CopyResult {
             file.outputStream().use { out ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
+                    // Cancelled add (root gone) must not leave
+                    // a copied file behind to resurrect later.
+                    currentCoroutineContext().ensureActive()
                     val read = stream.read(buffer)
                     if (read < 0) break
                     total += read
-                    if (total > ChatLogic.MAX_ATTACHMENT_BYTES) {
+                    if (total > maxBytes) {
                         break
                     }
                     out.write(buffer, 0, read)
                 }
             }
         }
-        if (total > ChatLogic.MAX_ATTACHMENT_BYTES) {
+        if (total > maxBytes) {
             file.delete()
             return CopyResult.Failed(
-                "\"$name\" 12 MB se badi hai — chhoti file bhejo."
+                if (maxBytes >= ChatLogic.MAX_ATTACHMENT_BYTES) {
+                    "\"$name\" 12 MB se badi hai — " +
+                        "chhoti file bhejo."
+                } else {
+                    "Saari files milakar 20 MB se zyada ho gayi."
+                }
             )
+        }
+        if (total <= 0L) {
+            file.delete()
+            return CopyResult.Failed("File khaali hai.")
         }
         val thumbnail = if (
             kind == ChatLogic.AttachmentKind.IMAGE
@@ -1047,6 +1187,9 @@ private fun copyToChatCache(context: Context, uri: Uri): CopyResult {
                 thumbnail = thumbnail
             )
         )
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        file.delete()
+        throw e
     } catch (t: Throwable) {
         file.delete()
         CopyResult.Failed(
@@ -1061,11 +1204,17 @@ private fun decodeThumbnail(file: File): Bitmap? = runCatching {
         inJustDecodeBounds = true
     }
     BitmapFactory.decodeFile(file.absolutePath, bounds)
+    // Unknown bounds (corrupt header) must not fall through
+    // to a full-size decode of a 12 MB image (OOM).
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        return@runCatching null
+    }
     var sample = 1
     while (bounds.outWidth / sample > 160 ||
         bounds.outHeight / sample > 160
     ) {
         sample *= 2
+        if (sample > 1024) return@runCatching null
     }
     BitmapFactory.decodeFile(
         file.absolutePath,
@@ -1093,20 +1242,23 @@ private fun buildParts(
             }
             ChatLogic.AttachmentKind.TEXT,
             ChatLogic.AttachmentKind.CSV -> {
-                val content = attachment.file
-                    .readText(Charsets.UTF_8)
+                // Bounded read: only the chars that can be
+                // sent are ever loaded (4 bytes/char worst).
+                val content = attachment.file.inputStream()
+                    .use { stream ->
+                        stream.readNBytesCompat(
+                            ChatLogic.MAX_TEXT_CHARS * 4
+                        ).toString(Charsets.UTF_8)
+                    }
                 parts += ChatLogic.Part.Text(
                     "[File: ${attachment.name}]\n" +
                         ChatLogic.capText(content)
                 )
             }
             ChatLogic.AttachmentKind.DOCX -> {
-                val content = extractDocxText(attachment.file)
                 parts += ChatLogic.Part.Text(
                     "[Document: ${attachment.name}]\n" +
-                        content.ifBlank {
-                            "(document me text nahi mila)"
-                        }
+                        extractDocxText(attachment.file)
                 )
             }
             ChatLogic.AttachmentKind.UNSUPPORTED -> Unit
@@ -1120,17 +1272,41 @@ private fun buildParts(
     return parts
 }
 
-private fun extractDocxText(file: File): String = runCatching {
-    ZipInputStream(file.inputStream()).use { zip ->
-        var entry = zip.nextEntry
-        while (entry != null) {
-            if (entry.name == "word/document.xml") {
-                val xml = zip.readBytes()
-                    .toString(Charsets.UTF_8)
-                return@use ChatLogic.docxXmlToText(xml)
-            }
-            entry = zip.nextEntry
+/**
+ * DOCX text via the bounded extractor (v1.5.22): entry-count
+ * and decompression caps in [ChatLogic.readDocxDocumentXml]
+ * refuse zip bombs whole instead of OOM-ing on readBytes().
+ * Runs on Dispatchers.IO (buildParts caller).
+ */
+private fun extractDocxText(file: File): String =
+    when (val result = runCatching {
+        file.inputStream().use { stream ->
+            ChatLogic.readDocxDocumentXml(stream)
         }
-        ""
+    }.getOrNull()) {
+        is ChatLogic.DocxXmlResult.Ok ->
+            ChatLogic.docxXmlToText(result.xml)
+                .ifBlank { "(document me text nahi mila)" }
+        ChatLogic.DocxXmlResult.TooLarge ->
+            "(document bahut bada/compressed hai — " +
+                "text nahi nikala gaya)"
+        else -> "(document me text nahi mila)"
     }
-}.getOrDefault("")
+
+/** readNBytes without the API 33+ requirement (minSdk 26). */
+private fun java.io.InputStream.readNBytesCompat(
+    maxBytes: Int
+): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(32 * 1024)
+    var remaining = maxBytes
+    while (remaining > 0) {
+        val read = read(
+            buffer, 0, minOf(buffer.size, remaining)
+        )
+        if (read < 0) break
+        out.write(buffer, 0, read)
+        remaining -= read
+    }
+    return out.toByteArray()
+}

@@ -27,6 +27,20 @@ import kotlinx.coroutines.withContext
  * wins), and store text only as Keystore AES-GCM ciphertext.
  * upsert returns the row id, or -1 when refused (secret text,
  * encryption unavailable, or the store is full of pinned rows).
+ *
+ * v1.5.22 coherence/perf fixes:
+ * - [create] returns ONE process-wide instance. Before, every
+ *   screen built its own repository with its own mutex/cache,
+ *   so a memory deleted on the Brain tab stayed in the Live
+ *   client's cache and kept being injected into context.
+ * - The decrypted cache (plus a token inverted index) is
+ *   loaded once and maintained incrementally on every write;
+ *   search/history/context no longer decrypt all rows (up to
+ *   2000) on every keystroke. Delete removes the row from the
+ *   cache/index immediately, before returning.
+ * - Search is honest: a non-blank query returns only matching
+ *   memories, and [searchPage]/[historyPage] report the total
+ *   so the UI can paginate instead of silently capping at 20.
  */
 class NovaBrainRepository(
     private val dao: BrainMemoryDao,
@@ -40,27 +54,110 @@ class NovaBrainRepository(
     @Volatile
     private var cache: List<BrainMemory> = emptyList()
 
+    /**
+     * Token -> memory ids, maintained with [cache] under
+     * [writeMutex] and swapped as one snapshot, so a query
+     * only ever ranks its candidates.
+     */
+    @Volatile
+    private var tokenIndex: Map<String, Set<Long>> = emptyMap()
+
     @Volatile
     private var cacheLoaded: Boolean = false
 
+    /** One page of results plus the honest total. */
+    data class Page(
+        val items: List<BrainMemory>,
+        val total: Int,
+        val offset: Int,
+        val limit: Int
+    ) {
+        val hasMore: Boolean get() = offset + items.size < total
+    }
+
     // ---- Exact API --------------------------------------------------
 
-    /** Relevance-ranked memories for [query] (blank = pinned/recent). */
-    suspend fun search(query: String): List<BrainMemory> =
-        BrainLogic.rank(loadAll(), query, clock())
+    /**
+     * Relevance-ranked memories for [query] (blank = pinned/
+     * recent). Compatibility wrapper capped at [limit]; use
+     * [searchPage] when the total matters (the Brain tab does).
+     */
+    suspend fun search(
+        query: String,
+        limit: Int = DEFAULT_SEARCH_LIMIT
+    ): List<BrainMemory> = searchPage(query, limit, offset = 0).items
+
+    /** Paginated [search] with the full match count. */
+    suspend fun searchPage(
+        query: String,
+        limit: Int = DEFAULT_SEARCH_LIMIT,
+        offset: Int = 0
+    ): Page {
+        val all = loadAll()
+        val candidates = candidatesFor(all, query)
+        val ranked = BrainLogic.rank(
+            candidates, query, clock(),
+            limit = BrainLogic.MAX_MEMORIES
+        )
+        return pageOf(ranked, limit, offset)
+    }
 
     /**
-     * Chronological history (newest first) matching [query] tokens;
-     * blank query returns everything, newest first.
+     * Chronological history (newest first) matching [query]
+     * tokens; blank query returns everything, newest first.
+     * Compatibility wrapper; see [historyPage] for totals.
      */
-    suspend fun history(query: String): List<BrainMemory> {
-        val all = loadAll().sortedByDescending { it.updatedAt }
+    suspend fun history(query: String): List<BrainMemory> =
+        historyPage(query, limit = BrainLogic.MAX_MEMORIES, offset = 0)
+            .items
+
+    /** Paginated [history] with the full match count. */
+    suspend fun historyPage(
+        query: String,
+        limit: Int = DEFAULT_SEARCH_LIMIT,
+        offset: Int = 0
+    ): Page {
+        val all = loadAll()
+        val matched = candidatesFor(all, query)
+            .sortedByDescending { it.updatedAt }
+        return pageOf(matched, limit, offset)
+    }
+
+    private fun pageOf(
+        sorted: List<BrainMemory>,
+        limit: Int,
+        offset: Int
+    ): Page {
+        val safeLimit = limit.coerceIn(1, BrainLogic.MAX_MEMORIES)
+        val safeOffset = offset.coerceIn(0, sorted.size)
+        return Page(
+            items = sorted.drop(safeOffset).take(safeLimit),
+            total = sorted.size,
+            offset = safeOffset,
+            limit = safeLimit
+        )
+    }
+
+    /**
+     * Memories matching [query]: everything for a blank query,
+     * otherwise only token/category matches via the inverted
+     * index (no full decrypt, no tokenising every row).
+     */
+    private fun candidatesFor(
+        all: List<BrainMemory>,
+        query: String
+    ): List<BrainMemory> {
         val queryTokens = BrainLogic.tokens(query)
         if (queryTokens.isEmpty()) return all
+        val index = tokenIndex
+        val ids = HashSet<Long>()
+        for (token in queryTokens) {
+            index[token]?.let { ids.addAll(it) }
+        }
+        val trimmed = query.trim()
         return all.filter { memory ->
-            (BrainLogic.tokens(memory.text) intersect queryTokens)
-                .isNotEmpty() ||
-                memory.category.equals(query.trim(), ignoreCase = true)
+            memory.id in ids ||
+                memory.category.equals(trimmed, ignoreCase = true)
         }
     }
 
@@ -82,7 +179,10 @@ class NovaBrainRepository(
         withContext(Dispatchers.IO) {
             writeMutex.withLock {
                 val removed = dao.deleteById(id) > 0
-                if (removed) refreshCacheLocked()
+                // Cache/index drop the row immediately: a
+                // deleted memory can never be injected via
+                // contextBlock after this returns.
+                if (removed) cacheRemoveLocked(id)
                 removed
             }
         }
@@ -92,12 +192,15 @@ class NovaBrainRepository(
             writeMutex.withLock {
                 val entity = dao.all().firstOrNull { it.id == id }
                     ?: return@withLock false
+                val now = clock()
                 dao.update(
-                    entity.copy(
-                        pinned = pinned, updatedAt = clock()
-                    )
+                    entity.copy(pinned = pinned, updatedAt = now)
                 )
-                refreshCacheLocked()
+                cache.firstOrNull { it.id == id }?.let { memory ->
+                    cacheUpsertLocked(
+                        memory.copy(pinned = pinned, updatedAt = now)
+                    )
+                }
                 true
             }
         }
@@ -134,6 +237,7 @@ class NovaBrainRepository(
             writeMutex.withLock {
                 dao.deleteAll()
                 cache = emptyList()
+                tokenIndex = emptyMap()
                 cacheLoaded = true
             }
         }
@@ -214,31 +318,39 @@ class NovaBrainRepository(
                 )
             }
             val now = clock()
-            val resultId: Long
+            val result: BrainMemory
             if (target != null) {
                 val entity = dao.all()
                     .firstOrNull { it.id == target.id }
                     ?: return@withLock -1L
+                // Explicit id update honours the toggle;
+                // dedupe update never unpins silently.
+                val newPinned = if (id > 0L) {
+                    pinned
+                } else {
+                    pinned || target.pinned
+                }
+                val newConfidence = maxOf(
+                    target.confidence,
+                    confidence.coerceIn(0f, 1f)
+                )
                 dao.update(
                     entity.copy(
                         category = cleanCategory,
                         textCipher = sealed.cipherBase64,
                         textIv = sealed.ivBase64,
-                        // Explicit id update honours the toggle;
-                        // dedupe update never unpins silently.
-                        pinned = if (id > 0L) {
-                            pinned
-                        } else {
-                            pinned || target.pinned
-                        },
-                        confidence = maxOf(
-                            target.confidence,
-                            confidence.coerceIn(0f, 1f)
-                        ),
+                        pinned = newPinned,
+                        confidence = newConfidence,
                         updatedAt = now
                     )
                 )
-                resultId = target.id
+                result = target.copy(
+                    category = cleanCategory,
+                    text = cleanText,
+                    pinned = newPinned,
+                    confidence = newConfidence,
+                    updatedAt = now
+                )
             } else {
                 if (existing.size >= BrainLogic.MAX_MEMORIES) {
                     // Evict oldest non-pinned; all-pinned refuses.
@@ -249,8 +361,9 @@ class NovaBrainRepository(
                                 .thenBy { it.updatedAt }
                         ) ?: return@withLock -1L
                     dao.deleteById(evict.id)
+                    cacheRemoveLocked(evict.id)
                 }
-                resultId = dao.insert(
+                val newId = dao.insert(
                     BrainMemoryEntity(
                         category = cleanCategory,
                         textCipher = sealed.cipherBase64,
@@ -261,17 +374,39 @@ class NovaBrainRepository(
                         updatedAt = now
                     )
                 )
+                result = BrainMemory(
+                    id = newId,
+                    category = cleanCategory,
+                    text = cleanText,
+                    pinned = pinned,
+                    confidence = confidence.coerceIn(0f, 1f),
+                    updatedAt = now
+                )
             }
-            refreshCacheLocked()
-            resultId
+            // Incremental cache/index update: no full re-decrypt
+            // after a write, and readers see the new text at once.
+            cacheUpsertLocked(result)
+            result.id
         }
     }
 
+    /**
+     * Cached load: decrypts from Room only on the first load
+     * after process start. Every later call (each search
+     * keystroke included) is served from the maintained cache.
+     */
     private suspend fun loadAll(): List<BrainMemory> =
-        withContext(Dispatchers.IO) { loadAllLocked() }
+        withContext(Dispatchers.IO) {
+            if (cacheLoaded) {
+                cache
+            } else {
+                writeMutex.withLock { loadAllLocked() }
+            }
+        }
 
-    /** Caller holds [writeMutex] or accepts a racy snapshot. */
+    /** Caller holds [writeMutex]. */
     private suspend fun loadAllLocked(): List<BrainMemory> {
+        if (cacheLoaded) return cache
         val memories = dao.all().mapNotNull { entity ->
             val text = cipher.decrypt(
                 VaultCrypto.Sealed(entity.textIv, entity.textCipher)
@@ -286,21 +421,86 @@ class NovaBrainRepository(
             )
         }
         cache = memories
+        tokenIndex = buildIndex(memories)
         cacheLoaded = true
         return memories
     }
 
-    private suspend fun refreshCacheLocked() {
-        loadAllLocked()
+    private fun buildIndex(
+        memories: List<BrainMemory>
+    ): Map<String, Set<Long>> {
+        val index = HashMap<String, MutableSet<Long>>()
+        for (memory in memories) {
+            for (token in BrainLogic.tokens(memory.text)) {
+                index.getOrPut(token) { HashSet() }.add(memory.id)
+            }
+        }
+        return index
+    }
+
+    /** Caller holds [writeMutex]. */
+    private fun cacheUpsertLocked(memory: BrainMemory) {
+        if (!cacheLoaded) return
+        val old = cache.firstOrNull { it.id == memory.id }
+        cache = if (old == null) {
+            cache + memory
+        } else {
+            cache.map { if (it.id == memory.id) memory else it }
+        }
+        if (old?.text != memory.text) {
+            val index = HashMap<String, MutableSet<Long>>()
+            tokenIndex.forEach { (token, ids) ->
+                index[token] = HashSet(ids)
+            }
+            if (old != null) {
+                for (token in BrainLogic.tokens(old.text)) {
+                    index[token]?.remove(memory.id)
+                }
+            }
+            for (token in BrainLogic.tokens(memory.text)) {
+                index.getOrPut(token) { HashSet() }.add(memory.id)
+            }
+            tokenIndex = index
+        }
+    }
+
+    /** Caller holds [writeMutex]. */
+    private fun cacheRemoveLocked(id: Long) {
+        val old = cache.firstOrNull { it.id == id } ?: return
+        cache = cache.filterNot { it.id == id }
+        val index = HashMap<String, MutableSet<Long>>()
+        tokenIndex.forEach { (token, ids) ->
+            index[token] = HashSet(ids)
+        }
+        for (token in BrainLogic.tokens(old.text)) {
+            index[token]?.remove(id)
+        }
+        tokenIndex = index
     }
 
     companion object {
+        const val DEFAULT_SEARCH_LIMIT = 20
+
+        @Volatile
+        private var sharedInstance: NovaBrainRepository? = null
+
+        /**
+         * The ONE shared repository (v1.5.22): every screen and
+         * the Live client get the same instance, mutex and
+         * cache, so writes/deletes are visible everywhere at
+         * once. Bound to the application context only.
+         */
         fun create(context: Context): NovaBrainRepository =
-            NovaBrainRepository(
-                dao = NovaBrainDatabase.get(context)
-                    .brainMemoryDao(),
-                cipher = KeystoreBrainCipher(context)
-            )
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: NovaBrainRepository(
+                    dao = NovaBrainDatabase
+                        .get(context.applicationContext)
+                        .brainMemoryDao(),
+                    cipher = KeystoreBrainCipher(
+                        context.applicationContext
+                    )
+                ).also { sharedInstance = it }
+            }
     }
 }
 

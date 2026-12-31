@@ -13,8 +13,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
  * Streaming Gemini text/multimodal client for the Chat tab
  * (v1.5.19): POST streamGenerateContent?alt=sse with the user's
  * own API key in the x-goog-api-key header (never in the URL,
- * never logged). Deltas are delivered via [onDelta] on the IO
- * dispatcher; the caller hops to Main for UI state.
+ * never logged). The Base64 request body is built on
+ * Dispatchers.Default, the call runs on IO; deltas are
+ * delivered via [onDelta] on IO and the caller hops to Main.
  */
 object GeminiChatClient {
 
@@ -44,18 +45,28 @@ object GeminiChatClient {
                 "Pehle Settings me Gemini API key add karo."
             )
         }
-        val body = ChatLogic.buildRequestJson(
-            history, parts, chatModel, generationConfig
-        )
-        val request = Request.Builder()
-            .url(
-                "https://generativelanguage.googleapis.com/v1beta/" +
-                    "models/$chatModel" +
-                    ":streamGenerateContent?alt=sse"
+        // Base64 + JSON body building is CPU-heavy (a 20 MB
+        // attachment set becomes a ~27 MB string): it must
+        // never run on the caller's Main thread (ANR). Build
+        // on Default, execute on IO.
+        val request = withContext(Dispatchers.Default) {
+            val body = ChatLogic.buildRequestJson(
+                history, parts, chatModel, generationConfig
             )
-            .header("x-goog-api-key", key)
-            .post(body.toRequestBody("application/json".toMediaType()))
-            .build()
+            Request.Builder()
+                .url(
+                    "https://generativelanguage.googleapis.com" +
+                        "/v1beta/models/$chatModel" +
+                        ":streamGenerateContent?alt=sse"
+                )
+                .header("x-goog-api-key", key)
+                .post(
+                    body.toRequestBody(
+                        "application/json".toMediaType()
+                    )
+                )
+                .build()
+        }
         return withContext(Dispatchers.IO) {
             try {
                 client.newCall(request).execute().use { response ->

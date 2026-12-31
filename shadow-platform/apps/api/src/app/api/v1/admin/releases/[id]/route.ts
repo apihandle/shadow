@@ -31,7 +31,9 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
   if (!parsed.success) return apiError(req, "VALIDATION_ERROR", parsed.error.issues[0].message);
   const before = await db.appRelease.findUnique({ where: { id } });
   if (!before) return apiError(req, "NOT_FOUND", "release not found");
-  const critical = parsed.data.isKillSwitched === true || parsed.data.isForceUpdate === true;
+  const critical = parsed.data.isKillSwitched === true || parsed.data.isForceUpdate === true
+    || ((parsed.data.publishNow === true || parsed.data.scheduledPublishAt)
+      && (before.isForceUpdate || before.isKillSwitched));
   if (critical && auth.admin.role !== "SUPER_ADMIN") {
     return apiError(req, "TWO_PERSON_REQUIRED",
       "kill-switch / force-update needs SUPER_ADMIN or an approved change request");
@@ -53,7 +55,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
   // ISR revalidate webhook for the public web frontend (Phase 10).
   const secret = process.env.WEB_REVALIDATE_SECRET;
   if (secret && publishNow) {
-    await fetch("https://shadowx.vercel.app/api/revalidate", {
+    await fetch("https://shadowx-seven.vercel.app/api/revalidate", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-revalidate-secret": secret },
       body: JSON.stringify({ path: "/download" }),

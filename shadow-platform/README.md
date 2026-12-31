@@ -1,7 +1,7 @@
 # Shadow Platform (Phase 9 — Backend Control Plane)
 
 pnpm Turborepo monorepo for the Shadow ecosystem, adapted for
-**Vercel + Supabase** (production domain https://shadowx.vercel.app).
+**Vercel + Supabase** (web https://shadowx-seven.vercel.app, API https://shadowx-api-bice.vercel.app).
 The Android app stays at the repository root, untouched.
 
 ```
@@ -49,5 +49,5 @@ pnpm build && pnpm test
 ```
 
 Deploy: Vercel project root = `shadow-platform/apps/api`, domain
-`shadowx.vercel.app`, env vars from `.env.example`, `CRON_SECRET` set so
+`shadowx-api-bice.vercel.app`, env vars from `.env.example`, `CRON_SECRET` set so
 Vercel Cron can call the cron routes.

@@ -55,10 +55,42 @@ class KeystoreVault(context: Context) {
         )?.takeIf { it.isNotBlank() }
     }
 
+    /** True when the AndroidKeyStore vault can encrypt now. */
+    fun isAvailable(): Boolean =
+        runCatching { vaultKey() }.isSuccess
+
+    /**
+     * Synchronous encrypted save (v1.5.22): encrypts and
+     * commits the ciphertext cache before returning, so the
+     * caller can honestly report success/failure. DataStore
+     * copy follows async. False = nothing was stored; the
+     * caller must surface an error, never fall back to
+     * plaintext.
+     */
+    fun storeApiKeySync(apiKey: String): Boolean =
+        runCatching {
+            val sealed = VaultCrypto.encrypt(vaultKey(), apiKey)
+            val committed = cache.edit()
+                .putString(KEY_IV, sealed.ivBase64)
+                .putString(KEY_CIPHER, sealed.cipherBase64)
+                .commit()
+            if (committed) {
+                scope.launch {
+                    runCatching {
+                        appContext.vaultDataStore.edit { prefs ->
+                            prefs[DS_IV] = sealed.ivBase64
+                            prefs[DS_CIPHER] = sealed.cipherBase64
+                        }
+                    }
+                }
+            }
+            committed
+        }.getOrDefault(false)
+
     /**
      * Encrypts and persists [apiKey] to DataStore (canonical) and
-     * the sync cache. Async and best-effort: failures are swallowed
-     * because ApiKeyStore dual-writes the legacy store synchronously.
+     * the sync cache. Async migration copy only; user saves go
+     * through [storeApiKeySync] so failure is never silent.
      */
     fun storeApiKeyAsync(apiKey: String) {
         scope.launch {

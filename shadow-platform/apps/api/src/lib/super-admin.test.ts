@@ -148,9 +148,9 @@ describe("csv + env readiness + remote config", () => {
 
 describe("guards", () => {
   it("origin check: no origin passes, listed passes, others blocked", () => {
-    const allowed = ["https://shadowx.vercel.app"];
+    const allowed = ["https://shadowx-seven.vercel.app"];
     expect(originAllowed(null, allowed)).toBe(true);
-    expect(originAllowed("https://shadowx.vercel.app", allowed)).toBe(true);
+    expect(originAllowed("https://shadowx-seven.vercel.app", allowed)).toBe(true);
     expect(originAllowed("https://evil.example", allowed)).toBe(false);
   });
   it("sliding window limiter blocks then recovers", () => {

@@ -144,6 +144,11 @@ model AdminUser {
   passwordHash        String
   role                AdminRole   @default(VIEWER)
   totpSecretEncrypted String?
+  // Pending enrollment secret: promoted only on confirm, so starting
+  // re-enrollment never disables the working TOTP (v1.5.22).
+  totpPendingSecretEncrypted String?
+  // Last accepted TOTP step (replay protection: step must increase).
+  totpLastUsedStep    Int?
   isTotpEnabled       Boolean     @default(false)
   isActive            Boolean     @default(true)
   lastLoginAt         DateTime?
@@ -373,6 +378,7 @@ model TelemetryEvent {
 
   @@index([eventType, createdAt])
   @@index([appVersionCode, createdAt])
+  @@index([createdAt])
   @@map("telemetry_events")
 }
 
@@ -403,6 +409,8 @@ model SupportTicket {
   updatedAt       DateTime       @updatedAt
 
   @@index([status, createdAt])
+  @@index([email, createdAt])
+  @@index([createdAt])
   @@map("support_tickets")
 }
 

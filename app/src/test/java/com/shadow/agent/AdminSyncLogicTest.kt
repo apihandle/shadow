@@ -335,4 +335,137 @@ class AdminSyncLogicTest {
         }
         assertEquals(0, SafetyGate.remoteRuleCount)
     }
+
+    @Test
+    fun `revoked and unknown-status keys never verify`() {
+        val keyPair = KeyPairGenerator.getInstance("Ed25519")
+            .generateKeyPair()
+        val rawPublic = keyPair.public.encoded.copyOfRange(
+            keyPair.public.encoded.size - 32,
+            keyPair.public.encoded.size
+        )
+        val body = """{"flags":[]}"""
+        val timestamp = "1767000000"
+        val signature = Signature.getInstance("Ed25519").run {
+            initSign(keyPair.private)
+            update("$timestamp.$body".toByteArray(Charsets.UTF_8))
+            Base64.getEncoder().encodeToString(sign())
+        }
+        for (status in listOf("REVOKED", "UNKNOWN", "")) {
+            val keys = listOf(
+                SigningKeyInfo(
+                    "shadow-test",
+                    Base64.getEncoder().encodeToString(rawPublic),
+                    status
+                )
+            )
+            assertEquals(
+                SignatureVerdict.REVOKED_KEY,
+                AdminSyncLogic.verifySigned(
+                    body, "shadow-test", timestamp, signature,
+                    keys, timestamp.toLong()
+                )
+            )
+        }
+        // Fresh payload replay window is one hour, cache cap 7 days.
+        val active = listOf(
+            SigningKeyInfo(
+                "shadow-test",
+                Base64.getEncoder().encodeToString(rawPublic),
+                "ACTIVE"
+            )
+        )
+        assertEquals(
+            SignatureVerdict.STALE_TIMESTAMP,
+            AdminSyncLogic.verifySigned(
+                body, "shadow-test", timestamp, signature, active,
+                timestamp.toLong() +
+                    AdminSyncLogic.MAX_TIMESTAMP_SKEW_SECONDS + 1
+            )
+        )
+        assertEquals(
+            SignatureVerdict.OK,
+            AdminSyncLogic.verifyCached(
+                body, "shadow-test", timestamp, signature, active,
+                timestamp.toLong() + 2 * 24 * 3600
+            )
+        )
+        assertEquals(
+            SignatureVerdict.STALE_TIMESTAMP,
+            AdminSyncLogic.verifyCached(
+                body, "shadow-test", timestamp, signature, active,
+                timestamp.toLong() +
+                    AdminSyncLogic.MAX_CACHE_AGE_SECONDS + 1
+            )
+        )
+    }
+
+    @Test
+    fun `key list trusted only when signed by pinned root`() {
+        val rootPair = KeyPairGenerator.getInstance("Ed25519")
+            .generateKeyPair()
+        val rootRaw = rootPair.public.encoded.copyOfRange(
+            rootPair.public.encoded.size - 32,
+            rootPair.public.encoded.size
+        )
+        val rootB64 = Base64.getEncoder().encodeToString(rootRaw)
+        val successorB64 = Base64.getEncoder()
+            .encodeToString(ByteArray(32) { 7 })
+        val revokedB64 = Base64.getEncoder()
+            .encodeToString(ByteArray(32) { 9 })
+        val body = """{"keys":[
+            {"kid":"root-1","publicKeyBase64":"$rootB64",
+             "status":"ROTATING","algorithm":"Ed25519"},
+            {"kid":"next-1","publicKeyBase64":"$successorB64",
+             "status":"ACTIVE","algorithm":"Ed25519"},
+            {"kid":"old-1","publicKeyBase64":"$revokedB64",
+             "status":"REVOKED","algorithm":"Ed25519"}]}"""
+        val timestamp = "1767000000"
+        fun sign(pair: java.security.KeyPair): String =
+            Signature.getInstance("Ed25519").run {
+                initSign(pair.private)
+                update("$timestamp.$body".toByteArray(Charsets.UTF_8))
+                Base64.getEncoder().encodeToString(sign())
+            }
+        val trusted = AdminSyncLogic.trustedKeysFromSignedList(
+            body, "root-1", timestamp, sign(rootPair),
+            timestamp.toLong(),
+            pinnedKid = "root-1", pinnedPublicKeyBase64 = rootB64
+        )!!
+        // Revoked key dropped; root + successor trusted.
+        assertEquals(listOf("root-1", "next-1"), trusted.map { it.kid })
+        // Signed by a non-root key: untrusted even if list looks fine.
+        val attacker = KeyPairGenerator.getInstance("Ed25519")
+            .generateKeyPair()
+        assertNull(
+            AdminSyncLogic.trustedKeysFromSignedList(
+                body, "root-1", timestamp, sign(attacker),
+                timestamp.toLong(),
+                pinnedKid = "root-1", pinnedPublicKeyBase64 = rootB64
+            )
+        )
+        // Unsigned / wrong kid / stale: untrusted.
+        assertNull(
+            AdminSyncLogic.trustedKeysFromSignedList(
+                body, "root-1", timestamp, null,
+                timestamp.toLong(),
+                pinnedKid = "root-1", pinnedPublicKeyBase64 = rootB64
+            )
+        )
+        assertNull(
+            AdminSyncLogic.trustedKeysFromSignedList(
+                body, "next-1", timestamp, sign(rootPair),
+                timestamp.toLong(),
+                pinnedKid = "root-1", pinnedPublicKeyBase64 = rootB64
+            )
+        )
+        assertNull(
+            AdminSyncLogic.trustedKeysFromSignedList(
+                body, "root-1", timestamp, sign(rootPair),
+                timestamp.toLong() +
+                    AdminSyncLogic.MAX_TIMESTAMP_SKEW_SECONDS + 1,
+                pinnedKid = "root-1", pinnedPublicKeyBase64 = rootB64
+            )
+        )
+    }
 }

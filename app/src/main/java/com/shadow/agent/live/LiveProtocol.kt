@@ -230,7 +230,11 @@ object LiveProtocol {
         ))
         add(declaration(
             "get_screen_elements",
-            "Inspect the current screen: compact lines " +
+            "Inspect the current screen FRESH (call this every " +
+                "time the user asks what is on screen / 'ab " +
+                "dekho', even if you looked before — the user " +
+                "may have switched apps himself; never answer " +
+                "a screen question from memory): compact lines " +
                 "[n] role \"label\" flags bounds for actionable/" +
                 "informative elements only (up to 60). Same-app " +
                 "repeats may return delta=true with only " +
@@ -275,7 +279,9 @@ object LiveProtocol {
         ))
         add(declaration(
             "see_screen",
-            "Look at the screen visually (one screenshot). Use only " +
+            "Look at the screen visually NOW (one fresh " +
+                "screenshot; on a screen question/'ab dekho' " +
+                "never describe an earlier screenshot). Use only " +
                 "when the element list has no clear target: unlabeled " +
                 "icons, images, PDFs, WebViews. Blocked on " +
                 "password/OTP and banking/UPI/payment screens.",

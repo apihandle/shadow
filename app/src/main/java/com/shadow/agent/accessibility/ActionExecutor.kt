@@ -95,7 +95,11 @@ class ActionExecutor(
         // AwaitingConfirmation state; it passes safetyPreApproved only
         // after that evaluation (and user approval when required). Every
         // other caller gets the full gate here.
-        val verdict = if (safetyPreApproved) {
+        // v1.5.22: pre-approval NEVER skips re-evaluation in
+        // a banking/UPI/payment package (hard stop there).
+        val verdict = if (safetyPreApproved &&
+            !AgentLogic.isPaymentPackage(snapshot.packageName)
+        ) {
             com.shadow.agent.safety.SafetyVerdict(
                 RiskLevel.SAFE,
                 "Pre-approved by orchestrator SafetyGate evaluation"
@@ -126,11 +130,45 @@ class ActionExecutor(
             RiskLevel.SAFE -> Unit
         }
 
+        // TOCTOU (v1.5.22): a confirmation can sit for up to
+        // 60 s while the screen changes underneath. Re-resolve
+        // the target on a FRESH snapshot and verify identity
+        // (package + label + bounds) + SafetyGate immediately
+        // before dispatch; abort on any change instead of
+        // tapping stale coordinates.
+        var effectiveTarget = target
+        if (action.type in TARGETED_ACTIONS && target != null) {
+            val fresh = reverifyTarget(snapshot, target)
+                ?: return ExecutionResult.Failed(
+                    "Target changed while waiting for " +
+                        "confirmation; action aborted, " +
+                        "nothing was tapped."
+                )
+            val freshVerdict = safetyGate.evaluate(
+                action = action,
+                target = fresh,
+                packageName =
+                    ShadowAccessibilityService
+                        .foregroundPackage.value,
+                screenText = "",
+                strictMode = strictMode
+            )
+            if (freshVerdict.level == RiskLevel.BLOCKED) {
+                return ExecutionResult.Blocked(
+                    freshVerdict.reason
+                )
+            }
+            effectiveTarget = fresh
+        }
+
         return try {
             val succeeded = when (action.type) {
-                AgentActionType.TAP -> tap(target!!, longPress = false)
-                AgentActionType.LONG_PRESS -> tap(target!!, longPress = true)
-                AgentActionType.TYPE -> typeText(target!!, action.text)
+                AgentActionType.TAP ->
+                    tap(effectiveTarget!!, longPress = false)
+                AgentActionType.LONG_PRESS ->
+                    tap(effectiveTarget!!, longPress = true)
+                AgentActionType.TYPE ->
+                    typeText(effectiveTarget!!, action.text)
                 AgentActionType.SWIPE,
                 AgentActionType.SCROLL -> swipe(action.direction)
                 AgentActionType.OPEN_APP -> openApp(action.text)
@@ -156,8 +194,66 @@ class ActionExecutor(
         }
     }
 
+    /**
+     * Fresh-snapshot identity check for [target] (TOCTOU):
+     * same package, same label, bounds centre within
+     * tolerance. Returns the FRESH element to act on, or
+     * null when the screen moved on.
+     */
+    private fun reverifyTarget(
+        snapshot: ScreenSnapshot,
+        target: UiElement
+    ): UiElement? {
+        val freshSnap = runCatching {
+            service.captureSnapshot()
+        }.getOrNull() ?: return null
+        if (freshSnap.packageName != snapshot.packageName) {
+            return null
+        }
+        val expected = identityOf(snapshot.packageName, target)
+        val candidates = listOfNotNull(
+            freshSnap.elementById(target.id)
+        ) + freshSnap.elements
+        return candidates.firstOrNull { candidate ->
+            com.shadow.agent.safety.TapIdentityLogic.stillSame(
+                expected,
+                freshSnap.packageName,
+                identityOf(freshSnap.packageName, candidate)
+            )
+        }
+    }
+
+    private fun identityOf(
+        packageName: String,
+        element: UiElement
+    ): com.shadow.agent.safety.TapIdentityLogic.Identity =
+        com.shadow.agent.safety.TapIdentityLogic.Identity(
+            packageName = packageName,
+            label = element.text.ifBlank {
+                element.contentDesc
+            }.ifBlank { element.aggregatedLabel },
+            centerX = element.centerX,
+            centerY = element.centerY,
+            boundsLeft = element.bounds.left,
+            boundsTop = element.bounds.top,
+            boundsRight = element.bounds.right,
+            boundsBottom = element.bounds.bottom
+        )
+
     private suspend fun tap(target: UiElement, longPress: Boolean): Boolean {
         if (target.isPassword) return false
+        // Hard block applies to this gesture too (payment
+        // package / OTP-PIN label), not only blind tiers.
+        val hardBlock = safetyGate.hardBlockReason(
+            packageName =
+                ShadowAccessibilityService
+                    .foregroundPackage.value,
+            targetLabel = target.text.ifBlank {
+                target.contentDesc
+            },
+            targetIsPassword = target.isPassword
+        )
+        if (hardBlock != null) return false
         // Never gesture-tap through the keyboard: if the point is
         // inside the live IME window the tap would hit Gboard,
         // not the target.
@@ -165,7 +261,7 @@ class ActionExecutor(
         val verdict = ClickTierLogic.gesturePointVerdict(
             target.centerX, target.centerY,
             imeBounds = service.imeWindowBounds(),
-            safetyBlocked = false,
+            safetyBlocked = hardBlock != null,
             screenWidthPx = metrics.widthPixels,
             screenHeightPx = metrics.heightPixels
         )
@@ -560,6 +656,13 @@ class ActionExecutor(
             targetIsPassword = effectiveTarget.isPassword,
             screenText = beforeSnapshot.compactPromptText
         )
+        // v1.5.22: hard block stops EVERY tier (NODE and
+        // ANCESTOR ACTION_CLICK included), not only the
+        // gesture tier — a precise tap inside a banking/UPI
+        // app or on an OTP/PIN target never runs.
+        if (hardBlock != null) {
+            return TapResult("BLOCKED", hardBlock)
+        }
         val metrics = service.resources.displayMetrics
         val gestureVerdict = ClickTierLogic.gesturePointVerdict(
             effectiveTarget.centerX, effectiveTarget.centerY,
@@ -697,6 +800,7 @@ class ActionExecutor(
             targetLabel = label,
             targetIsPassword = effective.isPassword
         )
+        if (hardBlock != null) return false
         val metrics = service.resources.displayMetrics
         val gestureVerdict = ClickTierLogic.gesturePointVerdict(
             effective.centerX, effective.centerY,
@@ -1320,6 +1424,16 @@ class ActionExecutor(
         // NO_EFFECT_SCREEN_UNCHANGED, never claimed success
         // (e.g. text-selection handles the tree cannot see).
         val longPressBeforeHash = hashOf(shownSnapshot ?: snapshot)
+        val longPressBlock = safetyGate.hardBlockReason(
+            packageName = (shownSnapshot ?: snapshot).packageName,
+            targetLabel = ReliabilityLogic.labelOf(shownFresh),
+            targetIsPassword = shownFresh.isPassword,
+            screenText =
+                (shownSnapshot ?: snapshot).compactPromptText
+        )
+        if (longPressBlock != null) {
+            return TapResult("BLOCKED", longPressBlock)
+        }
         val node = findLiveNodeFor(shownFresh) {
             it.isLongClickable
         }
@@ -1439,6 +1553,34 @@ class ActionExecutor(
         cursorOverlayManager.moveTo(x, y)
         cursorOverlayManager.showTapIndicator(x, y)
         delay(CURSOR_SETTLE_MS)
+        // TOCTOU re-verify immediately before dispatch: same
+        // package, same element identity under the point,
+        // still no hard block. Changed screen = no tap.
+        val freshSnap = service.captureSnapshot()
+        if (freshSnap.packageName != snapshot.packageName) {
+            return false
+        }
+        val freshAtPoint = freshSnap.elements
+            .filter { it.bounds.contains(x, y) }
+            .minByOrNull {
+                it.bounds.width().toLong() * it.bounds.height()
+            }
+        val freshLabel = freshAtPoint?.let {
+            ReliabilityLogic.labelOf(it.toRawNode())
+        }.orEmpty()
+        if (freshLabel != label ||
+            freshAtPoint?.isPassword == true ||
+            safetyGate.hardBlockReason(
+                packageName = freshSnap.packageName,
+                targetLabel = freshLabel,
+                targetIsPassword =
+                    freshAtPoint?.isPassword == true,
+                screenText = freshSnap.compactPromptText,
+                includePaymentLabel = true
+            ) != null
+        ) {
+            return false
+        }
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         return dispatchGesture(path, TAP_MS)
     }
@@ -1448,6 +1590,14 @@ class ActionExecutor(
         x1: Double, y1: Double, x2: Double, y2: Double,
         durationMs: Long
     ): Boolean {
+        // Blind swipe never runs inside a payment app.
+        if (AgentLogic.isPaymentPackage(
+                ShadowAccessibilityService
+                    .foregroundPackage.value
+            )
+        ) {
+            return false
+        }
         val metrics = service.resources.displayMetrics
         val plan = AgentLogic.swipeGesturePlan(
             x1, y1, x2, y2, durationMs,

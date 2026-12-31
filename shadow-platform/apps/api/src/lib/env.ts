@@ -14,7 +14,9 @@ const EnvSchema = z.object({
   WEB_REVALIDATE_SECRET: z.string().min(16),
   CRON_SECRET: z.string().min(16),
   METRICS_BEARER_TOKEN: z.string().min(16),
-  CORS_ORIGINS: z.string().default("https://shadowx.vercel.app"),
+  CORS_ORIGINS: z.string().default(
+    "https://shadowx-seven.vercel.app,https://shadowx-admin.vercel.app",
+  ),
 });
 export type Env = z.infer<typeof EnvSchema>;
 let cached: Env | null = null;
@@ -31,6 +33,7 @@ export function env(): Env {
   return cached;
 }
 export function corsOrigins(): string[] {
-  return (process.env.CORS_ORIGINS ?? "https://shadowx.vercel.app")
+  return (process.env.CORS_ORIGINS ??
+    "https://shadowx-seven.vercel.app,https://shadowx-admin.vercel.app")
     .split(",").map((s) => s.trim()).filter(Boolean);
 }

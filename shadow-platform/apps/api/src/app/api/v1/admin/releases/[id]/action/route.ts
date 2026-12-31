@@ -25,6 +25,12 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
   const before = await db.appRelease.findUnique({ where: { id } });
   if (!before) return apiError(req, "NOT_FOUND", "release not found");
 
+  if ((parsed.data.action === "publish" || parsed.data.action === "rollback")
+    && (before.isForceUpdate || before.isKillSwitched)
+    && auth.admin.role !== "SUPER_ADMIN") {
+    return apiError(req, "TWO_PERSON_REQUIRED",
+      "publishing a force-update/kill-switched release needs SUPER_ADMIN or an approved change request");
+  }
   const plan = planReleaseAction(before, parsed.data.action, {
     rolloutPercentage: parsed.data.rolloutPercentage,
   });

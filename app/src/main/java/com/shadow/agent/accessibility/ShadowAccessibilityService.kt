@@ -87,6 +87,19 @@ class ShadowAccessibilityService : AccessibilityService() {
                 _lastUiEventAtMs.value = now
                 event.packageName?.toString()?.let { packageName ->
                     _foregroundPackage.value = packageName
+                    // Stale-screen guard (v1.5.22): a different
+                    // app is now foreground — possibly opened
+                    // by the user himself, without Nova — so
+                    // the snapshot last shown to the model no
+                    // longer exists. Invalidate its indexes at
+                    // once; the next screen answer must come
+                    // from a fresh capture of THIS package.
+                    // Nova's own overlays and the keyboard do
+                    // not invalidate (same app underneath).
+                    indexedCache.onWindowStateChanged(
+                        eventPackage = packageName,
+                        ownPackage = this.packageName
+                    )
                 }
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {

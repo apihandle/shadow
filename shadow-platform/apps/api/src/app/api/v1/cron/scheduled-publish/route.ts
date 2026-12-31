@@ -8,8 +8,9 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest) {
   if (!cronAuthorized(req)) return apiError(req, "UNAUTHORIZED", "bad cron secret");
   const due = await db.appRelease.findMany({
+    // Kill-switched releases are never auto-published.
     where: { scheduledPublishAt: { lte: new Date() }, publishedAt: null,
-      status: { in: ["DRAFT", "STAGED"] } },
+      isKillSwitched: false, status: { in: ["DRAFT", "STAGED"] } },
   });
   for (const release of due) {
     await db.appRelease.update({

@@ -1,51 +1,72 @@
 import type { NextRequest } from "next/server";
 import { LoginSchema } from "@shadow/shared";
 import { db } from "@/lib/db";
-import { apiError, clientIp, json } from "@/lib/http";
+import { apiError, clientIp, json, rateLimited, readJsonLimited } from "@/lib/http";
 import {
   audit, createSession, csrfCookie, decryptTotp, issueAccessToken,
-  refreshCookie, verifyPassword, verifyTotp,
+  refreshCookie, verifyPassword, verifyTotpDelta,
 } from "@/lib/auth";
-import { evaluateLockout } from "@/lib/logic";
+import { evaluateLockout, totpStep, totpStepAcceptable } from "@/lib/logic";
 import { randomToken } from "@/lib/crypto";
 import { loginLimiter } from "@/lib/guards";
 export const dynamic = "force-dynamic";
 
-/** Argon2id + mandatory TOTP (when enabled) + brute-force lockout
- *  (5 failures -> 15m exponential cooldown, counted from the audit log)
- *  + IP allowlist. Issues 15m JWT + rotating refresh cookie + CSRF token. */
+/** Argon2id + mandatory TOTP (when enabled, replay-protected) +
+ *  brute-force lockout scoped to (account + IP) and to IP alone —
+ *  never to the account globally, so an attacker cannot lock the
+ *  owner out from the owner's address — with cooldown capped at 60m.
+ *  Issues 15m JWT + rotating refresh cookie + CSRF token. */
 export async function POST(req: NextRequest) {
-  const parsed = LoginSchema.safeParse(await req.json().catch(() => null));
+  const parsed = LoginSchema.safeParse(await readJsonLimited(req, 8 * 1024));
   if (!parsed.success) return apiError(req, "VALIDATION_ERROR", "email and password required");
-  const { email, password, totpCode } = parsed.data;
-  // Best-effort per-instance brake (10/15m per ip+email) in front of the
-  // DB-backed exponential lockout below.
-  const limit = loginLimiter.check(`${clientIp(req)}:${email.toLowerCase()}`);
-  if (!limit.allowed) {
-    const res = apiError(req, "RATE_LIMITED",
-      `too many login attempts; retry in ${limit.retryAfterSeconds}s`);
-    res.headers.set("Retry-After", String(limit.retryAfterSeconds));
-    return res;
-  }
-  const admin = await db.adminUser.findUnique({ where: { email } });
-
-  const failures = await db.auditLog.findMany({
-    where: { action: "auth.login_failed", entityId: email },
-    orderBy: { createdAt: "desc" }, take: 20,
+  const { password, totpCode } = parsed.data;
+  const email = parsed.data.email.toLowerCase();
+  const ip = clientIp(req);
+  const limit = loginLimiter.check(`${ip}:${email}`);
+  if (!limit.allowed) return rateLimited(req, limit, "login");
+  const admin = await db.adminUser.findFirst({
+    where: { email: { equals: email, mode: "insensitive" } },
   });
+
   const lastSuccess = await db.auditLog.findFirst({
     where: { action: "auth.login", entityId: email }, orderBy: { createdAt: "desc" },
   });
-  const recentFailures = failures.filter(
-    (f) => !lastSuccess || f.createdAt > lastSuccess.createdAt,
-  );
-  const lockout = evaluateLockout({
-    failedAttempts: recentFailures.length,
-    lastFailureAt: recentFailures[0]?.createdAt ?? null,
+  const since = lastSuccess?.createdAt ?? new Date(Date.now() - 24 * 3600_000);
+  const [pairFailures, ipFailures] = await Promise.all([
+    db.auditLog.findMany({
+      where: {
+        action: "auth.login_failed", entityId: email, ipAddress: ip,
+        createdAt: { gt: since },
+      },
+      orderBy: { createdAt: "desc" }, take: 20,
+    }),
+    db.auditLog.findMany({
+      where: {
+        action: "auth.login_failed", ipAddress: ip,
+        createdAt: { gt: new Date(Date.now() - 60 * 60_000) },
+      },
+      orderBy: { createdAt: "desc" }, take: 40,
+    }),
+  ]);
+  const pairLock = evaluateLockout({
+    failedAttempts: pairFailures.length,
+    lastFailureAt: pairFailures[0]?.createdAt ?? null,
     now: new Date(),
   });
+  // IP-wide dimension: credential stuffing across accounts from one
+  // address locks that address (20 failures/hour), not the accounts.
+  const ipLock = ipFailures.length >= 20
+    ? evaluateLockout({
+        failedAttempts: 5 + Math.floor((ipFailures.length - 20) / 5),
+        lastFailureAt: ipFailures[0]?.createdAt ?? null,
+        now: new Date(),
+      })
+    : { locked: false, retryAfterSeconds: 0 };
+  const lockout = pairLock.locked ? pairLock : ipLock;
   if (lockout.locked) {
-    return apiError(req, "LOCKED_OUT", `too many failures; retry in ${lockout.retryAfterSeconds}s`);
+    const res = apiError(req, "LOCKED_OUT", `too many failures; retry in ${lockout.retryAfterSeconds}s`);
+    res.headers.set("Retry-After", String(lockout.retryAfterSeconds));
+    return res;
   }
 
   const fail = async (message: string) => {
@@ -53,18 +74,30 @@ export async function POST(req: NextRequest) {
     return apiError(req, "UNAUTHORIZED", message);
   };
   if (!admin || !admin.isActive) return fail("invalid credentials");
-  if (admin.ipAllowlist.length > 0 && !admin.ipAllowlist.includes(clientIp(req))) {
+  if (admin.ipAllowlist.length > 0 && !admin.ipAllowlist.includes(ip)) {
     return apiError(req, "FORBIDDEN", "ip not allowlisted");
   }
   if (!(await verifyPassword(admin.passwordHash, password))) return fail("invalid credentials");
+  let usedTotpStep: number | null = null;
   if (admin.isTotpEnabled) {
     if (!totpCode) return apiError(req, "TOTP_REQUIRED", "totp code required");
-    if (!admin.totpSecretEncrypted || !verifyTotp(decryptTotp(admin.totpSecretEncrypted), totpCode)) {
-      return fail("invalid totp code");
+    const delta = admin.totpSecretEncrypted
+      ? verifyTotpDelta(decryptTotp(admin.totpSecretEncrypted), totpCode)
+      : null;
+    if (delta === null) return fail("invalid totp code");
+    usedTotpStep = totpStep(Date.now(), delta);
+    if (!totpStepAcceptable(usedTotpStep, admin.totpLastUsedStep)) {
+      return fail("totp code already used");
     }
   }
 
-  await db.adminUser.update({ where: { id: admin.id }, data: { lastLoginAt: new Date() } });
+  await db.adminUser.update({
+    where: { id: admin.id },
+    data: {
+      lastLoginAt: new Date(),
+      ...(usedTotpStep !== null ? { totpLastUsedStep: usedTotpStep } : {}),
+    },
+  });
   await audit(req, admin.id, "auth.login", "AdminUser", email);
   const accessToken = await issueAccessToken({ sub: admin.id, email: admin.email, role: admin.role });
   const refresh = await createSession(admin.id, req);

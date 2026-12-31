@@ -143,22 +143,22 @@ class WakeWordV1521Test {
     @Test
     fun trigger_oneStrongHitAtThresholdPlus010() {
         val tracker = WakeHitTracker()
-        assertEquals(0.58f, tracker.threshold)
-        assertEquals(0.68f, tracker.strongThreshold, 0.001f)
+        assertEquals(0.55f, tracker.threshold)
+        assertEquals(0.65f, tracker.strongThreshold, 0.001f)
         // Just below strong: counts as hit 1 only.
-        assertFalse(tracker.feed(0.67f, 0L))
+        assertFalse(tracker.feed(0.64f, 0L))
         assertEquals(1, tracker.consecutiveRun)
         // Strong hit triggers immediately (also as hit 2).
-        assertTrue(tracker.feed(0.68f, 100L))
+        assertTrue(tracker.feed(0.65f, 100L))
         // After cooldown, a lone strong hit triggers alone.
-        assertTrue(tracker.feed(0.68f, 3600L))
+        assertTrue(tracker.feed(0.65f, 3600L))
     }
 
     @Test
     fun trigger_twoConsecutiveNonStrongHits() {
         val tracker = WakeHitTracker()
         assertFalse(tracker.feed(0.58f, 0L))
-        assertFalse(tracker.feed(0.57f, 100L)) // break the run
+        assertFalse(tracker.feed(0.54f, 100L)) // break the run
         assertFalse(tracker.feed(0.58f, 200L))
         assertTrue(tracker.feed(0.62f, 300L))
     }
@@ -187,10 +187,10 @@ class WakeWordV1521Test {
     @Test
     fun prefs_migrationAndExplicitPreserved() {
         assertEquals(
-            0.58f, PreferencesStore.sanitizeWakeThreshold(null)
+            0.55f, PreferencesStore.sanitizeWakeThreshold(null)
         )
         assertEquals(
-            0.58f, PreferencesStore.sanitizeWakeThreshold(0.80f)
+            0.55f, PreferencesStore.sanitizeWakeThreshold(0.80f)
         )
         assertEquals(
             0.80f,
@@ -198,9 +198,9 @@ class WakeWordV1521Test {
                 0.80f, userSet = true
             )
         )
-        assertEquals(0.35f, PreferencesStore.MIN_WAKE_THRESHOLD)
+        assertEquals(0.30f, PreferencesStore.MIN_WAKE_THRESHOLD)
         assertEquals(0.90f, PreferencesStore.MAX_WAKE_THRESHOLD)
-        assertEquals(0.58f, PreferencesStore.DEFAULT_WAKE_THRESHOLD)
+        assertEquals(0.55f, PreferencesStore.DEFAULT_WAKE_THRESHOLD)
     }
 
     // ---- Foreground dispatch decision --------------------------
@@ -274,16 +274,16 @@ class WakeWordV1521Test {
         )
         val detector = SilentSourceDetector()
         val vr = WakeAudioSourceLogic.SOURCE_VOICE_RECOGNITION
-        // 14 zero frames: not yet. 15th: fall back.
-        repeat(14) {
+        // 9 zero frames: not yet. 10th: fall back (v1.5.22).
+        repeat(9) {
             assertFalse(detector.feed(0.0, vr, false))
         }
         assertTrue(detector.feed(0.0, vr, false))
         // A non-zero frame resets the run (quiet room != dead).
         val detector2 = SilentSourceDetector()
-        repeat(14) { detector2.feed(0.0, vr, false) }
+        repeat(9) { detector2.feed(0.0, vr, false) }
         assertFalse(detector2.feed(0.001, vr, false))
-        repeat(14) {
+        repeat(9) {
             assertFalse(detector2.feed(0.0, vr, false))
         }
         assertTrue(detector2.feed(0.0, vr, false))

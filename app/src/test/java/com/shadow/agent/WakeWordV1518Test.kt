@@ -114,13 +114,13 @@ class WakeWordV1518Test {
     @Test
     fun trigger_strongSingleOrTwoHitsAt058() {
         val tracker = WakeHitTracker()
-        assertEquals(0.58f, tracker.threshold)
-        assertFalse(tracker.feed(0.67f, 0L)) // non-strong hit 1
-        assertFalse(tracker.feed(0.57f, 100L)) // resets run
+        assertEquals(0.55f, tracker.threshold)
+        assertFalse(tracker.feed(0.64f, 0L)) // non-strong hit 1
+        assertFalse(tracker.feed(0.54f, 100L)) // resets run
         assertFalse(tracker.feed(0.58f, 200L))
         assertTrue(tracker.feed(0.58f, 300L))
         // After cooldown a strong hit triggers alone.
-        assertTrue(tracker.feed(0.68f, 3900L))
+        assertTrue(tracker.feed(0.65f, 3900L))
     }
 
     @Test
@@ -146,13 +146,13 @@ class WakeWordV1518Test {
     @Test
     fun threshold_sliderRange035To090() {
         assertEquals(
-            0.35f, WakeWordConstants.clampThreshold(0.30f), 0f
+            0.30f, WakeWordConstants.clampThreshold(0.30f), 0f
         )
         assertEquals(
             0.90f, WakeWordConstants.clampThreshold(1.20f), 0f
         )
-        val tracker = WakeHitTracker(threshold = 0.30f)
-        assertEquals(0.35f, tracker.threshold)
+        val tracker = WakeHitTracker(threshold = 0.20f)
+        assertEquals(0.30f, tracker.threshold)
         tracker.threshold = 0.99f
         assertEquals(0.90f, tracker.threshold)
     }
@@ -162,14 +162,14 @@ class WakeWordV1518Test {
     @Test
     fun prefs_default058LegacyDefaultsMigrate() {
         assertEquals(
-            0.58f, PreferencesStore.sanitizeWakeThreshold(null)
+            0.55f, PreferencesStore.sanitizeWakeThreshold(null)
         )
         // Stored old defaults migrate to the new default.
         assertEquals(
-            0.58f, PreferencesStore.sanitizeWakeThreshold(0.80f)
+            0.55f, PreferencesStore.sanitizeWakeThreshold(0.80f)
         )
         assertEquals(
-            0.58f, PreferencesStore.sanitizeWakeThreshold(0.72f)
+            0.55f, PreferencesStore.sanitizeWakeThreshold(0.72f)
         )
         // An explicit post-v1.5.21 choice is preserved.
         assertEquals(
@@ -186,7 +186,7 @@ class WakeWordV1518Test {
             0.40f, PreferencesStore.sanitizeWakeThreshold(0.40f)
         )
         assertEquals(
-            0.35f, PreferencesStore.sanitizeWakeThreshold(0.20f)
+            0.30f, PreferencesStore.sanitizeWakeThreshold(0.20f)
         )
         assertEquals(
             0.90f, PreferencesStore.sanitizeWakeThreshold(0.99f)

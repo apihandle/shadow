@@ -182,4 +182,110 @@ class UpdateLogicTest {
         assertEquals(50, UpdateLogic.progressPercent(50, 100))
         assertEquals(0, UpdateLogic.progressPercent(5, 0))
     }
+
+    @Test
+    fun `kill switch staged and rollout eligibility`() {
+        fun rel(
+            status: String = "PUBLISHED", kill: Boolean = false,
+            rollout: Int = 100, force: Boolean = false,
+            minSupported: Int = 1, halted: Boolean = false
+        ) = ReleaseInfo(
+            versionName = "1.5.22", versionCode = 31, channel = "STABLE",
+            apkUrl = "https://example.com/Shadow.apk",
+            sha256 = "a".repeat(64), sizeBytes = 1L, changelog = "",
+            rolloutPercentage = rollout, forceUpdate = force,
+            killSwitched = kill, status = status,
+            minSupportedVersionCode = minSupported, autoHalted = halted
+        )
+        assertTrue(UpdateLogic.isEligibleForInstall(rel(), 99, 30))
+        assertFalse(
+            UpdateLogic.isEligibleForInstall(rel(kill = true), 0, 30)
+        )
+        for (status in listOf("STAGED", "DRAFT", "ARCHIVED", "")) {
+            assertFalse(
+                UpdateLogic.isEligibleForInstall(
+                    rel(status = status), 0, 30
+                )
+            )
+        }
+        // Deterministic cohort: bucket < rollout only.
+        assertTrue(
+            UpdateLogic.isEligibleForInstall(rel(rollout = 10), 9, 30)
+        )
+        assertFalse(
+            UpdateLogic.isEligibleForInstall(rel(rollout = 10), 10, 30)
+        )
+        assertFalse(
+            UpdateLogic.isEligibleForInstall(rel(rollout = 0), 0, 30)
+        )
+        // Force below minSupported bypasses bucket, never kill-switch.
+        assertTrue(
+            UpdateLogic.isEligibleForInstall(
+                rel(rollout = 0, force = true, minSupported = 30),
+                99, 29
+            )
+        )
+        assertFalse(
+            UpdateLogic.isEligibleForInstall(
+                rel(
+                    rollout = 0, force = true, minSupported = 30,
+                    kill = true
+                ), 0, 1
+            )
+        )
+        assertFalse(
+            UpdateLogic.isEligibleForInstall(
+                rel(rollout = 50, halted = true), 0, 30
+            )
+        )
+    }
+
+    @Test
+    fun `parses kill switch status and halted fields`() {
+        val body = """{"release":{"versionName":"1.5.22",
+            "versionCode":31,"channel":"STABLE",
+            "apkUrl":"https://example.com/x.apk",
+            "sha256":"${"c".repeat(64)}","sizeBytes":"10",
+            "changelogMd":"","rolloutPercentage":25,
+            "isForceUpdate":true,"isKillSwitched":true,
+            "status":"STAGED","minSupportedVersionCode":28,
+            "autoHaltedAt":"2026-12-31T00:00:00.000Z"}}"""
+        val parsed = UpdateLogic.parseRelease(body)!!
+        assertTrue(parsed.killSwitched)
+        assertEquals("STAGED", parsed.status)
+        assertEquals(28, parsed.minSupportedVersionCode)
+        assertTrue(parsed.autoHalted)
+        assertFalse(UpdateLogic.isEligibleForInstall(parsed, 0, 30))
+    }
+
+    @Test
+    fun `rollout bucket deterministic and pinned root fingerprint`() {
+        assertEquals(
+            UpdateLogic.rolloutBucketFor("install-seed"),
+            UpdateLogic.rolloutBucketFor("install-seed")
+        )
+        assertTrue(UpdateLogic.rolloutBucketFor("x") in 0..99)
+        // Embedded pin is internally consistent (kid + fingerprint
+        // both derive from the same raw key).
+        assertEquals(
+            UpdateLogic.PINNED_ROOT_FINGERPRINT_SHA256,
+            UpdateLogic.keyFingerprintSha256(
+                UpdateLogic.PINNED_ROOT_PUBLIC_KEY_BASE64
+            )
+        )
+        assertEquals(
+            "shadow-" +
+                UpdateLogic.PINNED_ROOT_FINGERPRINT_SHA256.take(16),
+            UpdateLogic.PINNED_ROOT_KID
+        )
+        assertTrue(
+            UpdateLogic.latestUrl(5, 30)
+                .contains("bucket=5&currentVersionCode=30")
+        )
+        // Missing key status never defaults to trusted ACTIVE.
+        val keys = UpdateLogic.parseKeys(
+            """{"keys":[{"kid":"k1","publicKeyBase64":"AAAA"}]}"""
+        )
+        assertEquals("UNKNOWN", keys[0].status)
+    }
 }

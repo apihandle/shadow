@@ -65,11 +65,19 @@ export function csrfOk(req: NextRequest): boolean {
 }
 
 export function verifyTotp(secretBase32: string, code: string): boolean {
-  const totp = new OTPAuth.TOTP({
-    issuer: "Shadow", label: "admin", algorithm: "SHA1", digits: 6, period: 30,
-    secret: OTPAuth.Secret.fromBase32(secretBase32),
-  });
-  return totp.validate({ token: code, window: 1 }) !== null;
+  return verifyTotpDelta(secretBase32, code) !== null;
+}
+/** validate() delta (-1/0/+1) or null. Callers convert to an absolute
+ *  step (logic.totpStep) and require it to exceed the last used step,
+ *  so a captured code cannot be replayed inside its window. */
+export function verifyTotpDelta(secretBase32: string, code: string): number | null {
+  try {
+    const totp = new OTPAuth.TOTP({
+      issuer: "Shadow", label: "admin", algorithm: "SHA1", digits: 6, period: 30,
+      secret: OTPAuth.Secret.fromBase32(secretBase32),
+    });
+    return totp.validate({ token: code, window: 1 });
+  } catch { return null; }
 }
 export function newTotpSecret(): string {
   return new OTPAuth.Secret({ size: 20 }).base32;
@@ -85,8 +93,12 @@ export type AuthResult =
   | { ok: true; admin: AdminClaims }
   | { ok: false; response: ReturnType<typeof apiError> };
 
-/** Authenticate + authorize an admin request against the RBAC matrix. */
-export async function requireAdmin(req: NextRequest, permission: Permission): Promise<AuthResult> {
+/** Authenticate + authorize an admin request against the RBAC matrix.
+ *  permission=null authenticates any active admin (own-account actions
+ *  like TOTP enrollment, which every role must be able to do). */
+export async function requireAdmin(
+  req: NextRequest, permission: Permission | null,
+): Promise<AuthResult> {
   const header = req.headers.get("authorization") ?? "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : "";
   const claims = token ? await verifyAccessToken(token) : null;
@@ -98,7 +110,7 @@ export async function requireAdmin(req: NextRequest, permission: Permission): Pr
   if (admin.ipAllowlist.length > 0 && !admin.ipAllowlist.includes(clientIp(req))) {
     return { ok: false, response: apiError(req, "FORBIDDEN", "ip not allowlisted") };
   }
-  if (!hasPermission(admin.role, permission)) {
+  if (permission !== null && !hasPermission(admin.role, permission)) {
     return { ok: false, response: apiError(req, "FORBIDDEN", `requires ${permission}`) };
   }
   if (req.method !== "GET" && !csrfOk(req)) {
@@ -123,3 +135,8 @@ export async function audit(
   });
 }
 export { decryptTotp };
+
+/** Any active, authenticated admin (no RBAC permission required). */
+export async function requireAuthenticatedAdmin(req: NextRequest): Promise<AuthResult> {
+  return requireAdmin(req, null);
+}

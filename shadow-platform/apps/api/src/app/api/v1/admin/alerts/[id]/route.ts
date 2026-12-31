@@ -6,7 +6,8 @@ import { audit, requireAdmin } from "@/lib/auth";
 import { deleteHandler } from "@/lib/admin-crud";
 import { dispatchAlerts } from "@/lib/services";
 export const dynamic = "force-dynamic";
-export const DELETE = deleteHandler(db.alertWebhook, "alerts:write", "AlertWebhook");
+export const DELETE = deleteHandler(db.alertWebhook, "alerts:write", "AlertWebhook",
+  undefined, { stripFields: ["urlEncrypted"] });
 /** POST {action:"test"} fires a test alert through this webhook. */
 export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const auth = await requireAdmin(req, "alerts:write");

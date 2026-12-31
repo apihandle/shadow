@@ -36,7 +36,22 @@ class IndexedElementCache {
     var packageName: String = ""
         private set
 
-    fun update(packageName: String, nodes: List<RawNode>) {
+    /**
+     * When the cached snapshot was captured (v1.5.22 stale-
+     * screen guard): the cache carries package + timestamp and
+     * is rejected when the foreground package differs or the
+     * stamp is stale — see [SnapshotFreshness].
+     */
+    @Volatile
+    var capturedAtMs: Long = 0L
+        private set
+
+    fun update(
+        packageName: String,
+        nodes: List<RawNode>,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        capturedAtMs = nowMs
         val filtered = ScreenLogic.filterElements(nodes)
         this.packageName = packageName
         elements = filtered.associate { node ->
@@ -64,6 +79,42 @@ class IndexedElementCache {
     fun clear() {
         elements = emptyMap()
         packageName = ""
+        capturedAtMs = 0L
+    }
+
+    /**
+     * True only while this cache still describes the screen in
+     * front of the user ([foregroundPackage] at [nowMs]).
+     * A screen-question turn is never served from cache.
+     */
+    fun isUsableFor(
+        foregroundPackage: String,
+        nowMs: Long = System.currentTimeMillis(),
+        screenQuestion: Boolean = false
+    ): Boolean = SnapshotFreshness.isUsable(
+        cachedPackage = packageName,
+        capturedAtMs = capturedAtMs,
+        foregroundPackage = foregroundPackage,
+        nowMs = nowMs,
+        screenQuestion = screenQuestion
+    )
+
+    /**
+     * Window-state change (v1.5.22): a different app came to
+     * the foreground — possibly opened by the user himself —
+     * so the cached snapshot no longer exists. Clears the
+     * cache and returns true when it invalidated something.
+     */
+    fun onWindowStateChanged(
+        eventPackage: String?,
+        ownPackage: String
+    ): Boolean {
+        if (!SnapshotFreshness.windowChangeInvalidates(
+                packageName, eventPackage, ownPackage
+            )
+        ) return false
+        clear()
+        return true
     }
 }
 
@@ -110,9 +161,20 @@ object AgentLogic {
         cache: IndexedElementCache,
         freshNodes: List<RawNode>,
         index: Int?,
-        query: String?
+        query: String?,
+        freshPackageName: String? = null,
+        nowMs: Long = System.currentTimeMillis()
     ): IndexedElement? {
-        cache.resolve(index)?.let { return it }
+        // Stale-screen guard (v1.5.22): when the caller knows
+        // the CURRENT foreground package, a cache stamped for a
+        // different package (or too old) is rejected outright —
+        // its indexes belong to a screen that is gone. The
+        // fresh-node index/query fallback below still applies.
+        val cacheUsable = freshPackageName == null ||
+            cache.isUsableFor(freshPackageName, nowMs)
+        if (cacheUsable) {
+            cache.resolve(index)?.let { return it }
+        }
         if (index != null) {
             // Cache miss (stale snapshot): same index on fresh screen.
             ScreenLogic.filterElements(freshNodes)

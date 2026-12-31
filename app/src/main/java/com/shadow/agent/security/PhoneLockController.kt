@@ -99,14 +99,37 @@ class PhoneLockController(
         )
     }
 
-    /** One local unlock attempt; see class doc for the rules. */
-    suspend fun unlock(): LockResult {
+    /**
+     * One local unlock attempt; see class doc for the rules.
+     *
+     * Owner gate (v1.5.22, CRITICAL): [ownerGate] is a real
+     * biometric / device-credential prompt. It runs BEFORE
+     * the stored credential is even read, let alone entered:
+     * a spoken phrase alone (anyone within earshot, a
+     * recording, the model itself) can never unlock the
+     * phone. There is deliberately no default value, so no
+     * caller can forget the gate.
+     */
+    suspend fun unlock(
+        ownerGate: suspend () -> Boolean
+    ): LockResult {
         if (!isLocked()) {
             return LockResult(
                 LockStatus.ALREADY_UNLOCKED,
                 "Phone pehle se unlocked hai."
             )
         }
+        val ownerVerified = runCatching { ownerGate() }
+            .getOrDefault(false)
+        if (!ownerVerified) {
+            return LockResult(
+                LockStatus.OWNER_AUTH_REQUIRED,
+                "Unlock ke liye pehle fingerprint/face ya " +
+                    "device PIN se owner confirm karo — sirf " +
+                    "bolne se phone unlock nahi hoga."
+            )
+        }
+        if (!isLocked()) return unlockVerified()
         val service = ShadowAccessibilityService.instance
             ?: return accessibilityOff()
         val credential = store.readCredential()
