@@ -802,13 +802,13 @@ class NovaWakeWordService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             true
-        }.onFailure {
-            Log.e(TAG, "startForeground failed", it)
+        }.onFailure { e ->
+            Log.e(TAG, "startForeground failed", e)
             WakeWordRuntime.update {
                 WakeWordRuntime.error(
                     it,
                     "Wake service start fail: " +
-                        (it.message ?: it.javaClass.simpleName) +
+                        (e.message ?: e.javaClass.simpleName) +
                         " (mic permission check karo)",
                     threshold
                 ).copy(
@@ -898,14 +898,14 @@ class NovaWakeWordService : Service() {
                     Intent(context, NovaWakeWordService::class.java)
                 )
                 true
-            }.onFailure {
-                Log.e(TAG, "startForegroundService failed", it)
+            }.onFailure { e ->
+                Log.e(TAG, "startForegroundService failed", e)
                 WakeWordRuntime.update {
                     WakeWordRuntime.error(
                         it,
                         "Wake service start fail: " +
-                            (it.message
-                                ?: it.javaClass.simpleName)
+                            (e.message
+                                ?: e.javaClass.simpleName)
                     ).copy(
                         serviceState = WakeServiceState.STOPPED
                     )

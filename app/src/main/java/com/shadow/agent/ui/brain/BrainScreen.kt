@@ -114,7 +114,7 @@ internal class BrainTabState {
 }
 
 @Composable
-fun BrainScreen(
+internal fun BrainScreen(
     container: AppContainer,
     state: BrainTabState = remember { BrainTabState() }
 ) {

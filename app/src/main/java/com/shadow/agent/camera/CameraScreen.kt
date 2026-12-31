@@ -161,7 +161,7 @@ internal class CameraTabState {
 }
 
 @Composable
-fun CameraScreen(
+internal fun CameraScreen(
     container: AppContainer,
     state: CameraTabState = remember { CameraTabState() }
 ) {

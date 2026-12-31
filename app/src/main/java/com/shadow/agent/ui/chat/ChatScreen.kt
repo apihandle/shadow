@@ -180,7 +180,7 @@ internal class ChatTabState {
 }
 
 @Composable
-fun ChatScreen(
+internal fun ChatScreen(
     container: AppContainer,
     onOpenSettings: () -> Unit = {},
     state: ChatTabState = remember { ChatTabState() }

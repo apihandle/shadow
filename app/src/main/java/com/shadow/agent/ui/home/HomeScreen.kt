@@ -144,7 +144,7 @@ internal class HomeTabState(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(
+internal fun HomeScreen(
     container: AppContainer,
     onOpenSettings: () -> Unit,
     onOpenApiKeySettings: () -> Unit = onOpenSettings,
