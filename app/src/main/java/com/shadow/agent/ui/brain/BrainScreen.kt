@@ -138,8 +138,19 @@ fun BrainScreen(
     var hasMore by state.hasMoreState
     val liveMessages by container.geminiLiveClient.messages
         .collectAsState()
+    // Persona scope (v1.5.23): Brain tab shows only the
+    // active mode's memories + SHARED_PREFS, and History
+    // shows that mode's voice logs.
+    val persona by container.personaSettings.collectAsState()
+    val personaMode = persona.mode
+    var voiceLogs by remember {
+        mutableStateOf<List<com.shadow.agent.persona
+            .PersonaTurn>>(emptyList())
+    }
 
-    LaunchedEffect(tab, query, refreshTick, pageLimit) {
+    LaunchedEffect(
+        tab, query, refreshTick, pageLimit, personaMode
+    ) {
         delay(250) // debounce typing
         loading = true
         error = null
@@ -150,7 +161,8 @@ fun BrainScreen(
             // keystroke.
             if (tab == BrainTab.MEMORY) {
                 val page = brainRepository.searchPage(
-                    query.trim(), limit = pageLimit, offset = 0
+                    query.trim(), limit = pageLimit, offset = 0,
+                    mode = personaMode
                 )
                 memories = page.items.sortedWith(
                     compareByDescending<BrainMemory> { it.pinned }
@@ -160,9 +172,14 @@ fun BrainScreen(
                 hasMore = page.hasMore
             } else {
                 val page = brainRepository.historyPage(
-                    query.trim(), limit = pageLimit, offset = 0
+                    query.trim(), limit = pageLimit, offset = 0,
+                    mode = personaMode
                 )
                 historyItems = page.items
+                voiceLogs = runCatching {
+                    container.personaChatRepository
+                        .voiceLogs(personaMode)
+                }.getOrDefault(emptyList())
                 totalCount = page.total
                 hasMore = page.hasMore
             }
@@ -188,12 +205,46 @@ fun BrainScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                "Brain",
-                color = palette.textPrimary,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Brain",
+                    color = palette.textPrimary,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.size(10.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(
+                            if (personaMode.isGf) {
+                                com.shadow.agent.ui.settings
+                                    .GfAccent
+                                    .copy(alpha = 0.18f)
+                            } else {
+                                palette.surfaceRaised
+                            }
+                        )
+                        .padding(
+                            horizontal = 10.dp, vertical = 5.dp
+                        )
+                ) {
+                    Text(
+                        com.shadow.agent.persona.PersonaLogic
+                            .pillLabel(personaMode, persona),
+                        color = if (personaMode.isGf) {
+                            com.shadow.agent.ui.settings
+                                .GfAccent
+                        } else {
+                            palette.textSecondary
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
             if (tab == BrainTab.MEMORY) {
                 Button(
                     onClick = { adding = true },
@@ -355,8 +406,13 @@ fun BrainScreen(
                 query.isBlank() ||
                     it.text.contains(query.trim(), ignoreCase = true)
             }
+            val filteredVoiceLogs = voiceLogs.filter {
+                query.isBlank() ||
+                    it.text.contains(query.trim(), ignoreCase = true)
+            }
             if (!loading && historyItems.isEmpty() &&
-                filteredLive.isEmpty() && error == null
+                filteredLive.isEmpty() &&
+                filteredVoiceLogs.isEmpty() && error == null
             ) {
                 EmptyBrainText(
                     palette,
@@ -403,6 +459,41 @@ fun BrainScreen(
                                     BrainTabState.PAGE_SIZE
                             }
                         )
+                    }
+                }
+                if (filteredVoiceLogs.isNotEmpty()) {
+                    item(key = "voice-log-header") {
+                        Text(
+                            if (personaMode.isGf) {
+                                "GF voice history"
+                            } else {
+                                "Voice history"
+                            },
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    items(
+                        filteredVoiceLogs,
+                        key = { "voice-${it.id}" }
+                    ) { log ->
+                        SoftCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                if (log.fromUser) "Tum" else "Nova",
+                                color = palette.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                log.text,
+                                color = palette.textPrimary,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp
+                            )
+                        }
                     }
                 }
                 if (filteredLive.isNotEmpty()) {
@@ -455,7 +546,10 @@ fun BrainScreen(
                             category = category,
                             text = text,
                             pinned = pinned,
-                            id = 0L
+                            id = 0L,
+                            personaScope = com.shadow.agent
+                                .persona.PersonaScope
+                                .forMode(personaMode)
                         )
                     }.onSuccess { id ->
                         adding = false

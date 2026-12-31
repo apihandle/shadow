@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Accessibility
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
@@ -584,6 +585,8 @@ fun SettingsScreen(
                                         SettingsCategory
                                             .APPEARANCE_CONTROLS ->
                                             Icons.Filled.Palette
+                                        SettingsCategory.PERSONA_GF ->
+                                            Icons.Filled.Favorite
                                         SettingsCategory
                                             .ADMIN_UPDATES_ABOUT ->
                                             Icons.Filled.Sync
@@ -2256,6 +2259,10 @@ fun SettingsScreen(
             }
 
 
+            }
+            if (category == SettingsCategory.PERSONA_GF) {
+            PersonaSettingsSection(container)
+            Spacer(Modifier.height(16.dp))
             }
             if (category == SettingsCategory.ADMIN_UPDATES_ABOUT) {
             Spacer(Modifier.height(16.dp))

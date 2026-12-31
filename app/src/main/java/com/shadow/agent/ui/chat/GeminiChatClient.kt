@@ -35,6 +35,7 @@ object GeminiChatClient {
         parts: List<ChatLogic.Part>,
         model: String = ChatLogic.CHAT_MODEL,
         generationConfig: ChatLogic.GenerationConfig? = null,
+        systemInstruction: String = "",
         onDelta: (String) -> Unit
     ): Result {
         // A stale/deprecated saved model can never reach the API.
@@ -51,7 +52,8 @@ object GeminiChatClient {
         // on Default, execute on IO.
         val request = withContext(Dispatchers.Default) {
             val body = ChatLogic.buildRequestJson(
-                history, parts, chatModel, generationConfig
+                history, parts, chatModel, generationConfig,
+                systemInstruction
             )
             Request.Builder()
                 .url(

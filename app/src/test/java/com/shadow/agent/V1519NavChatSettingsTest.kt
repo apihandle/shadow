@@ -235,7 +235,7 @@ class V1519NavChatSettingsTest {
     // ---- Settings categories ----
 
     @Test
-    fun `settings hub has exactly seven categories`() {
+    fun `settings hub has exactly eight categories`() {
         assertEquals(
             listOf(
                 "Gemini API & Voice",
@@ -244,6 +244,7 @@ class V1519NavChatSettingsTest {
                 "Accessibility & System Health",
                 "Nova Brain & Memory",
                 "Appearance & Controls",
+                "Persona & GF Mode",
                 "Admin Sync, Updates & About"
             ),
             SettingsCategory.entries.map { it.title }

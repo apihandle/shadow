@@ -37,7 +37,13 @@ data class BrainMemoryEntity(
     val pinned: Boolean,
     val confidence: Float,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    /**
+     * Persona visibility (v1.5.23): SHARED_PREFS |
+     * NORMAL_ONLY | GF_ONLY. Legacy rows migrate to
+     * SHARED_PREFS.
+     */
+    val personaScope: String = "SHARED_PREFS"
 )
 
 @Dao
@@ -58,13 +64,19 @@ interface BrainMemoryDao {
     @Query("DELETE FROM brain_memories")
     suspend fun deleteAll()
 
+    @Query(
+        "DELETE FROM brain_memories " +
+            "WHERE personaScope = :scope"
+    )
+    suspend fun deleteByScope(scope: String): Int
+
     @Query("SELECT COUNT(*) FROM brain_memories")
     suspend fun count(): Int
 }
 
 @Database(
     entities = [BrainMemoryEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class NovaBrainDatabase : RoomDatabase() {
@@ -72,6 +84,24 @@ abstract class NovaBrainDatabase : RoomDatabase() {
     abstract fun brainMemoryDao(): BrainMemoryDao
 
     companion object {
+        /**
+         * v1 -> v2 (v1.5.23): personaScope column; every
+         * existing memory becomes SHARED_PREFS (visible in
+         * both modes, exactly as before).
+         */
+        val MIGRATION_1_2 =
+            object : androidx.room.migration.Migration(1, 2) {
+                override fun migrate(
+                    db: androidx.sqlite.db.SupportSQLiteDatabase
+                ) {
+                    db.execSQL(
+                        "ALTER TABLE brain_memories ADD COLUMN " +
+                            "personaScope TEXT NOT NULL " +
+                            "DEFAULT 'SHARED_PREFS'"
+                    )
+                }
+            }
+
         @Volatile
         private var instance: NovaBrainDatabase? = null
 
@@ -81,7 +111,8 @@ abstract class NovaBrainDatabase : RoomDatabase() {
                     context.applicationContext,
                     NovaBrainDatabase::class.java,
                     "nova_brain.db"
-                ).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2)
+                    .build().also { instance = it }
             }
     }
 }

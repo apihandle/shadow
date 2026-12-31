@@ -177,6 +177,23 @@ class AppContainer(application: ShadowApplication) {
         private set
 
     /**
+     * Persona settings mirror (v1.5.23), synced from
+     * DataStore; StateFlow drives GF pill / warm accent UI.
+     */
+    private val _personaSettings =
+        kotlinx.coroutines.flow.MutableStateFlow(
+            com.shadow.agent.persona.PersonaSettings()
+        )
+    val personaSettings:
+        kotlinx.coroutines.flow.StateFlow<
+            com.shadow.agent.persona.PersonaSettings> =
+        _personaSettings
+
+    val personaMode:
+        com.shadow.agent.persona.NovaPersonaMode
+        get() = _personaSettings.value.mode
+
+    /**
      * Offline TTS fallback (v1.5.10): speaks LocalCommandRouter
      * confirmations and the Audio Flashcard Quiz with zero
      * quota. Declared before init so the prefs collector below
@@ -274,6 +291,11 @@ class AppContainer(application: ShadowApplication) {
                         com.shadow.agent.overlay.CursorTheme
                             .fromName(prefs.cursorTheme)
                     )
+                // Persona (v1.5.23): mirror + push prompt /
+                // voice / tool gate into Live; reconnects
+                // only when something actually changed.
+                _personaSettings.value = prefs.persona
+                syncPersonaToLive(prefs.persona, prefs)
             }
         }
         // Nova Brain extraction (v1.5.19): finished USER turns
@@ -283,13 +305,31 @@ class AppContainer(application: ShadowApplication) {
             val seenTurnIds = mutableSetOf<String>()
             geminiLiveClient.messages.collect { messages ->
                 for (message in messages) {
-                    if (message.role ==
-                        com.shadow.agent.live.ChatRole.USER &&
-                        !message.partial &&
+                    if (!message.partial &&
                         seenTurnIds.add(message.id)
                     ) {
-                        brainTurnExtractor
-                            .onUserTurn(message.text)
+                        // Separate voice logs (v1.5.23):
+                        // persisted under the active mode.
+                        val modeAtTurn = personaMode
+                        applicationScope.launch {
+                            runCatching {
+                                personaChatRepository
+                                    .appendVoiceLog(
+                                        modeAtTurn,
+                                        message.role ==
+                                            com.shadow.agent.live
+                                                .ChatRole.USER,
+                                        message.text
+                                    )
+                            }
+                        }
+                        if (message.role ==
+                            com.shadow.agent.live
+                                .ChatRole.USER
+                        ) {
+                            brainTurnExtractor
+                                .onUserTurn(message.text)
+                        }
                     }
                 }
                 if (seenTurnIds.size > 500) {
@@ -599,8 +639,29 @@ class AppContainer(application: ShadowApplication) {
     val brainTurnExtractor:
         com.shadow.agent.brain.BrainTurnExtractor by lazy {
         com.shadow.agent.brain.BrainTurnExtractor(
-            novaBrainRepository, applicationScope
+            novaBrainRepository, applicationScope,
+            modeProvider = { personaMode },
+            gfAutoRemember = {
+                _personaSettings.value.autoRemember
+            },
+            gfLearner = { turns -> gfMemoryLearner.learn(turns) }
         )
+    }
+
+    /** Persona-partitioned chat + voice logs (v1.5.23). */
+    val personaChatRepository:
+        com.shadow.agent.persona.PersonaChatRepository
+        by lazy {
+            com.shadow.agent.persona.PersonaChatRepository
+                .create(appContext)
+        }
+
+    /** Batched GF auto-learn via flash-lite (v1.5.23). */
+    val gfMemoryLearner:
+        com.shadow.agent.persona.GfMemoryLearner by lazy {
+        com.shadow.agent.persona.GfMemoryLearner(
+            novaBrainRepository
+        ) { apiKeyStore.apiKey().orEmpty() }
     }
 
     /**
@@ -623,7 +684,28 @@ class AppContainer(application: ShadowApplication) {
         GeminiLiveClient(
             scope = applicationScope,
             audioEngine = audioEngine,
-            toolExecutor = { call -> toolExecutor.execute(call) },
+            toolExecutor = { call ->
+                // GF tool gate (v1.5.23): defence in depth —
+                // setup already omits declarations when phone
+                // control is OFF in GF mode; execution is
+                // refused here too, honestly, never faked.
+                val persona = _personaSettings.value
+                if (!com.shadow.agent.persona.PersonaLogic
+                        .toolAllowed(
+                            call.name, persona.mode,
+                            persona.phoneControlInGf
+                        )
+                ) {
+                    com.shadow.agent.live.ToolOutcome(
+                        com.shadow.agent.live
+                            .ToolDecision.BLOCKED,
+                        com.shadow.agent.persona.PersonaLogic
+                            .toolBlockedMessage(persona)
+                    )
+                } else {
+                    toolExecutor.execute(call)
+                }
+            },
             onEmergencyStop = {
                 toolExecutor.emergencyStop()
                 stopOfflineTtsIfCreated()
@@ -632,7 +714,11 @@ class AppContainer(application: ShadowApplication) {
             networkMonitor = networkMonitor,
             audioRouter = audioRouter,
             brainContextProvider = {
-                novaBrainRepository.contextBlock("")
+                // Scoped injection (v1.5.23): GF_ONLY only
+                // in GF, NORMAL_ONLY only in Normal.
+                novaBrainRepository.contextBlock(
+                    "", personaMode
+                )
             },
             onUserInstruction = { text, startedAtMs ->
                 toolExecutor.noteUserInstruction(
@@ -677,6 +763,16 @@ class AppContainer(application: ShadowApplication) {
     fun handleUserText(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        // Persona switch (v1.5.23): exact phrases both
+        // ways, handled locally before router/Live.
+        val switchTo = com.shadow.agent.persona.PersonaLogic
+            .detectSwitch(trimmed)
+        if (switchTo != null && switchTo != personaMode) {
+            applicationScope.launch {
+                switchPersonaMode(switchTo, trimmed)
+            }
+            return
+        }
         // Real user instruction (v1.5.22): resumes the
         // emergency latch, records exact-instruction
         // provenance for confirmations.
@@ -740,6 +836,113 @@ class AppContainer(application: ShadowApplication) {
         AppUpdateManager(appContext, preferencesStore, applicationScope)
     }
 
+    /**
+     * Pushes persona prompt/voice/tool-gate into the Live
+     * client (v1.5.23). GF prompt carries mood continuity
+     * from recent GF voice logs (best-effort, cached read
+     * is async so the note refreshes on switch/connect).
+     */
+    @Volatile
+    private var gfMoodNote: String? = null
+
+    fun syncPersonaToLive(
+        persona: com.shadow.agent.persona.PersonaSettings,
+        prefs: com.shadow.agent.core.ShadowPreferences
+    ) {
+        val prompt = if (persona.mode.isGf) {
+            com.shadow.agent.persona.GfPersonaPromptBuilder
+                .build(persona, gfMoodNote)
+        } else {
+            ""
+        }
+        val voice = if (persona.mode.isGf) {
+            persona.gfVoice
+        } else {
+            prefs.voicePreset
+        }
+        geminiLiveClient.setPersonaMode(
+            mode = persona.mode,
+            prompt = prompt,
+            toolsEnabledInGf = persona.phoneControlInGf,
+            voiceName = voice
+        )
+    }
+
+    /**
+     * Switches persona mode (v1.5.23) from voice/text/
+     * Settings: persists, reconnects Live with the new
+     * prompt/voice/tools (client handles it when live),
+     * swaps chat/voice threads, and confirms + greets in
+     * the new persona. No-op when already in [target].
+     */
+    suspend fun switchPersonaMode(
+        target: com.shadow.agent.persona.NovaPersonaMode,
+        sourceText: String? = null
+    ): Boolean {
+        val prefs = preferencesStore.preferences.first()
+        if (prefs.persona.mode == target) return false
+        if (target.isGf) {
+            // Mood continuity from recent GF voice logs.
+            gfMoodNote = runCatching {
+                val logs = personaChatRepository.voiceLogs(
+                    com.shadow.agent.persona
+                        .NovaPersonaMode.GF, limit = 40
+                )
+                com.shadow.agent.persona.PersonaLogic
+                    .lastMoodNote(
+                        logs.filter { it.fromUser }
+                            .map { it.text }
+                    )
+            }.getOrNull()
+        }
+        val updated = prefs.persona.copy(mode = target)
+        val greeting = com.shadow.agent.persona.PersonaLogic
+            .switchGreeting(target, updated)
+        // Greeting lands in the NEW mode's chat thread
+        // BEFORE the mode flip is published, so the Chat
+        // tab's thread reload already includes it.
+        runCatching {
+            personaChatRepository.appendChat(
+                target, fromUser = false, text = greeting
+            )
+        }
+        preferencesStore.setPersonaMode(target)
+        _personaSettings.value = updated
+        runCatching {
+            novaBrainRepository.refreshContext("", target)
+        }
+        syncPersonaToLive(updated, prefs)
+        geminiLiveClient.appendLocalExchange(
+            sourceText ?: "Mode switch", greeting
+        )
+        if (geminiLiveClient.connectionState.value !=
+            com.shadow.agent.live.ConnectionState.CONNECTED &&
+            geminiLiveClient.connectionState.value !=
+            com.shadow.agent.live.ConnectionState.CONNECTING
+        ) {
+            offlineTts.speak(greeting, flush = true)
+        }
+        return true
+    }
+
+    /**
+     * Clear GF Chat & Memory (v1.5.23): GF chat thread,
+     * GF voice logs and GF_ONLY memories only. Normal
+     * chat/memory and SHARED_PREFS are untouched.
+     */
+    suspend fun clearGfData() {
+        personaChatRepository.clearMode(
+            com.shadow.agent.persona.NovaPersonaMode.GF
+        )
+        novaBrainRepository.wipeScope(
+            com.shadow.agent.persona.PersonaScope.GF_ONLY
+        )
+        geminiLiveClient.clearPersonaThread(
+            com.shadow.agent.persona.NovaPersonaMode.GF
+        )
+        gfMoodNote = null
+    }
+
     /** Connects using the saved key + Settings model/voice choices. */
     fun connectLive() {
         // An explicit session start leaves standby (v1.5.19).
@@ -747,9 +950,24 @@ class AppContainer(application: ShadowApplication) {
         applicationScope.launch {
             val prefs = preferencesStore.preferences.first()
             val key = apiKeyStore.apiKey().orEmpty()
-            // Warm the Brain cache so setup carries memories.
-            runCatching { novaBrainRepository.refreshContext() }
-            geminiLiveClient.connect(key, prefs.liveModel, prefs.voicePreset)
+            _personaSettings.value = prefs.persona
+            syncPersonaToLive(prefs.persona, prefs)
+            // Warm the Brain cache so setup carries memories
+            // scoped to the active persona.
+            runCatching {
+                novaBrainRepository.refreshContext(
+                    "", prefs.persona.mode
+                )
+            }
+            // Separate GF Live voice (v1.5.23).
+            val voice = if (prefs.persona.mode.isGf) {
+                prefs.persona.gfVoice
+            } else {
+                prefs.voicePreset
+            }
+            geminiLiveClient.connect(
+                key, prefs.liveModel, voice
+            )
         }
     }
     init {
@@ -767,6 +985,26 @@ class AppContainer(application: ShadowApplication) {
                     it.role ==
                         com.shadow.agent.live.ChatRole.USER
                 } ?: return@collect
+                // Persona switch by voice (v1.5.23): exact
+                // phrases, both ways, from the transcript.
+                val switchTo = com.shadow.agent.persona
+                    .PersonaLogic.detectSwitch(lastUser.text)
+                if (switchTo != null &&
+                    switchTo != personaMode &&
+                    !lastUser.partial
+                ) {
+                    val nowMs = System.currentTimeMillis()
+                    if (lastUser.text != lastHandledText ||
+                        nowMs - lastHandledAtMs >= 15_000L
+                    ) {
+                        lastHandledText = lastUser.text
+                        lastHandledAtMs = nowMs
+                        switchPersonaMode(
+                            switchTo, lastUser.text
+                        )
+                    }
+                    return@collect
+                }
                 if (!com.shadow.agent.invocation
                         .SleepCommandLogic
                         .isSleepCommand(lastUser.text)

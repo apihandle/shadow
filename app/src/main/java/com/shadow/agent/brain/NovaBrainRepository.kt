@@ -1,6 +1,8 @@
 package com.shadow.agent.brain
 
 import android.content.Context
+import com.shadow.agent.persona.NovaPersonaMode
+import com.shadow.agent.persona.PersonaScope
 import com.shadow.agent.security.VaultCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -84,16 +86,23 @@ class NovaBrainRepository(
      */
     suspend fun search(
         query: String,
-        limit: Int = DEFAULT_SEARCH_LIMIT
-    ): List<BrainMemory> = searchPage(query, limit, offset = 0).items
+        limit: Int = DEFAULT_SEARCH_LIMIT,
+        mode: NovaPersonaMode = NovaPersonaMode.NORMAL
+    ): List<BrainMemory> =
+        searchPage(query, limit, offset = 0, mode = mode).items
 
     /** Paginated [search] with the full match count. */
     suspend fun searchPage(
         query: String,
         limit: Int = DEFAULT_SEARCH_LIMIT,
-        offset: Int = 0
+        offset: Int = 0,
+        mode: NovaPersonaMode = NovaPersonaMode.NORMAL
     ): Page {
-        val all = loadAll()
+        // Persona scope (v1.5.23): GF_ONLY never surfaces
+        // in Normal search, NORMAL_ONLY never in GF.
+        val all = loadAll().filter {
+            it.personaScope.visibleIn(mode)
+        }
         val candidates = candidatesFor(all, query)
         val ranked = BrainLogic.rank(
             candidates, query, clock(),
@@ -107,17 +116,24 @@ class NovaBrainRepository(
      * tokens; blank query returns everything, newest first.
      * Compatibility wrapper; see [historyPage] for totals.
      */
-    suspend fun history(query: String): List<BrainMemory> =
-        historyPage(query, limit = BrainLogic.MAX_MEMORIES, offset = 0)
-            .items
+    suspend fun history(
+        query: String,
+        mode: NovaPersonaMode = NovaPersonaMode.NORMAL
+    ): List<BrainMemory> = historyPage(
+        query, limit = BrainLogic.MAX_MEMORIES, offset = 0,
+        mode = mode
+    ).items
 
     /** Paginated [history] with the full match count. */
     suspend fun historyPage(
         query: String,
         limit: Int = DEFAULT_SEARCH_LIMIT,
-        offset: Int = 0
+        offset: Int = 0,
+        mode: NovaPersonaMode = NovaPersonaMode.NORMAL
     ): Page {
-        val all = loadAll()
+        val all = loadAll().filter {
+            it.personaScope.visibleIn(mode)
+        }
         val matched = candidatesFor(all, query)
             .sortedByDescending { it.updatedAt }
         return pageOf(matched, limit, offset)
@@ -172,8 +188,11 @@ class NovaBrainRepository(
         category: String,
         text: String,
         pinned: Boolean = false,
-        id: Long = 0L
-    ): Long = upsertInternal(category, text, pinned, id, 0.9f)
+        id: Long = 0L,
+        personaScope: PersonaScope = PersonaScope.SHARED_PREFS
+    ): Long = upsertInternal(
+        category, text, pinned, id, 0.9f, personaScope
+    )
 
     suspend fun delete(id: Long): Boolean =
         withContext(Dispatchers.IO) {
@@ -224,7 +243,8 @@ class NovaBrainRepository(
                 pinned = BrainLogic.normalize(candidate.text) in
                     pinnedTexts,
                 id = 0L,
-                confidence = candidate.confidence
+                confidence = candidate.confidence,
+                personaScope = candidate.personaScope
             )
             if (id > 0L) written++
         }
@@ -243,6 +263,27 @@ class NovaBrainRepository(
         }
     }
 
+    /**
+     * Deletes only [scope] memories (Clear GF Chat & Memory
+     * wipes GF_ONLY; SHARED/NORMAL rows untouched).
+     */
+    suspend fun wipeScope(scope: PersonaScope): Int =
+        withContext(Dispatchers.IO) {
+            writeMutex.withLock {
+                val removed = dao.deleteByScope(
+                    PersonaScope.encode(scope)
+                )
+                if (removed > 0) {
+                    val kept = cache.filterNot {
+                        it.personaScope == scope
+                    }
+                    cache = kept
+                    tokenIndex = buildIndex(kept)
+                }
+                removed
+            }
+        }
+
     suspend fun stats(): BrainStats {
         val all = loadAll()
         return BrainStats(
@@ -260,27 +301,67 @@ class NovaBrainRepository(
      * memories exist). Call [refreshContext] once after process
      * start (connectLive does) so the cache is warm.
      */
-    fun contextBlock(query: String): String =
-        BrainLogic.contextBlockFrom(cache, query, clock())
+    fun contextBlock(
+        query: String,
+        mode: NovaPersonaMode = NovaPersonaMode.NORMAL
+    ): String = BrainLogic.contextBlockFrom(
+        cache, query, clock(), mode = mode
+    )
 
     /** Loads/decrypts the cache, then returns [contextBlock]. */
-    suspend fun refreshContext(query: String = ""): String {
+    suspend fun refreshContext(
+        query: String = "",
+        mode: NovaPersonaMode = NovaPersonaMode.NORMAL
+    ): String {
         loadAll()
-        return contextBlock(query)
+        return contextBlock(query, mode)
     }
 
     val isCacheLoaded: Boolean get() = cacheLoaded
 
     // ---- Extraction --------------------------------------------------
 
-    /** Extract + store candidates from one finished user turn. */
-    suspend fun ingestUserTurn(userTurn: String): Int {
+    /**
+     * Extract + store candidates from one finished user
+     * turn, scoped to the mode it was said in (v1.5.23):
+     * GF turns learn GF_ONLY, Normal turns NORMAL_ONLY.
+     * Profile facts (name/class) stay SHARED_PREFS.
+     */
+    suspend fun ingestUserTurn(
+        userTurn: String,
+        mode: NovaPersonaMode = NovaPersonaMode.NORMAL
+    ): Int {
         var written = 0
         for (candidate in BrainLogic.extractCandidates(userTurn)) {
+            val scope = if (
+                candidate.category == BrainCategories.PROFILE
+            ) {
+                PersonaScope.SHARED_PREFS
+            } else {
+                PersonaScope.forMode(mode)
+            }
             val id = upsertInternal(
                 candidate.category, candidate.text,
                 pinned = false, id = 0L,
-                confidence = candidate.confidence
+                confidence = candidate.confidence,
+                personaScope = scope
+            )
+            if (id > 0L) written++
+        }
+        return written
+    }
+
+    /** Store pre-extracted candidates (GF flash-lite batch). */
+    suspend fun ingestCandidates(
+        candidates: List<BrainCandidate>
+    ): Int {
+        var written = 0
+        for (candidate in candidates) {
+            val id = upsertInternal(
+                candidate.category, candidate.text,
+                pinned = false, id = 0L,
+                confidence = candidate.confidence,
+                personaScope = candidate.personaScope
             )
             if (id > 0L) written++
         }
@@ -294,9 +375,12 @@ class NovaBrainRepository(
         text: String,
         pinned: Boolean,
         id: Long,
-        confidence: Float
+        confidence: Float,
+        personaScope: PersonaScope = PersonaScope.SHARED_PREFS
     ): Long = withContext(Dispatchers.IO) {
-        upsertInternalIo(category, text, pinned, id, confidence)
+        upsertInternalIo(
+            category, text, pinned, id, confidence, personaScope
+        )
     }
 
     private suspend fun upsertInternalIo(
@@ -304,7 +388,8 @@ class NovaBrainRepository(
         text: String,
         pinned: Boolean,
         id: Long,
-        confidence: Float
+        confidence: Float,
+        personaScope: PersonaScope = PersonaScope.SHARED_PREFS
     ): Long {
         val cleanCategory = BrainCategories.sanitize(category)
         val cleanText = BrainLogic.sanitizeText(text) ?: return -1L
@@ -314,7 +399,10 @@ class NovaBrainRepository(
             val target = when {
                 id > 0L -> existing.firstOrNull { it.id == id }
                 else -> BrainLogic.findDuplicate(
-                    existing, cleanCategory, cleanText
+                    existing.filter {
+                        it.personaScope == personaScope
+                    },
+                    cleanCategory, cleanText
                 )
             }
             val now = clock()
@@ -341,7 +429,10 @@ class NovaBrainRepository(
                         textIv = sealed.ivBase64,
                         pinned = newPinned,
                         confidence = newConfidence,
-                        updatedAt = now
+                        updatedAt = now,
+                        personaScope = PersonaScope.encode(
+                            target.personaScope
+                        )
                     )
                 )
                 result = target.copy(
@@ -371,7 +462,10 @@ class NovaBrainRepository(
                         pinned = pinned,
                         confidence = confidence.coerceIn(0f, 1f),
                         createdAt = now,
-                        updatedAt = now
+                        updatedAt = now,
+                        personaScope = PersonaScope.encode(
+                            personaScope
+                        )
                     )
                 )
                 result = BrainMemory(
@@ -380,7 +474,8 @@ class NovaBrainRepository(
                     text = cleanText,
                     pinned = pinned,
                     confidence = confidence.coerceIn(0f, 1f),
-                    updatedAt = now
+                    updatedAt = now,
+                    personaScope = personaScope
                 )
             }
             // Incremental cache/index update: no full re-decrypt
@@ -417,7 +512,10 @@ class NovaBrainRepository(
                 text = text,
                 pinned = entity.pinned,
                 confidence = entity.confidence,
-                updatedAt = entity.updatedAt
+                updatedAt = entity.updatedAt,
+                personaScope = PersonaScope.decode(
+                    entity.personaScope
+                )
             )
         }
         cache = memories
@@ -513,15 +611,29 @@ class NovaBrainRepository(
 class BrainTurnExtractor(
     private val repository: NovaBrainRepository,
     private val scope: CoroutineScope,
-    private val debounceMs: Long = 4_000L
+    private val debounceMs: Long = 4_000L,
+    /** Active persona mode at turn time (v1.5.23). */
+    private val modeProvider: () -> NovaPersonaMode =
+        { NovaPersonaMode.NORMAL },
+    /** GF auto-remember toggle; Normal always learns. */
+    private val gfAutoRemember: () -> Boolean = { true },
+    /**
+     * Optional batched GF learner (flash-lite); when set,
+     * GF turns go there instead of local extraction.
+     */
+    private val gfLearner: (suspend (List<String>) -> Int)? =
+        null
 ) {
     private var pendingJob: Job? = null
-    private val pendingTurns = mutableListOf<String>()
+    private val pendingTurns =
+        mutableListOf<Pair<String, NovaPersonaMode>>()
 
     fun onUserTurn(text: String) {
         val turn = text.trim()
         if (turn.isEmpty()) return
-        synchronized(pendingTurns) { pendingTurns += turn }
+        val mode = modeProvider()
+        if (mode.isGf && !gfAutoRemember()) return
+        synchronized(pendingTurns) { pendingTurns += turn to mode }
         pendingJob?.cancel()
         pendingJob = scope.launch(Dispatchers.IO) {
             delay(debounceMs)
@@ -537,8 +649,25 @@ class BrainTurnExtractor(
             copy
         }
         var written = 0
-        for (turn in turns) {
-            written += repository.ingestUserTurn(turn)
+        val gfTurns = turns.filter { it.second.isGf }
+            .map { it.first }
+        if (gfTurns.isNotEmpty()) {
+            val learner = gfLearner
+            written += if (learner != null) {
+                runCatching { learner(gfTurns) }
+                    .getOrDefault(0)
+            } else {
+                gfTurns.sumOf {
+                    repository.ingestUserTurn(
+                        it, NovaPersonaMode.GF
+                    )
+                }
+            }
+        }
+        for ((turn, mode) in turns) {
+            if (!mode.isGf) {
+                written += repository.ingestUserTurn(turn, mode)
+            }
         }
         return written
     }

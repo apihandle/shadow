@@ -1,7 +1,8 @@
 package com.shadow.agent.ui.settings
 
 /**
- * Categorized Settings hub (v1.5.19): seven sub-screens, no
+ * Categorized Settings hub (v1.5.19, Persona v1.5.23):
+ * eight sub-screens, no
  * single dump page. Every existing settings section is mapped
  * to exactly one category (see [SettingsCategory.sections]);
  * a section with no mapping must not be rendered as a dead row.
@@ -48,6 +49,11 @@ enum class SettingsCategory(
         "Appearance & Controls",
         "Light/dark, dynamic colour, haptics, cursor",
         listOf("Appearance & Accessibility", "Cursor Style")
+    ),
+    PERSONA_GF(
+        "Persona & GF Mode",
+        "Normal / GF mode, GF name, voice, vibe, memory",
+        listOf("Persona & GF Mode")
     ),
     ADMIN_UPDATES_ABOUT(
         "Admin Sync, Updates & About",

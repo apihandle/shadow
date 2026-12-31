@@ -94,7 +94,15 @@ data class ShadowPreferences(
      * [ChatLogic.CHAT_MODEL]; a deprecated saved id auto-
      * migrates to it on every read (see PreferencesStore).
      */
-    val chatModel: String = ChatLogic.CHAT_MODEL
+    val chatModel: String = ChatLogic.CHAT_MODEL,
+    /**
+     * Persona mode + GF settings (v1.5.23): NORMAL/GF,
+     * GF name/nickname/voice/vibe/language, auto-remember
+     * (default ON), phone control in GF (default OFF),
+     * biometric protect GF chat (default OFF).
+     */
+    val persona: com.shadow.agent.persona.PersonaSettings =
+        com.shadow.agent.persona.PersonaSettings()
 )
 
 /** Jetpack DataStore wrapper for Shadow's non-secret settings. */
@@ -143,6 +151,31 @@ class PreferencesStore(
             // as the stale id.
             chatModel = ChatLogic.migrateChatModel(
                 stored[KEY_CHAT_MODEL]
+            ),
+            persona = com.shadow.agent.persona.PersonaSettings(
+                mode = com.shadow.agent.persona
+                    .NovaPersonaMode.decode(
+                        stored[KEY_PERSONA_MODE]
+                    ),
+                gfName = stored[KEY_GF_NAME]
+                    ?: com.shadow.agent.persona
+                        .PersonaSettings.DEFAULT_GF_NAME,
+                userNickname = stored[KEY_GF_NICKNAME] ?: "",
+                gfVoice = LiveProtocol.sanitizeVoice(
+                    stored[KEY_GF_VOICE]
+                        ?: com.shadow.agent.persona
+                            .PersonaSettings.DEFAULT_GF_VOICE
+                ),
+                vibe = com.shadow.agent.persona.GfVibe
+                    .decode(stored[KEY_GF_VIBE]),
+                language = com.shadow.agent.persona
+                    .GfLanguage.decode(stored[KEY_GF_LANGUAGE]),
+                autoRemember = stored[KEY_GF_AUTO_REMEMBER]
+                    ?: true,
+                phoneControlInGf =
+                    stored[KEY_GF_PHONE_CONTROL] ?: false,
+                biometricProtectGfChat =
+                    stored[KEY_GF_BIOMETRIC] ?: false
             )
         )
     }
@@ -302,6 +335,66 @@ class PreferencesStore(
         }
     }
 
+    // ---- Persona / GF mode (v1.5.23) ---------------------------
+
+    suspend fun setPersonaMode(
+        mode: com.shadow.agent.persona.NovaPersonaMode
+    ) {
+        dataStore.edit {
+            it[KEY_PERSONA_MODE] = com.shadow.agent.persona
+                .NovaPersonaMode.encode(mode)
+        }
+    }
+
+    suspend fun setGfName(name: String) {
+        dataStore.edit {
+            it[KEY_GF_NAME] = com.shadow.agent.persona
+                .PersonaSettings.sanitizeName(name)
+                ?: com.shadow.agent.persona.PersonaSettings
+                    .DEFAULT_GF_NAME
+        }
+    }
+
+    suspend fun setGfNickname(nickname: String) {
+        dataStore.edit {
+            val clean = com.shadow.agent.persona
+                .PersonaSettings.sanitizeName(nickname)
+            if (clean == null) it.remove(KEY_GF_NICKNAME)
+            else it[KEY_GF_NICKNAME] = clean
+        }
+    }
+
+    suspend fun setGfVoice(voice: String) {
+        dataStore.edit {
+            it[KEY_GF_VOICE] =
+                LiveProtocol.sanitizeVoice(voice)
+        }
+    }
+
+    suspend fun setGfVibe(
+        vibe: com.shadow.agent.persona.GfVibe
+    ) {
+        dataStore.edit { it[KEY_GF_VIBE] = vibe.name }
+    }
+
+    suspend fun setGfLanguage(
+        language: com.shadow.agent.persona.GfLanguage
+    ) {
+        dataStore.edit { it[KEY_GF_LANGUAGE] = language.name }
+    }
+
+    suspend fun setGfAutoRemember(enabled: Boolean) {
+        dataStore.edit { it[KEY_GF_AUTO_REMEMBER] = enabled }
+    }
+
+    suspend fun setGfPhoneControl(enabled: Boolean) {
+        dataStore.edit { it[KEY_GF_PHONE_CONTROL] = enabled }
+    }
+
+    suspend fun setGfBiometricProtect(enabled: Boolean) {
+        dataStore.edit { it[KEY_GF_BIOMETRIC] = enabled }
+    }
+
     companion object {
         const val DEFAULT_CURSOR_THEME = "MINIMAL_WHITE"
 
@@ -383,5 +476,23 @@ class PreferencesStore(
             stringPreferencesKey("soft_voice_boost")
         private val KEY_TELEMETRY_OPT_IN =
             booleanPreferencesKey("telemetry_opt_in")
+        private val KEY_PERSONA_MODE =
+            stringPreferencesKey("persona_mode")
+        private val KEY_GF_NAME =
+            stringPreferencesKey("gf_name")
+        private val KEY_GF_NICKNAME =
+            stringPreferencesKey("gf_user_nickname")
+        private val KEY_GF_VOICE =
+            stringPreferencesKey("gf_voice")
+        private val KEY_GF_VIBE =
+            stringPreferencesKey("gf_vibe")
+        private val KEY_GF_LANGUAGE =
+            stringPreferencesKey("gf_language")
+        private val KEY_GF_AUTO_REMEMBER =
+            booleanPreferencesKey("gf_auto_remember")
+        private val KEY_GF_PHONE_CONTROL =
+            booleanPreferencesKey("gf_phone_control")
+        private val KEY_GF_BIOMETRIC =
+            booleanPreferencesKey("gf_biometric_protect")
     }
 }

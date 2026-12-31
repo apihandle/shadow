@@ -50,6 +50,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -141,6 +142,12 @@ internal class ChatTabState {
     val statusState = mutableStateOf<String?>(null)
     val savedIdsState = mutableStateOf<Set<String>>(emptySet())
     val attachMenuOpenState = mutableStateOf(false)
+    /** Persona partition the loaded turns belong to. */
+    val loadedModeState =
+        mutableStateOf<com.shadow.agent.persona
+            .NovaPersonaMode?>(null)
+    /** Biometric unlock for protected GF chat (per entry). */
+    val gfUnlockedState = mutableStateOf(false)
 
     /**
      * Survives tab switches; cancelled only with the root.
@@ -191,6 +198,48 @@ fun ChatScreen(
     var savedIds by state.savedIdsState
     // One shared Brain instance (same cache as Live/Brain tab).
     val brainRepository = container.novaBrainRepository
+    val persona by container.personaSettings.collectAsState()
+    val personaMode = persona.mode
+    // Separate chat threads (v1.5.23): turns are loaded
+    // from the Room partition of the ACTIVE mode only;
+    // switching mode swaps the whole thread, draft and
+    // attachments never cross over.
+    LaunchedEffect(personaMode) {
+        if (state.loadedModeState.value == personaMode) {
+            return@LaunchedEffect
+        }
+        val firstLoad = state.loadedModeState.value == null
+        state.loadedModeState.value = personaMode
+        if (!personaMode.isGf) {
+            state.gfUnlockedState.value = false
+        }
+        if (!firstLoad) {
+            attachments.forEach {
+                it.file.delete()
+                it.thumbnail?.recycle()
+            }
+            attachments = emptyList()
+            input = ""
+            savedIds = emptySet()
+        }
+        val history = runCatching {
+            container.personaChatRepository
+                .chatHistory(personaMode)
+        }.getOrDefault(emptyList())
+        // Only replace when still on the same mode and not
+        // mid-send in it.
+        if (state.loadedModeState.value == personaMode &&
+            !sending
+        ) {
+            turns = history.map { turn ->
+                ChatTurnUi(
+                    id = "persona-${turn.id}",
+                    fromUser = turn.fromUser,
+                    text = turn.text
+                )
+            }
+        }
+    }
     val listState = rememberLazyListState()
 
     LaunchedEffect(turns.size, turns.lastOrNull()?.text?.length) {
@@ -304,6 +353,18 @@ fun ChatScreen(
     fun send() {
         val text = input.trim()
         if (sending || (text.isEmpty() && attachments.isEmpty())) return
+        // Persona switch by text (v1.5.23), both ways.
+        val switchTo = com.shadow.agent.persona.PersonaLogic
+            .detectSwitch(text)
+        if (switchTo != null && switchTo != personaMode &&
+            attachments.isEmpty()
+        ) {
+            input = ""
+            scope.launch {
+                container.switchPersonaMode(switchTo, text)
+            }
+            return
+        }
         val apiKey = container.apiKeyStore.apiKey().orEmpty()
         if (apiKey.isBlank()) {
             status = "Pehle Gemini API key add karo."
@@ -359,11 +420,38 @@ fun ChatScreen(
                 // PreferencesStore); no layout change.
                 val chatModel = container.preferencesStore
                     .preferences.first().chatModel
+                // Partitioned history (v1.5.23): user turn
+                // saved under the active mode only.
+                runCatching {
+                    container.personaChatRepository.appendChat(
+                        personaMode, fromUser = true,
+                        text = text.ifBlank {
+                            "Attachment bheja tha."
+                        }
+                    )
+                }
+                // GF prompt + GF-scoped Brain context in GF
+                // mode; Normal gets its own scoped context.
+                val brainContext = runCatching {
+                    brainRepository.refreshContext(
+                        text, personaMode
+                    )
+                }.getOrDefault("")
+                val systemInstruction = if (personaMode.isGf) {
+                    com.shadow.agent.persona
+                        .GfPersonaPromptBuilder
+                        .build(persona) +
+                        if (brainContext.isBlank()) ""
+                        else "\n\n" + brainContext
+                } else {
+                    brainContext
+                }
                 when (val result = GeminiChatClient.stream(
                     apiKey = apiKey,
                     history = history,
                     parts = parts,
                     model = chatModel,
+                    systemInstruction = systemInstruction,
                     onDelta = { delta ->
                         scope.launch(Dispatchers.Main) {
                             turns = turns.map { turn ->
@@ -383,6 +471,22 @@ fun ChatScreen(
                             } else {
                                 turn
                             }
+                        }
+                        runCatching {
+                            container.personaChatRepository
+                                .appendChat(
+                                    personaMode,
+                                    fromUser = false,
+                                    text = result.fullText
+                                )
+                        }
+                        // GF auto-learn from this user turn.
+                        if (personaMode.isGf &&
+                            persona.autoRemember &&
+                            text.isNotBlank()
+                        ) {
+                            container.brainTurnExtractor
+                                .onUserTurn(text)
                         }
                     }
                     is GeminiChatClient.Result.Failed -> {
@@ -441,13 +545,121 @@ fun ChatScreen(
             .fillMaxSize()
             .padding(horizontal = 20.dp, vertical = 12.dp)
     ) {
-        Text(
-            "Chat",
-            color = palette.textPrimary,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Chat",
+                color = palette.textPrimary,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.size(10.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (personaMode.isGf) {
+                            com.shadow.agent.ui.settings
+                                .GfAccent.copy(alpha = 0.18f)
+                        } else {
+                            palette.surfaceRaised
+                        }
+                    )
+                    .padding(
+                        horizontal = 10.dp, vertical = 5.dp
+                    )
+            ) {
+                Text(
+                    com.shadow.agent.persona.PersonaLogic
+                        .pillLabel(personaMode, persona),
+                    color = if (personaMode.isGf) {
+                        com.shadow.agent.ui.settings.GfAccent
+                    } else {
+                        palette.textSecondary
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
         Spacer(Modifier.height(10.dp))
+
+        // Biometric protect GF chat (v1.5.23).
+        if (personaMode.isGf &&
+            persona.biometricProtectGfChat &&
+            !state.gfUnlockedState.value
+        ) {
+            Box(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment =
+                        Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        "GF chat protected hai.",
+                        color = palette.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Kholne ke liye biometric confirm karo.",
+                        color = palette.textSecondary,
+                        fontSize = 14.sp
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                com.shadow.agent.ui.settings
+                                    .GfAccent
+                            )
+                            .clickable {
+                                scope.launch {
+                                    val ok = com.shadow.agent
+                                        .security.BiometricGate
+                                        .authenticate(
+                                            context,
+                                            "GF chat kholo"
+                                        )
+                                    if (ok) {
+                                        state.gfUnlockedState
+                                            .value = true
+                                    } else {
+                                        status = "Biometric " +
+                                            "confirm nahi hua."
+                                    }
+                                }
+                            }
+                            .padding(
+                                horizontal = 22.dp,
+                                vertical = 13.dp
+                            )
+                    ) {
+                        Text(
+                            "Unlock karo",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    status?.let { message ->
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            message,
+                            color = palette.accent,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+            return@Column
+        }
 
         if (turns.isEmpty()) {
             Box(
@@ -487,7 +699,14 @@ fun ChatScreen(
                                         category = "OBSERVATION",
                                         text = turn.text,
                                         pinned = false,
-                                        id = 0L
+                                        id = 0L,
+                                        personaScope =
+                                            com.shadow.agent
+                                                .persona
+                                                .PersonaScope
+                                                .forMode(
+                                                    personaMode
+                                                )
                                     )
                                 }.onSuccess { id ->
                                     if (id <= 0L) {

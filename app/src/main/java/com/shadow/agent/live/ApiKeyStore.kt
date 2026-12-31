@@ -139,6 +139,6 @@ class ApiKeyStore(context: Context) {
 
     companion object {
         private const val FILE_NAME = "shadow_secure"
-        prefs.getString(KEY_API_KEY, null)?.takeIf { it.isNotBlank() }
+        private const val KEY_API_KEY = "api_key"
     }
 }

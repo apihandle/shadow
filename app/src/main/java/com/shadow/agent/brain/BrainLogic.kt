@@ -1,5 +1,7 @@
 package com.shadow.agent.brain
 
+import com.shadow.agent.persona.NovaPersonaMode
+import com.shadow.agent.persona.PersonaScope
 import com.shadow.agent.safety.SafetyGate
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -33,7 +35,9 @@ data class BrainMemory(
     val text: String,
     val pinned: Boolean,
     val confidence: Float,
-    val updatedAt: Long
+    val updatedAt: Long,
+    /** Persona visibility (v1.5.23); legacy rows SHARED. */
+    val personaScope: PersonaScope = PersonaScope.SHARED_PREFS
 )
 
 /** Aggregate counts for Settings / diagnostics. */
@@ -48,7 +52,8 @@ data class BrainStats(
 data class BrainCandidate(
     val category: String,
     val text: String,
-    val confidence: Float
+    val confidence: Float,
+    val personaScope: PersonaScope = PersonaScope.SHARED_PREFS
 )
 
 object BrainCategories {
@@ -516,18 +521,28 @@ object BrainLogic {
         memories: List<BrainMemory>,
         query: String,
         nowMs: Long,
-        maxChars: Int = CONTEXT_MAX_CHARS
+        maxChars: Int = CONTEXT_MAX_CHARS,
+        mode: NovaPersonaMode = NovaPersonaMode.NORMAL
     ): String {
         // Injection-side filter (v1.5.22): a memory stored
         // before the filter was strengthened must still never
-        // reach Gemini.
+        // reach Gemini. Persona scope (v1.5.23): GF_ONLY
+        // memories are injected ONLY in GF mode, NORMAL_ONLY
+        // only in Normal; SHARED_PREFS in both.
         val safeMemories = memories.filter {
-            !containsSecret(it.text)
+            !containsSecret(it.text) &&
+                it.personaScope.visibleIn(mode)
         }
         if (safeMemories.isEmpty()) return ""
-        val header = "NOVA BRAIN — long-term memories about " +
-            "the user. Use only when relevant; do not recite " +
-            "them unprompted:\n"
+        val header = if (mode.isGf) {
+            "GF BRAIN — uski pasand, na-pasand, routine aur " +
+                "inside jokes. Natural tareeke se use karo, " +
+                "list mat padho:\n"
+        } else {
+            "NOVA BRAIN — long-term memories about " +
+                "the user. Use only when relevant; do not " +
+                "recite them unprompted:\n"
+        }
         val builder = StringBuilder(header)
         for (memory in rank(safeMemories, query, nowMs, limit = 40)) {
             val line = "- [${memory.category}] ${memory.text}\n"
@@ -544,6 +559,53 @@ object BrainLogic {
         } else {
             builder.toString().trimEnd()
         }
+    }
+
+    // ---- GF auto-learn extraction (v1.5.23) ------------------------
+    // Batched gemini-3.5-flash-lite extraction of likes /
+    // dislikes / routines / inside jokes from GF turns.
+    // Pure prompt + parse here; the network call and the
+    // GF_ONLY upsert live in GfMemoryLearner / repository.
+    // The privacy filter still applies on every upsert.
+
+    fun gfExtractionPrompt(userTurns: List<String>): String =
+        "Extract long-term facts about the user from these " +
+            "chat messages: likes, dislikes, daily routines, " +
+            "inside jokes, favourite things, mood patterns. " +
+            "Reply ONLY with a JSON array, max 5 items, each " +
+            "{\"category\":\"PREFERENCE|OBSERVATION|" +
+            "PERSON_CONTEXT|PROFILE\",\"text\":\"short fact " +
+            "in third person, e.g. User likes lo-fi\"}. " +
+            "Empty array [] if nothing durable. Never include " +
+            "passwords, OTP, PIN, phone numbers or secrets.\n" +
+            userTurns.joinToString("\n") { "- $it" }
+
+    /** Parses the flash-lite JSON array; malformed -> empty. */
+    fun parseGfExtraction(raw: String): List<BrainCandidate> {
+        val start = raw.indexOf('[')
+        val end = raw.lastIndexOf(']')
+        if (start < 0 || end <= start) return emptyList()
+        return runCatching {
+            val items = json.parseToJsonElement(
+                raw.substring(start, end + 1)
+            ).jsonArray
+            items.take(5).mapNotNull { element ->
+                val obj = element as? JsonObject
+                    ?: return@mapNotNull null
+                val text = obj["text"]?.jsonPrimitive
+                    ?.contentOrNull?.let { sanitizeText(it) }
+                    ?: return@mapNotNull null
+                BrainCandidate(
+                    category = BrainCategories.sanitize(
+                        obj["category"]?.jsonPrimitive
+                            ?.contentOrNull
+                    ),
+                    text = text,
+                    confidence = 0.8f,
+                    personaScope = PersonaScope.GF_ONLY
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 
     // ---- Export / import JSON ---------------------------------------
@@ -569,6 +631,12 @@ object BrainLogic {
                                     memory.confidence.toDouble()
                                 )
                                 put("updatedAt", memory.updatedAt)
+                            put(
+                                "personaScope",
+                                PersonaScope.encode(
+                                    memory.personaScope
+                                )
+                            )
                             }
                         )
                     }

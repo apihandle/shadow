@@ -330,8 +330,11 @@ fun HomeScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
         ) {
+            val persona by container.personaSettings
+                .collectAsState()
             TopBar(
                 palette = palette,
+                persona = persona,
                 standby = standby,
                 micActive = micActive || sttListening,
                 wakeRunning = wakeStatus.running,
@@ -482,6 +485,8 @@ fun HomeScreen(
 @Composable
 private fun TopBar(
     palette: ShadowPalette,
+    persona: com.shadow.agent.persona.PersonaSettings =
+        com.shadow.agent.persona.PersonaSettings(),
     standby: Boolean,
     micActive: Boolean,
     wakeRunning: Boolean,
@@ -512,6 +517,38 @@ private fun TopBar(
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold
             )
+            // Persona pill (v1.5.23): warm accent in GF
+            // mode, neutral in Normal.
+            Spacer(Modifier.size(10.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (persona.mode.isGf) {
+                            com.shadow.agent.ui.settings
+                                .GfAccent.copy(alpha = 0.18f)
+                        } else {
+                            palette.surfaceRaised
+                        }
+                    )
+                    .padding(
+                        horizontal = 10.dp, vertical = 5.dp
+                    )
+            ) {
+                Text(
+                    com.shadow.agent.persona.PersonaLogic
+                        .pillLabel(persona.mode, persona),
+                    color = if (persona.mode.isGf) {
+                        com.shadow.agent.ui.settings.GfAccent
+                    } else {
+                        palette.textSecondary
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             StatusPill(

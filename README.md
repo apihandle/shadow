@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.21 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.23 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -418,3 +418,27 @@ foreground or state proof.
   Flip/Flash/Freeze row + Start Live Vision/Stop primary.
 - Study Mode Exit button is single-line (maxLines=1,
   softWrap=false).
+
+## v1.5.23 — Persona & GF Mode
+
+- Settings -> Persona & GF Mode: Normal / GF mode toggle, GF name,
+  user nickname, separate GF Live voice (+preview/test), vibe chips
+  (Sweet & Caring / Funny & Teasing / Playful / Emotional & Cute
+  Drama), GF language (Hinglish/Hindi/English), auto-remember ON,
+  "Allow phone control in GF Mode" OFF by default, biometric protect
+  GF chat, Clear GF Chat & Memory (GF only, confirmed).
+- GF persona: caring close dost-companion, natural Hinglish, happy/
+  sad/funny/majak emotional range, mood matching + continuity,
+  remembers likes/dislikes. Hard limit: affectionate companionship
+  only — no sexual/intimate/adult content; such talk is deflected.
+- Full separation: chat history and voice logs are Room-partitioned
+  by personaMode (encrypted at rest); Brain memories carry
+  personaScope SHARED_PREFS / NORMAL_ONLY / GF_ONLY — GF memories
+  (auto-learned in batches via gemini-3.5-flash-lite) inject only
+  in GF mode, never Normal. Brain tab is scoped to the active mode.
+- Bidirectional voice/text switching ("gf mode me switch ho jao",
+  "jaan mode" / "simple mode me switch ho jao", "normal mode me
+  aa jao", ...): Live reconnects with the mode prompt/voice/tools,
+  chat thread swaps, persona confirms + greets. GF pill + warm
+  accent in UI. GF tools disabled by default (setup omits tool
+  declarations and execution is gated) unless phone control is on.

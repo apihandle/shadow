@@ -107,6 +107,26 @@ class GeminiLiveClient(
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
 
+    // Persona mode (v1.5.23): Normal and GF voice threads
+    // are separate partitions; _messages always shows the
+    // active mode's thread only.
+    @Volatile
+    var personaMode: com.shadow.agent.persona.NovaPersonaMode =
+        com.shadow.agent.persona.NovaPersonaMode.NORMAL
+        private set
+    @Volatile
+    private var gfPrompt: String = ""
+    @Volatile
+    private var gfToolsEnabled: Boolean = false
+    private val partitionedMessages =
+        mutableMapOf<com.shadow.agent.persona.NovaPersonaMode,
+            List<ChatMessage>>()
+
+    /** Tools may be declared/run in the active persona. */
+    val personaToolsEnabled: Boolean
+        get() = com.shadow.agent.persona.PersonaLogic
+            .toolsEnabled(personaMode, gfToolsEnabled)
+
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
@@ -401,6 +421,74 @@ class GeminiLiveClient(
             reconnectAttempts = 0
             networkMonitor?.start()
             openSocketLocked(includeSpeechConfig = true)
+        }
+    }
+
+    /**
+     * Switches persona mode (v1.5.23): swaps the voice
+     * thread partition, stores the GF prompt / tool gate /
+     * voice for setup, and reconnects a live session so
+     * the new prompt, voice and tool declarations apply.
+     * While disconnected it only stores for next connect.
+     * Returns true when the mode actually changed.
+     */
+    fun setPersonaMode(
+        mode: com.shadow.agent.persona.NovaPersonaMode,
+        prompt: String,
+        toolsEnabledInGf: Boolean,
+        voiceName: String
+    ): Boolean {
+        synchronized(lifecycleLock) {
+            val modeChanged = mode != personaMode
+            val changed = modeChanged ||
+                prompt != gfPrompt ||
+                toolsEnabledInGf != gfToolsEnabled ||
+                LiveProtocol.sanitizeVoice(voiceName) !=
+                    lastVoice
+            if (modeChanged) {
+                partitionedMessages[personaMode] =
+                    _messages.value
+                personaMode = mode
+                _messages.value =
+                    partitionedMessages[mode].orEmpty()
+            }
+            gfPrompt = prompt
+            gfToolsEnabled = toolsEnabledInGf
+            lastVoice = LiveProtocol.sanitizeVoice(voiceName)
+            val state = _connectionState.value
+            if (!changed || (state !=
+                    ConnectionState.CONNECTED &&
+                    state != ConnectionState.CONNECTING)
+            ) {
+                return modeChanged
+            }
+            if (lastApiKey.isNullOrBlank()) {
+                logEvent("persona_switch_no_key")
+                _errorMessage.value =
+                    "Mode badalne ke liye dobara connect karo."
+                return modeChanged
+            }
+            disconnectLocked(
+                reason = null, preserveWakeAudio = true
+            )
+            speechConfigFallbackTried = false
+            userWantsSession = true
+            reconnectAttempts = 0
+            networkMonitor?.start()
+            openSocketLocked(includeSpeechConfig = true)
+            return modeChanged
+        }
+    }
+
+    /** Drops one mode's in-memory voice thread (Clear GF). */
+    fun clearPersonaThread(
+        mode: com.shadow.agent.persona.NovaPersonaMode
+    ) {
+        synchronized(lifecycleLock) {
+            partitionedMessages.remove(mode)
+            if (personaMode == mode) {
+                _messages.value = emptyList()
+            }
         }
     }
 
@@ -977,7 +1065,10 @@ class GeminiLiveClient(
                     language = languageMode,
                     brainContext = runCatching {
                         brainContextProvider()
-                    }.getOrDefault("")
+                    }.getOrDefault(""),
+                    personaMode = personaMode,
+                    gfPrompt = gfPrompt,
+                    toolsEnabled = personaToolsEnabled
                 )
             } catch (error: Exception) {
                 logEvent("setup_build_failed",

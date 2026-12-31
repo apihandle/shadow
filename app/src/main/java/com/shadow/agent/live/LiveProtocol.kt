@@ -1293,7 +1293,16 @@ object LiveProtocol {
             com.shadow.agent.language.NovaLanguage.DEFAULT,
         // Nova Brain context block (v1.5.19): top relevant
         // long-term memories, ~200-400 tokens, empty when none.
-        brainContext: String = ""
+        brainContext: String = "",
+        // Persona mode (v1.5.23): GF replaces the system
+        // instruction with the GF prompt and, unless phone
+        // control is allowed in GF mode, sends NO tool
+        // declarations at all (65 tools gated at setup,
+        // and again at execution in the container).
+        personaMode: com.shadow.agent.persona.NovaPersonaMode =
+            com.shadow.agent.persona.NovaPersonaMode.NORMAL,
+        gfPrompt: String = "",
+        toolsEnabled: Boolean = true
     ): String =
         buildJsonObject {
             putJsonObject("setup") {
@@ -1325,9 +1334,17 @@ object LiveProtocol {
                         add(buildJsonObject {
                             put(
                                 "text",
-                                StudyPrompt.systemInstruction(
-                                    profile, studyMode, language
-                                ) + if (brainContext.isBlank()) {
+                                (if (personaMode.isGf &&
+                                    gfPrompt.isNotBlank()
+                                ) {
+                                    gfPrompt
+                                } else {
+                                    StudyPrompt
+                                        .systemInstruction(
+                                            profile, studyMode,
+                                            language
+                                        )
+                                }) + if (brainContext.isBlank()) {
                                     ""
                                 } else {
                                     "\n\n" + brainContext
@@ -1338,10 +1355,15 @@ object LiveProtocol {
                 }
                 putJsonObject("inputAudioTranscription") {}
                 putJsonObject("outputAudioTranscription") {}
-                putJsonArray("tools") {
-                    add(buildJsonObject {
-                        put("functionDeclarations", toolDeclarations())
-                    })
+                if (toolsEnabled) {
+                    putJsonArray("tools") {
+                        add(buildJsonObject {
+                            put(
+                                "functionDeclarations",
+                                toolDeclarations()
+                            )
+                        })
+                    }
                 }
             }
         }.toString()

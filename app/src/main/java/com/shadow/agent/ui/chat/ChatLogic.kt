@@ -233,9 +233,21 @@ object ChatLogic {
         history: List<Turn>,
         parts: List<Part>,
         model: String = CHAT_MODEL,
-        generationConfig: GenerationConfig? = null
+        generationConfig: GenerationConfig? = null,
+        // Persona system instruction (v1.5.23 GF prompt +
+        // GF Brain context); blank = plain chat as before.
+        systemInstruction: String = ""
     ): String =
         buildJsonObject {
+            if (systemInstruction.isNotBlank()) {
+                putJsonObject("systemInstruction") {
+                    putJsonArray("parts") {
+                        addJsonObject {
+                            put("text", systemInstruction)
+                        }
+                    }
+                }
+            }
             putJsonArray("contents") {
                 history.filter { it.text.isNotBlank() }.forEach { turn ->
                     addJsonObject {
