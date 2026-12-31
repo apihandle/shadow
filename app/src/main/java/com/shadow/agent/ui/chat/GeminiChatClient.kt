@@ -32,19 +32,25 @@ object GeminiChatClient {
         apiKey: String,
         history: List<ChatLogic.Turn>,
         parts: List<ChatLogic.Part>,
+        model: String = ChatLogic.CHAT_MODEL,
+        generationConfig: ChatLogic.GenerationConfig? = null,
         onDelta: (String) -> Unit
     ): Result {
+        // A stale/deprecated saved model can never reach the API.
+        val chatModel = ChatLogic.migrateChatModel(model)
         val key = apiKey.trim()
         if (key.isEmpty()) {
             return Result.Failed(
                 "Pehle Settings me Gemini API key add karo."
             )
         }
-        val body = ChatLogic.buildRequestJson(history, parts)
+        val body = ChatLogic.buildRequestJson(
+            history, parts, chatModel, generationConfig
+        )
         val request = Request.Builder()
             .url(
                 "https://generativelanguage.googleapis.com/v1beta/" +
-                    "models/${ChatLogic.CHAT_MODEL}" +
+                    "models/$chatModel" +
                     ":streamGenerateContent?alt=sse"
             )
             .header("x-goog-api-key", key)

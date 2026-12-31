@@ -1,10 +1,12 @@
 package com.shadow.agent.ui.nav
 
 /**
- * Bottom-navigation state (v1.5.19): exactly four tabs —
- * Home / Camera / Brain / Chat. History lives inside Brain,
- * Tools stays reachable from Home, Settings is a top-bar icon
- * (not a tab). Pure logic, JVM unit-testable.
+ * Bottom-navigation state (v1.5.21 UI cleanup): exactly four
+ * tabs — Home / Camera / Brain / Chat. History lives inside
+ * Brain, Settings is a top-bar icon (not a tab), and there is
+ * no Tools screen or Home text input any more (the tool
+ * registry itself is untouched; tools run by voice/chat).
+ * Pure logic, JVM unit-testable.
  */
 enum class NovaTab(val label: String) {
     HOME("Home"),
@@ -24,16 +26,37 @@ enum class NovaTab(val label: String) {
 object NovaNavLogic {
     val tabs: List<NovaTab> = NovaTab.entries
 
-    /** The quick text input belongs to Home only; Chat has its own. */
-    fun showHomeInput(tab: NovaTab, toolsOpen: Boolean): Boolean =
-        tab == NovaTab.HOME && !toolsOpen
-
-    /** Raised centre mic is a Home voice action, kept on every tab. */
-    fun micVisible(tab: NovaTab): Boolean = true
+    /**
+     * Raised centre mic FAB: shown on Home/Camera/Brain, hidden
+     * on Chat, where the dock is a flat 4-tab bar and the
+     * composer has no mic icon either.
+     */
+    fun micVisible(tab: NovaTab): Boolean = tab != NovaTab.CHAT
 
     fun isSelected(current: NovaTab, candidate: NovaTab): Boolean =
         current == candidate
 
-    /** Selecting a tab always closes the Home Tools overlay. */
-    fun toolsOpenAfterSelect(tab: NovaTab): Boolean = false
+    /**
+     * Home top-bar status pill label: exactly one of
+     * "Live Ready" / "Listening" / "Sleeping". Standby
+     * ("Nova, so jao") wins over listening signals.
+     */
+    fun homeStatusLabel(
+        standby: Boolean,
+        micActive: Boolean,
+        wakeRunning: Boolean
+    ): String = when {
+        standby -> "Sleeping"
+        micActive || wakeRunning -> "Listening"
+        else -> "Live Ready"
+    }
+
+    /**
+     * The tiny Home accessibility warning pill shows only while
+     * accessibility is OFF and the user has not dismissed it.
+     */
+    fun showAccessibilityWarning(
+        accessibilityHealthy: Boolean,
+        dismissed: Boolean
+    ): Boolean = !accessibilityHealthy && !dismissed
 }

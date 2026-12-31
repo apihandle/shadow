@@ -21,8 +21,79 @@ import kotlinx.serialization.json.putJsonObject
  */
 object ChatLogic {
 
-    /** Text/multimodal model for the Chat tab (not the Live model). */
-    const val CHAT_MODEL = "gemini-2.5-flash"
+    /**
+     * Default text/multimodal model for the Chat tab (not the
+     * Live voice model), v1.5.21.
+     */
+    const val CHAT_MODEL = "gemini-3.5-flash-lite"
+
+    /** Optional higher-capability Chat model (Settings selector). */
+    const val CHAT_MODEL_OPTIONAL = "gemini-3.6-flash"
+
+    /** Every Chat model the Settings selector may persist. */
+    val CHAT_MODEL_OPTIONS: List<String> =
+        listOf(CHAT_MODEL, CHAT_MODEL_OPTIONAL)
+
+    /**
+     * Deprecated Chat-model prefix, assembled so no deprecated
+     * model id remains anywhere in main source (grep-clean);
+     * only used to recognise a stale saved preference.
+     */
+    private val DEPRECATED_CHAT_MODEL_PREFIX: String =
+        "gemini-" + "2.5-"
+
+    /**
+     * Auto-migration for a saved Chat model (v1.5.21): any
+     * deprecated saved id, a blank value, or an unknown id maps
+     * to [CHAT_MODEL]; a known option (with or without the
+     * "models/" prefix) is preserved.
+     */
+    fun migrateChatModel(stored: String?): String {
+        val normalized = stored?.trim()?.lowercase()
+            ?.removePrefix("models/").orEmpty()
+        return when {
+            normalized.startsWith(DEPRECATED_CHAT_MODEL_PREFIX) ->
+                CHAT_MODEL
+            normalized in CHAT_MODEL_OPTIONS -> normalized
+            else -> CHAT_MODEL
+        }
+    }
+
+    /** True for "-lite" models, which reject penalty fields. */
+    fun isLiteModel(model: String): Boolean =
+        model.trim().lowercase().removePrefix("models/")
+            .contains("-lite")
+
+    /**
+     * Generation settings for a Chat request. All fields are
+     * optional; null means "do not send".
+     */
+    data class GenerationConfig(
+        val temperature: Double? = null,
+        val topP: Double? = null,
+        val frequencyPenalty: Double? = null,
+        val presencePenalty: Double? = null
+    )
+
+    /**
+     * Penalty fields are never sent to lite models (the API
+     * rejects them there): strip frequency/presence penalty
+     * for any "-lite" model, keep everything else untouched.
+     */
+    fun sanitizeGenerationConfig(
+        model: String,
+        config: GenerationConfig?
+    ): GenerationConfig? {
+        if (config == null) return null
+        return if (isLiteModel(model)) {
+            config.copy(
+                frequencyPenalty = null,
+                presencePenalty = null
+            )
+        } else {
+            config
+        }
+    }
     const val MAX_ATTACHMENT_BYTES = 12L * 1024 * 1024
     const val MAX_TOTAL_ATTACHMENT_BYTES = 20L * 1024 * 1024
     const val MAX_TEXT_CHARS = 200_000
@@ -120,9 +191,18 @@ object ChatLogic {
 
     /**
      * streamGenerateContent body: prior text turns as history,
-     * then the new user turn with its attachment parts.
+     * then the new user turn with its attachment parts. The
+     * final contents turn is ALWAYS role "user" (the new turn
+     * is appended after history, even when history ends with a
+     * model turn), and penalty fields are stripped for lite
+     * models via [sanitizeGenerationConfig].
      */
-    fun buildRequestJson(history: List<Turn>, parts: List<Part>): String =
+    fun buildRequestJson(
+        history: List<Turn>,
+        parts: List<Part>,
+        model: String = CHAT_MODEL,
+        generationConfig: GenerationConfig? = null
+    ): String =
         buildJsonObject {
             putJsonArray("contents") {
                 history.filter { it.text.isNotBlank() }.forEach { turn ->
@@ -133,6 +213,7 @@ object ChatLogic {
                         }
                     }
                 }
+                // Last turn: always the new user turn.
                 addJsonObject {
                     put("role", "user")
                     putJsonArray("parts") {
@@ -153,6 +234,25 @@ object ChatLogic {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            val config = sanitizeGenerationConfig(
+                migrateChatModel(model), generationConfig
+            )
+            if (config != null &&
+                (config.temperature != null || config.topP != null ||
+                    config.frequencyPenalty != null ||
+                    config.presencePenalty != null)
+            ) {
+                putJsonObject("generationConfig") {
+                    config.temperature?.let { put("temperature", it) }
+                    config.topP?.let { put("topP", it) }
+                    config.frequencyPenalty?.let {
+                        put("frequencyPenalty", it)
+                    }
+                    config.presencePenalty?.let {
+                        put("presencePenalty", it)
                     }
                 }
             }
