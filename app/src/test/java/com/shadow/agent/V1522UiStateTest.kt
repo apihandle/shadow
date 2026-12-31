@@ -377,6 +377,11 @@ class V1522UiStateTest {
         override suspend fun deleteById(id: Long): Int =
             if (rows.removeAll { it.id == id }) 1 else 0
         override suspend fun deleteAll() = rows.clear()
+        override suspend fun deleteByScope(scope: String): Int {
+            val before = rows.size
+            rows.removeAll { it.personaScope == scope }
+            return before - rows.size
+        }
         override suspend fun count() = rows.size
     }
 
