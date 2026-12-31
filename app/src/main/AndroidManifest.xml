@@ -75,6 +75,21 @@
     <uses-permission
         android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
+    <!-- Wake re-arm after reboot (v1.5.24): receiver checks
+         opt-in + mic permission + Stop latch before starting
+         anything; no mic ever starts from boot alone. -->
+    <uses-permission
+        android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Screen-off/background wake orb fallback (v1.5.24):
+         full-screen-intent notification when BAL blocks the
+         direct orb launch. Android 14+ grants this only to
+         calling/alarm apps by default; Nova asks the user at
+         wake opt-in and degrades to a heads-up tap target
+         without it. -->
+    <uses-permission
+        android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
     <!-- Voice unlock (v1.5.19): brief wake lock to turn the
          screen on so the keyguard prompt can appear. Normal
          permission, held for seconds only. -->
@@ -335,12 +350,36 @@
             </intent-filter>
         </service>
 
+        <!--
+            Wake-word re-arm (v1.5.24): reboot, app update and
+            the bounded restart-retry alarm. Not exported:
+            BOOT_COMPLETED / MY_PACKAGE_REPLACED are protected
+            system broadcasts, the retry alarm is Nova's own
+            explicit PendingIntent. The receiver re-checks
+            opt-in, mic permission and the persisted Stop
+            latch before starting the service.
+        -->
+        <receiver
+            android:name=".invocation.NovaWakeBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action
+                    android:name="android.intent.action.BOOT_COMPLETED" />
+                <action
+                    android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Hey Nova wake-word foreground service (v1.5.13):
-             opt-in only, persistent notification with Stop. -->
+             opt-in only, persistent notification with Stop.
+             stopWithTask=false (v1.5.24): swiping Nova from
+             Recents must not kill opted-in listening;
+             onTaskRemoved also schedules a bounded re-arm. -->
         <service
             android:name=".invocation.NovaWakeWordService"
             android:exported="false"
-            android:foregroundServiceType="microphone" />
+            android:foregroundServiceType="microphone"
+            android:stopWithTask="false" />
 
         <service
             android:name=".tile.NovaQuickTileService"

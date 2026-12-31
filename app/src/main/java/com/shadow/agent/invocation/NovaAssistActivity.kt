@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -42,6 +43,7 @@ import com.shadow.agent.live.ConnectionState
 import com.shadow.agent.live.ToolCall
 import com.shadow.agent.study.StudyProfileStore
 import com.shadow.agent.widget.NovaWidgetLogic
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.ShadowAmber
@@ -62,7 +64,22 @@ import com.shadow.agent.ui.novaEdgeToEdgePadding
  */
 class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
 
-    private var pendingMicStart = false
+    /**
+     * Pending wake/tap mic start (v1.5.24): expires after
+     * 15 s and retries a failed startMic(), instead of a
+     * bare boolean that could auto-start the mic on a much
+     * later manual connect or drop a failed start silently.
+     */
+    private val pendingMic = PendingWakeMicLogic()
+    private val micAttemptRunning =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Mini Orb overlay-token ownership (v1.5.24). */
+    private var ownsOrbToken = false
+    @Volatile private var orbResumed = false
+
+    /** True when leaving into Nova main (session continues). */
+    private var openedNova = false
 
     /**
      * True only for a proven internal launch (one-time
@@ -95,9 +112,106 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
     ) { granted ->
         val container = (application as ShadowApplication).container
         if (granted) {
-            container.geminiLiveClient.startMic()
+            // Mic re-grant also resumes opted-in wake (v1.5.24).
+            com.shadow.agent.ui.onboarding
+                .resumeWakeAfterMicRegrant(this, wasGranted = false)
+            // Only start now if actually connected; otherwise
+            // the pending request fires on CONNECTED (within
+            // its expiry) instead of erroring "connect first".
+            if (container.geminiLiveClient.connectionState.value ==
+                ConnectionState.CONNECTED
+            ) {
+                if (!pendingMic.isPending) {
+                    pendingMic.request(System.currentTimeMillis())
+                }
+                attemptPendingMic()
+            }
         } else {
+            pendingMic.clear()
             container.geminiLiveClient.reportMicPermissionDenied()
+        }
+    }
+
+    /**
+     * Runs pending mic-start attempts with retry/backoff
+     * until success, expiry, or attempts exhausted.
+     */
+    private fun attemptPendingMic() {
+        if (!micAttemptRunning.compareAndSet(false, true)) return
+        val container = (application as ShadowApplication).container
+        container.applicationScope.launch {
+            try {
+                while (pendingMic.shouldAttempt(
+                        System.currentTimeMillis()
+                    )
+                ) {
+                    if (container.geminiLiveClient
+                            .connectionState.value !=
+                        ConnectionState.CONNECTED
+                    ) {
+                        break
+                    }
+                    if (ContextCompat.checkSelfPermission(
+                            this@NovaAssistActivity,
+                            Manifest.permission.RECORD_AUDIO
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        pendingMic.clear()
+                        break
+                    }
+                    val started = container.geminiLiveClient
+                        .startMic()
+                    when (pendingMic.onAttemptResult(
+                        started, System.currentTimeMillis()
+                    )) {
+                        PendingWakeMicLogic.AttemptOutcome
+                            .RETRY -> delay(
+                            PendingWakeMicLogic.retryDelayMs(
+                                pendingMic.attemptCount
+                            )
+                        )
+                        else -> break
+                    }
+                }
+            } finally {
+                micAttemptRunning.set(false)
+            }
+        }
+    }
+
+    /**
+     * Scrim/back dismiss (v1.5.24): stops the mic AND the
+     * Live session — the old finish()-only dismiss left the
+     * mic capturing and wake hard-paused by a session the
+     * user thought they had closed. Opening Nova main is
+     * the separate path that keeps the session.
+     */
+    private fun dismissAndStop() {
+        pendingMic.clear()
+        val container = (application as ShadowApplication).container
+        runCatching { container.geminiLiveClient.stopMic() }
+        runCatching { container.geminiLiveClient.disconnect() }
+        releaseOrbToken()
+        finish()
+    }
+
+    private fun acquireOrbToken() {
+        if (!ownsOrbToken) {
+            ownsOrbToken = com.shadow.agent.overlay
+                .OverlayVisibility.acquire(
+                    com.shadow.agent.overlay.OverlayVisibility
+                        .TOKEN_MINI_ORB
+                )
+        }
+    }
+
+    private fun releaseOrbToken() {
+        if (ownsOrbToken) {
+            ownsOrbToken = false
+            com.shadow.agent.overlay.OverlayVisibility.release(
+                com.shadow.agent.overlay.OverlayVisibility
+                    .TOKEN_MINI_ORB
+            )
         }
     }
 
@@ -106,34 +220,70 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
         validateInternalLaunch(intent)
         applyWakeLockScreenFlags(intent)
         val container = (application as ShadowApplication).container
+        val hasApiKey = container.apiKeyStore.hasApiKey()
         val route = InvocationLogic.assistRoute(
-            intent?.action, container.apiKeyStore.hasApiKey()
+            intent?.action, hasApiKey
         )
         if (route == InvocationLogic.AssistRoute.OPEN_MAIN) {
+            // No-key wake/assist (v1.5.24): say WHY Nova main
+            // is opening instead of silently landing there;
+            // the extra lets main route to key entry.
+            if (!hasApiKey) {
+                Toast.makeText(
+                    this,
+                    InvocationLogic.NO_API_KEY_WAKE_EXPLANATION,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
             startActivity(
                 Intent(this, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    .putExtra(
+                        InvocationLogic.EXTRA_WAKE_NO_API_KEY,
+                        !hasApiKey
+                    )
             )
+            openedNova = true
             finish()
             return
         }
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : androidx.activity.OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    dismissAndStop()
+                }
+            }
+        )
         handleWidgetAction(intent)
         if (isFinishing) return
         setContent {
             val connection by container.geminiLiveClient
                 .connectionState.collectAsState()
             LaunchedEffect(connection) {
-                if (pendingMicStart &&
-                    connection == ConnectionState.CONNECTED
+                if (connection == ConnectionState.CONNECTED &&
+                    pendingMic.isPending
                 ) {
-                    pendingMicStart = false
-                    if (ContextCompat.checkSelfPermission(
-                            this@NovaAssistActivity,
-                            Manifest.permission.RECORD_AUDIO
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        container.geminiLiveClient.startMic()
+                    // Expiry/retry inside attemptPendingMic: a
+                    // stale request clears instead of starting.
+                    attemptPendingMic()
+                }
+            }
+            // Overlay-token heartbeat (v1.5.24): while the orb
+            // is resumed it holds TOKEN_MINI_ORB so wake stays
+            // hard-paused over it even with no Live session;
+            // the lease only lapses if this activity is gone.
+            LaunchedEffect(Unit) {
+                while (true) {
+                    if (orbResumed && ownsOrbToken) {
+                        com.shadow.agent.overlay.OverlayVisibility
+                            .renew(
+                                com.shadow.agent.overlay
+                                    .OverlayVisibility
+                                    .TOKEN_MINI_ORB
+                            )
                     }
+                    delay(30_000L)
                 }
             }
             ShadowTheme(appearance = AppearanceMode.DARK) {
@@ -155,8 +305,10 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
                     onPendingTap = { confirmPendingAction() },
                     onOrbTap = { toggleVoice() },
                     onCameraLens = { cameraOpen = true },
-                    onDismiss = { finish() },
+                    onDismiss = { dismissAndStop() },
                     onOpenNova = {
+                        openedNova = true
+                        releaseOrbToken()
                         startActivity(
                             Intent(this, MainActivity::class.java)
                                 .addFlags(
@@ -189,12 +341,31 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        orbResumed = true
+        acquireOrbToken()
         com.shadow.agent.security.BiometricGate.register(this)
     }
 
     override fun onPause() {
+        orbResumed = false
+        // Backgrounded orb must not pause wake forever; the
+        // session (if any) still hard-pauses on its own.
+        releaseOrbToken()
         com.shadow.agent.security.BiometricGate.unregister(this)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        releaseOrbToken()
+        if (isFinishing && !openedNova &&
+            !isChangingConfigurations
+        ) {
+            // Explicit dismiss already stopped mic/session;
+            // any other finish must not leave a pending mic
+            // request armed behind it.
+            pendingMic.clear()
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -324,7 +495,7 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
     /**
      * Wake-word entry: never drop the event. In Error state,
      * explicitly clear + retry the Live session and start the
-     * mic once connected (pendingMicStart); CONNECTING queues
+     * mic once connected (pendingMic); CONNECTING queues
      * the mic; CONNECTED starts it now.
      */
     private fun onWakeDetected() {
@@ -335,13 +506,14 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
         ) == PackageManager.PERMISSION_GRANTED
         when (client.connectionState.value) {
             ConnectionState.CONNECTED -> {
-                if (micGranted) client.startMic()
+                pendingMic.request(System.currentTimeMillis())
+                if (micGranted) attemptPendingMic()
                 else micPermissionLauncher.launch(
                     Manifest.permission.RECORD_AUDIO
                 )
             }
             ConnectionState.CONNECTING -> {
-                pendingMicStart = true
+                pendingMic.request(System.currentTimeMillis())
                 // Race (v1.5.22): session may have connected
                 // between the when-check and here, with no
                 // further state change to re-fire the
@@ -349,12 +521,11 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
                 if (client.connectionState.value ==
                     ConnectionState.CONNECTED && micGranted
                 ) {
-                    pendingMicStart = false
-                    client.startMic()
+                    attemptPendingMic()
                 }
             }
             ConnectionState.ERROR -> {
-                pendingMicStart = true
+                pendingMic.request(System.currentTimeMillis())
                 client.clearError()
                 container.connectLive()
                 client.retry()
@@ -378,15 +549,26 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
             client.micActive.value -> client.stopMic()
             client.connectionState.value ==
                 ConnectionState.CONNECTED -> {
-                if (micGranted) client.startMic()
+                pendingMic.request(System.currentTimeMillis())
+                if (micGranted) attemptPendingMic()
                 else micPermissionLauncher.launch(
                     Manifest.permission.RECORD_AUDIO
                 )
             }
             client.connectionState.value ==
-                ConnectionState.CONNECTING -> Unit
+                ConnectionState.CONNECTING -> {
+                // Queue the tap (v1.5.24): mic starts on
+                // connect within the pending expiry instead
+                // of the tap doing nothing.
+                pendingMic.request(System.currentTimeMillis())
+                if (!micGranted) {
+                    micPermissionLauncher.launch(
+                        Manifest.permission.RECORD_AUDIO
+                    )
+                }
+            }
             else -> {
-                pendingMicStart = true
+                pendingMic.request(System.currentTimeMillis())
                 container.connectLive()
                 if (!micGranted) {
                     micPermissionLauncher.launch(

@@ -75,6 +75,52 @@ private enum class RootScreen {
  */
 class MainActivity : androidx.appcompat.app.AppCompatActivity() {
 
+    // Wake auto-start single-flight (v1.5.24): onCreate +
+    // onResume both call ensureWakeWordStarted; without this
+    // guard two coroutines raced the prefs read and double-
+    // started the FGS. Retry state is per-process and reset
+    // on success.
+    private val wakeAutoStartInFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var wakeAutoStartAttempts = 0
+    @Volatile private var activityResumed = false
+    @Volatile private var wakeNotificationPermissionAsked = false
+    // Opt-in state at this process's first auto-start check:
+    // prompts below fire only for pre-existing opt-in, so a
+    // fresh Settings opt-in (which owns its own battery /
+    // notification prompt) is never double-prompted on the
+    // return-from-system-dialog onResume.
+    @Volatile private var wakeOptInAtFirstCheck: Boolean? = null
+    /** Last seen RECORD_AUDIO grant, for re-grant resume. */
+    @Volatile private var lastMicGranted: Boolean? = null
+    /**
+     * No-API-key wake landing (v1.5.24): set from the
+     * EXTRA_WAKE_NO_API_KEY intent extra, consumed by
+     * ShadowRoot, which routes to Settings / API key entry.
+     */
+    private var wakeNoApiKeyPending by mutableStateOf(false)
+
+    /**
+     * POST_NOTIFICATIONS flow for wake (v1.5.24): without it
+     * the FGS still runs but its honest listening/paused/
+     * error notification (and the screen-off wake alert) is
+     * hidden. Asked once per process, only when wake word is
+     * actually opted in — never as a cold-start nag.
+     */
+    private val wakeNotificationPermissionLauncher =
+        registerForActivityResult(
+            androidx.activity.result.contract
+                .ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            android.util.Log.i(
+                "NovaWakeWord",
+                "POST_NOTIFICATIONS granted=$granted"
+            )
+            // Service state is unaffected either way; the
+            // next auto-start refresh re-posts honestly.
+            ensureWakeWordStarted()
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -93,9 +139,46 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         // Hey Nova wake word: re-arm on app open (see
         // ensureWakeWordStarted; no Home-card dependency).
         ensureWakeWordStarted()
+        handleWakeNoApiKeyIntent(intent)
         setContent {
-            ShadowRoot(container = container)
+            ShadowRoot(
+                container = container,
+                wakeNoApiKeyPending = wakeNoApiKeyPending,
+                onWakeNoApiKeyHandled = {
+                    wakeNoApiKeyPending = false
+                }
+            )
         }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleWakeNoApiKeyIntent(intent)
+    }
+
+    /**
+     * No-key wake (v1.5.24): explain WHY Nova opened here
+     * instead of starting voice, and flag ShadowRoot to
+     * route to the API key entry. The extra is consumed so
+     * a recreate does not re-route/re-toast.
+     */
+    private fun handleWakeNoApiKeyIntent(
+        intent: android.content.Intent?
+    ) {
+        val extra = com.shadow.agent.invocation
+            .InvocationLogic.EXTRA_WAKE_NO_API_KEY
+        if (intent?.getBooleanExtra(extra, false) != true) {
+            return
+        }
+        intent.removeExtra(extra)
+        wakeNoApiKeyPending = true
+        android.widget.Toast.makeText(
+            this,
+            com.shadow.agent.invocation.InvocationLogic
+                .NO_API_KEY_WAKE_EXPLANATION,
+            android.widget.Toast.LENGTH_LONG
+        ).show()
     }
 
     override fun onStart() {
@@ -116,10 +199,28 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         // v1.5.18: external overlay sheet must never show over
         // Nova herself (stack/loop); in-app UI owns it here.
         com.shadow.agent.overlay.OverlayVisibility
             .setMainActivityForeground(true)
+        // Mic re-grant resume (v1.5.24): revoking
+        // RECORD_AUDIO stops the wake service; granting it
+        // back in system Settings must resume opted-in
+        // wake on return, not wait for a cold start.
+        val micGrantedNow = androidx.core.content
+            .ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager
+                .PERMISSION_GRANTED
+        if (lastMicGranted == false && micGrantedNow) {
+            com.shadow.agent.ui.onboarding
+                .resumeWakeAfterMicRegrant(
+                    this, wasGranted = false
+                )
+        }
+        lastMicGranted = micGrantedNow
         // Wake word (v1.5.22): auto-start on EVERY foreground
         // return when enabled + RECORD_AUDIO granted. This
         // lives in MainActivity, not Home: the v1.5.21 Home
@@ -134,61 +235,176 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
     }
 
     /**
-     * Wake auto-start (v1.5.22): foreground context, so the
-     * microphone FGS start is legal. Decision is the pure
+     * Wake auto-start (v1.5.22, hardened v1.5.24): foreground
+     * context, so the microphone FGS start is legal. Decision
+     * is the pure
      * [com.shadow.agent.invocation.WakeAutoStartLogic]:
-     * enabled + RECORD_AUDIO granted + no Stop latch ->
-     * start; enabled without mic permission publishes the
-     * exact diagnostic instead of dying silently.
+     * enabled + RECORD_AUDIO granted + no persisted Stop
+     * latch -> start; enabled without mic permission
+     * publishes the exact diagnostic instead of dying
+     * silently. Single-flight across onCreate/onResume, with
+     * a bounded foreground retry if the start is refused
+     * transiently; also drives the wake notification-
+     * permission request and the throttled battery-whitelist
+     * / full-screen-intent prompts at opt-in.
      */
     private fun ensureWakeWordStarted() {
+        if (!wakeAutoStartInFlight.compareAndSet(false, true)) {
+            return
+        }
         val container = (application as ShadowApplication).container
         container.applicationScope.launch {
-            val prefs = container.preferencesStore.preferences.first()
-            val micGranted = androidx.core.content.ContextCompat
+            try {
+                val prefs = container.preferencesStore
+                    .preferences.first()
+                if (wakeOptInAtFirstCheck == null) {
+                    wakeOptInAtFirstCheck = prefs.wakeWordOptIn
+                }
+                val micGranted = androidx.core.content
+                    .ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        android.Manifest.permission.RECORD_AUDIO
+                    ) == android.content.pm.PackageManager
+                        .PERMISSION_GRANTED
+                when (com.shadow.agent.invocation
+                    .WakeAutoStartLogic.decide(
+                        wakeWordEnabled = prefs.wakeWordOptIn,
+                        recordAudioGranted = micGranted,
+                        // Persisted latch (v1.5.24): survives
+                        // process death, unlike the old
+                        // in-memory flag.
+                        stopOptOutLatched = com.shadow.agent
+                            .invocation.NovaWakeWordService
+                            .isStopLatched(this@MainActivity)
+                    )
+                ) {
+                    com.shadow.agent.invocation
+                        .WakeAutoStartLogic.Decision.START -> {
+                        val started = com.shadow.agent.invocation
+                            .NovaWakeWordService
+                            .start(this@MainActivity)
+                        if (started) {
+                            wakeAutoStartAttempts = 0
+                            if (wakeOptInAtFirstCheck == true) {
+                                maybeRequestWakeNotificationPermission()
+                            }
+                            // Battery whitelist / FSI grant,
+                            // one throttled dialog at a time;
+                            // only while actually resumed.
+                            if (wakeOptInAtFirstCheck == true &&
+                                activityResumed &&
+                                !isFinishing && !isDestroyed
+                            ) {
+                                runOnUiThread {
+                                    if (activityResumed) {
+                                        com.shadow.agent
+                                            .invocation
+                                            .NovaWakeWordService
+                                            .maybePromptWakePermissions(
+                                                this@MainActivity
+                                            )
+                                    }
+                                }
+                            }
+                        } else {
+                            scheduleWakeAutoStartRetry(container)
+                        }
+                    }
+                    com.shadow.agent.invocation
+                        .WakeAutoStartLogic
+                        .Decision.NO_MIC_PERMISSION ->
+                        com.shadow.agent.invocation
+                            .WakeWordRuntime.update {
+                                com.shadow.agent.invocation
+                                    .WakeWordRuntime.error(
+                                        it,
+                                        com.shadow.agent
+                                            .invocation
+                                            .WakeWordRuntime
+                                            .reasonFor(
+                                                com.shadow.agent
+                                                    .invocation
+                                                    .NovaWakeWordEngine
+                                                    .StartResult
+                                                    .NO_PERMISSION
+                                            ),
+                                        prefs.wakeThreshold
+                                    )
+                            }
+                    else -> Unit // opted out / Stop latched
+                }
+            } finally {
+                wakeAutoStartInFlight.set(false)
+            }
+        }
+    }
+
+    /**
+     * Bounded foreground retry (v1.5.24) when the FGS start
+     * is refused while Nova is open (transient OEM/mic-route
+     * state). Stops retrying once backgrounded — the
+     * service-side alarm retry owns that case — and never
+     * retries past the shared backoff budget.
+     */
+    private fun scheduleWakeAutoStartRetry(
+        container: AppContainer
+    ) {
+        val attempt = ++wakeAutoStartAttempts
+        if (!com.shadow.agent.invocation.WakeRestartBackoff
+                .shouldRetry(attempt)
+        ) {
+            android.util.Log.w(
+                "NovaWakeWord",
+                "auto-start retry exhausted"
+            )
+            return
+        }
+        container.applicationScope.launch {
+            kotlinx.coroutines.delay(
+                com.shadow.agent.invocation.WakeRestartBackoff
+                    .delayForAttempt(attempt)
+            )
+            if (activityResumed && !isFinishing &&
+                !isDestroyed
+            ) {
+                ensureWakeWordStarted()
+            }
+        }
+    }
+
+    /** One POST_NOTIFICATIONS ask per process, opt-in only. */
+    private fun maybeRequestWakeNotificationPermission() {
+        if (wakeNotificationPermissionAsked) return
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        if (androidx.core.content.ContextCompat
                 .checkSelfPermission(
-                    this@MainActivity,
-                    android.Manifest.permission.RECORD_AUDIO
+                    this,
+                    android.Manifest.permission.POST_NOTIFICATIONS
                 ) == android.content.pm.PackageManager
                     .PERMISSION_GRANTED
-            when (com.shadow.agent.invocation.WakeAutoStartLogic
-                .decide(
-                    wakeWordEnabled = prefs.wakeWordOptIn,
-                    recordAudioGranted = micGranted,
-                    stopOptOutLatched = com.shadow.agent
-                        .invocation.NovaWakeWordService
-                        .stopOptOutLatched
-                )
+        ) {
+            return
+        }
+        if (!activityResumed || isFinishing || isDestroyed) {
+            return
+        }
+        wakeNotificationPermissionAsked = true
+        runOnUiThread {
+            if (activityResumed && !isFinishing &&
+                !isDestroyed
             ) {
-                com.shadow.agent.invocation.WakeAutoStartLogic
-                    .Decision.START ->
-                    com.shadow.agent.invocation
-                        .NovaWakeWordService
-                        .start(this@MainActivity)
-                com.shadow.agent.invocation.WakeAutoStartLogic
-                    .Decision.NO_MIC_PERMISSION ->
-                    com.shadow.agent.invocation.WakeWordRuntime
-                        .update {
-                            com.shadow.agent.invocation
-                                .WakeWordRuntime.error(
-                                    it,
-                                    com.shadow.agent.invocation
-                                        .WakeWordRuntime.reasonFor(
-                                            com.shadow.agent
-                                                .invocation
-                                                .NovaWakeWordEngine
-                                                .StartResult
-                                                .NO_PERMISSION
-                                        ),
-                                    prefs.wakeThreshold
-                                )
-                        }
-                else -> Unit // opted out / Stop latched
+                runCatching {
+                    wakeNotificationPermissionLauncher.launch(
+                        android.Manifest.permission
+                            .POST_NOTIFICATIONS
+                    )
+                }
             }
         }
     }
 
     override fun onPause() {
+        activityResumed = false
         com.shadow.agent.overlay.OverlayVisibility
             .setMainActivityForeground(false)
         com.shadow.agent.core.NovaHapticsController
@@ -199,7 +415,11 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
 }
 
 @Composable
-private fun ShadowRoot(container: AppContainer) {
+private fun ShadowRoot(
+    container: AppContainer,
+    wakeNoApiKeyPending: Boolean = false,
+    onWakeNoApiKeyHandled: () -> Unit = {}
+) {
     val preferences by container.preferencesStore.preferences
         .collectAsState(initial = null)
     // Privacy shield banner state (v1.5.10).
@@ -240,6 +460,25 @@ private fun ShadowRoot(container: AppContainer) {
     var permissionsFrom by remember {
         mutableStateOf<RootScreen?>(null)
     }
+    // No-key wake route (v1.5.24): land on Settings /
+    // Gemini API & Voice once past splash; onboarding is
+    // itself the key entry, so it is never skipped.
+    var wakeKeyRoute by remember { mutableStateOf(false) }
+    LaunchedEffect(wakeNoApiKeyPending, screen) {
+        if (!wakeNoApiKeyPending) return@LaunchedEffect
+        when (screen) {
+            RootScreen.HOME, RootScreen.SETTINGS,
+            RootScreen.STUDY -> {
+                wakeKeyRoute = true
+                screen = RootScreen.SETTINGS
+                onWakeNoApiKeyHandled()
+            }
+            RootScreen.ONBOARDING,
+            RootScreen.PERMISSIONS ->
+                onWakeNoApiKeyHandled()
+            RootScreen.SPLASH -> Unit // wait for routing
+        }
+    }
     val context = androidx.compose.ui.platform.LocalContext.current
 
     val appearance = when (screen) {
@@ -275,6 +514,7 @@ private fun ShadowRoot(container: AppContainer) {
         }
         studyVisitActive = false
         studyVisitOwnsDnd = false
+        wakeKeyRoute = false
         screen = RootScreen.HOME
     }
 
@@ -492,6 +732,12 @@ private fun ShadowRoot(container: AppContainer) {
                 )
                 RootScreen.SETTINGS -> SettingsScreen(
                     container = container,
+                    initialCategory = if (wakeKeyRoute) {
+                        com.shadow.agent.ui.settings
+                            .SettingsCategory.GEMINI_VOICE
+                    } else {
+                        null
+                    },
                     onOpenPermissions = {
                         permissionsFrom = RootScreen.SETTINGS
                         screen = RootScreen.PERMISSIONS

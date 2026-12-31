@@ -13,7 +13,9 @@ import com.shadow.agent.live.LiveProtocol
 import com.shadow.agent.ui.chat.ChatLogic
 import com.shadow.agent.ui.theme.AppearanceMode
 import com.shadow.agent.ui.theme.ThemeLogic
+import java.io.IOException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
@@ -110,7 +112,25 @@ class PreferencesStore(
     private val dataStore: DataStore<Preferences>
 ) {
 
-    val preferences: Flow<ShadowPreferences> = dataStore.data.map { stored ->
+    val preferences: Flow<ShadowPreferences> = dataStore.data
+        // Corruption/IO guard (v1.5.24): a damaged DataStore
+        // file (CorruptionException is an IOException) must
+        // degrade to defaults — wake word OFF, default
+        // threshold — instead of crashing every collector.
+        // Non-IO failures still propagate. The creation site
+        // should also install a ReplaceFileCorruptionHandler
+        // so writes can recover the file itself.
+        .catch { e ->
+            if (e is IOException) {
+                emit(
+                    androidx.datastore.preferences.core
+                        .emptyPreferences()
+                )
+            } else {
+                throw e
+            }
+        }
+        .map { stored ->
         ShadowPreferences(
             cursorTheme = stored[KEY_CURSOR_THEME] ?: DEFAULT_CURSOR_THEME,
             safetyStrictMode = stored[KEY_SAFETY_STRICT_MODE] ?: true,
@@ -249,10 +269,11 @@ class PreferencesStore(
 
     suspend fun setWakeThreshold(threshold: Float) {
         dataStore.edit {
-            it[KEY_WAKE_THRESHOLD] =
-                threshold.coerceIn(
-                    MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD
-                )
+            // NaN/Infinity guard (v1.5.24): coerceIn(NaN)
+            // stays NaN and would poison every later read.
+            it[KEY_WAKE_THRESHOLD] = sanitizeWakeThreshold(
+                threshold, userSet = true
+            )
             // Mark explicit (v1.5.21) so a deliberate 0.80 is
             // preserved instead of migrating as an old default.
             it[KEY_WAKE_THRESHOLD_USER_SET] = true
@@ -426,7 +447,10 @@ class PreferencesStore(
             stored: Float?,
             userSet: Boolean = false
         ): Float = when {
-            stored == null -> DEFAULT_WAKE_THRESHOLD
+            // NaN/Infinity (corrupt or bad write) -> default,
+            // never propagated to the engine/slider.
+            stored == null || !stored.isFinite() ->
+                DEFAULT_WAKE_THRESHOLD
             !userSet && (stored == LEGACY_WAKE_THRESHOLD ||
                 stored == LEGACY_WAKE_THRESHOLD_OLD ||
                 stored == LEGACY_WAKE_THRESHOLD_V1521) ->

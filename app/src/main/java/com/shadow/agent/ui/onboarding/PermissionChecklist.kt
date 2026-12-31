@@ -62,6 +62,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.shadow.agent.ShadowApplication
 import com.shadow.agent.core.PermissionBadge
 import com.shadow.agent.core.PermissionChecklistState
 import com.shadow.agent.core.PermissionKind
@@ -80,6 +81,8 @@ import com.shadow.agent.ui.theme.ShadowSurfaceRaised
 import com.shadow.agent.ui.theme.ShadowSurfaceSoft
 import com.shadow.agent.ui.theme.ShadowTextPrimary
 import com.shadow.agent.ui.theme.ShadowTextSecondary
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /**
  * Mandatory first-launch permission checklist (after the existing
@@ -136,7 +139,16 @@ fun PermissionChecklistScreen(
     }
 
     fun refresh() {
+        val wasMicGranted =
+            state.row(PermissionKind.MICROPHONE).granted
         state = readPermissionChecklist(context)
+        // Mic re-grant resume (v1.5.24): granting RECORD_AUDIO
+        // here (dialog or back from system Settings) restarts
+        // opted-in wake listening instead of leaving it dead
+        // until the next app open.
+        if (state.row(PermissionKind.MICROPHONE).granted) {
+            resumeWakeAfterMicRegrant(context, wasMicGranted)
+        }
         micRationale = shouldShowRationale(
             context, Manifest.permission.RECORD_AUDIO
         )
@@ -706,4 +718,44 @@ private fun openDndPolicySettings(context: Context) {
         )
     }.isSuccess
     if (!opened) openAppSettings(context)
+}
+
+/**
+ * RECORD_AUDIO re-grant -> wake resume (v1.5.24), shared by
+ * the permission checklist, onboarding and the Mini Orb.
+ * Only a denied -> granted transition resumes, only when
+ * wake is opted in, and never past a notification-Stop
+ * opt-out latch ([WakePermissionResumeLogic]).
+ */
+fun resumeWakeAfterMicRegrant(
+    context: Context,
+    wasGranted: Boolean
+) {
+    if (wasGranted) return
+    val app = context.applicationContext as? ShadowApplication
+        ?: return
+    val container = app.container
+    container.applicationScope.launch {
+        val prefs = runCatching {
+            container.preferencesStore.preferences.first()
+        }.getOrNull() ?: return@launch
+        val action = com.shadow.agent.invocation
+            .WakePermissionResumeLogic.decide(
+                wasGranted = false,
+                nowGranted = true,
+                wakeOptedIn = prefs.wakeWordOptIn,
+                // Persisted latch, not just the in-memory
+                // mirror: a Stop tapped before process
+                // death must still block the resume.
+                stopOptOutLatched = com.shadow.agent.invocation
+                    .NovaWakeWordService
+                    .isStopLatched(context)
+            )
+        if (action == com.shadow.agent.invocation
+                .WakePermissionResumeLogic.Action.RESUME_WAKE
+        ) {
+            com.shadow.agent.invocation.NovaWakeWordService
+                .start(context.applicationContext)
+        }
+    }
 }

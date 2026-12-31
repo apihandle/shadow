@@ -114,13 +114,22 @@ class ConfirmationOverlay(context: Context) {
         }
     }
 
-    /** Removes the card and resolves any pending request as cancelled. */
+    /**
+     * Removes the card and resolves any pending request as
+     * cancelled. Ownership-guarded (v1.5.24): a dismiss with
+     * nothing pending and no card showing is a NO-OP — the
+     * old unconditional release could steal a NEWER sheet's
+     * token (wake resuming over a visible confirmation), and
+     * symmetrically a leaked token now expires via its
+     * OverlayVisibility lease instead of pausing forever.
+     */
     fun dismiss() {
         val pending = synchronized(lock) {
             val current = pendingDecision
             pendingDecision = null
             current
         }
+        if (pending == null && cardView == null) return
         pending?.complete(false)
         removeCard()
         OverlayVisibility.release(

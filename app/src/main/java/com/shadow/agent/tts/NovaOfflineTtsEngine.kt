@@ -1,6 +1,8 @@
 package com.shadow.agent.tts
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -317,6 +319,26 @@ class UtteranceFocusTracker {
 }
 
 /**
+ * Speaking watchdog deadlines (v1.5.24, pure). A lost
+ * onDone/onError used to leave isSpeaking=true forever,
+ * hard-pausing wake word with no recovery (only
+ * speakAndAwait had a timeout; plain speak() had none).
+ * Generous per-character budget so a slow voice is never
+ * cut, bounded so a stuck utterance always settles.
+ */
+object TtsWatchdogLogic {
+    const val BASE_MS = 5_000L
+    const val PER_CHAR_MS = 150L
+    const val MAX_MS = 120_000L
+    /** Engine-init callback deadline. */
+    const val INIT_TIMEOUT_MS = 10_000L
+
+    fun timeoutMs(textLength: Int): Long =
+        (BASE_MS + textLength.coerceAtLeast(0) * PER_CHAR_MS)
+            .coerceAtMost(MAX_MS)
+}
+
+/**
  * The Android engine. One instance lives in AppContainer;
  * constructing it does NOT create [TextToSpeech] — that happens
  * lazily on the first accepted utterance.
@@ -360,6 +382,15 @@ class NovaOfflineTtsEngine(
     /** Completion waiters for dispatched utterances. */
     private val waiters =
         mutableMapOf<String, CompletableDeferred<Boolean>>()
+
+    private val watchdogHandler =
+        Handler(Looper.getMainLooper())
+    /** utterance id -> watchdog runnable (v1.5.24). */
+    private val watchdogRunnables =
+        mutableMapOf<String, Runnable>()
+    /** utterance id -> text length, for queue deadlines. */
+    private val activeTextLengths = mutableMapOf<String, Int>()
+    private var initWatchdog: Runnable? = null
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -476,10 +507,35 @@ class NovaOfflineTtsEngine(
         }
         holder[0] = created
         tts = created
+        // Init watchdog (v1.5.24): a lost init callback left
+        // the engine INITIALIZING forever and every speak()
+        // queued into nothing. Settle as unavailable instead.
+        val runnable = Runnable {
+            synchronized(this@NovaOfflineTtsEngine) {
+                if (lifecycle.state ==
+                    TtsLifecycle.State.INITIALIZING &&
+                    lifecycle.onInitResult(
+                        gen, success = false,
+                        nowMs = System.currentTimeMillis()
+                    )
+                ) {
+                    if (tts === created) tts = null
+                    runCatching { created.shutdown() }
+                    failPendingLocked()
+                    _available.value = false
+                }
+            }
+        }
+        initWatchdog = runnable
+        watchdogHandler.postDelayed(
+            runnable, TtsWatchdogLogic.INIT_TIMEOUT_MS
+        )
     }
 
     @Synchronized
     private fun onInit(gen: Int, engine: TextToSpeech?, status: Int) {
+        initWatchdog?.let { watchdogHandler.removeCallbacks(it) }
+        initWatchdog = null
         val success = status == TextToSpeech.SUCCESS && engine != null
         if (!lifecycle.onInitResult(
                 gen, success, System.currentTimeMillis()
@@ -522,6 +578,21 @@ class NovaOfflineTtsEngine(
             object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     _isSpeaking.value = true
+                    // Started: deadline is now this utterance's
+                    // own budget, not the queue-wide one.
+                    if (utteranceId != null) {
+                        synchronized(this@NovaOfflineTtsEngine) {
+                            val len =
+                                activeTextLengths[utteranceId]
+                            if (len != null) {
+                                armWatchdogLocked(
+                                    utteranceId,
+                                    TtsWatchdogLogic
+                                        .timeoutMs(len)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 override fun onDone(utteranceId: String?) {
@@ -587,6 +658,8 @@ class NovaOfflineTtsEngine(
             // their waiters and reset focus accounting first.
             waiters.values.forEach { it.complete(false) }
             waiters.clear()
+            clearWatchdogsLocked()
+            activeTextLengths.clear()
             if (focusTracker.onStopAll()) ducker.release()
         }
         item.waiter?.let { waiters[item.id] = it }
@@ -595,6 +668,20 @@ class NovaOfflineTtsEngine(
             ducker.acquire()
         }
         _isSpeaking.value = true
+        activeTextLengths[item.id] = item.text.length
+        // Watchdog (v1.5.24): deadline covers everything
+        // queued ahead of this utterance; onStart re-arms
+        // with its own budget. A lost callback settles the
+        // utterance instead of pausing wake forever.
+        armWatchdogLocked(
+            item.id,
+            activeTextLengths.values.sumOf {
+                TtsWatchdogLogic.timeoutMs(it)
+            }.coerceAtMost(
+                TtsWatchdogLogic.MAX_MS *
+                    activeTextLengths.size
+            )
+        )
         val result = runCatching {
             engine.speak(
                 item.text,
@@ -619,6 +706,10 @@ class NovaOfflineTtsEngine(
     }
 
     private fun finishUtteranceLocked(id: String, spoken: Boolean) {
+        watchdogRunnables.remove(id)?.let {
+            watchdogHandler.removeCallbacks(it)
+        }
+        activeTextLengths.remove(id)
         waiters.remove(id)?.complete(spoken)
         if (focusTracker.onUtteranceFinished(id)) {
             ducker.release()
@@ -626,6 +717,33 @@ class NovaOfflineTtsEngine(
         if (focusTracker.activeCount == 0 && pending.isEmpty()) {
             _isSpeaking.value = false
         }
+    }
+
+    /** Caller holds the monitor. */
+    private fun armWatchdogLocked(id: String, delayMs: Long) {
+        watchdogRunnables.remove(id)?.let {
+            watchdogHandler.removeCallbacks(it)
+        }
+        val runnable = Runnable {
+            synchronized(this@NovaOfflineTtsEngine) {
+                if (id !in activeTextLengths) return@synchronized
+                // Stuck utterance: it blocks the engine queue,
+                // so stop the engine and settle everything —
+                // isSpeaking must never stick true.
+                runCatching { tts?.stop() }
+                stopLocked()
+            }
+        }
+        watchdogRunnables[id] = runnable
+        watchdogHandler.postDelayed(runnable, delayMs)
+    }
+
+    /** Caller holds the monitor. */
+    private fun clearWatchdogsLocked() {
+        watchdogRunnables.values.forEach {
+            watchdogHandler.removeCallbacks(it)
+        }
+        watchdogRunnables.clear()
     }
 
     private fun failPendingLocked() {
@@ -643,6 +761,8 @@ class NovaOfflineTtsEngine(
     fun stop() = stopLocked()
 
     private fun stopLocked() {
+        clearWatchdogsLocked()
+        activeTextLengths.clear()
         failPendingLocked()
         waiters.values.forEach { it.complete(false) }
         waiters.clear()

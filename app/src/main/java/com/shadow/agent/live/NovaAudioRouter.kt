@@ -95,6 +95,47 @@ class NovaAudioRouter(
     private var deviceListener:
         AudioManager.OnCommunicationDeviceChangedListener? = null
 
+    /** Mode before we set MODE_IN_COMMUNICATION (restore it). */
+    private var previousMode: Int = AudioManager.MODE_NORMAL
+    private var modeSetByUs = false
+
+    /**
+     * Marks MODE_IN_COMMUNICATION as OURS (v1.5.24) so the
+     * wake in-call check never reads Nova's own Bluetooth
+     * Live routing as a phone call. Process-wide: the wake
+     * service reads [ownsCommunicationMode] without owning
+     * this router instance.
+     */
+    private fun claimCommunicationMode(manager: AudioManager) {
+        previousMode = runCatching { manager.mode }
+            .getOrDefault(AudioManager.MODE_NORMAL)
+        val set = runCatching {
+            manager.mode = AudioManager.MODE_IN_COMMUNICATION
+            manager.mode == AudioManager.MODE_IN_COMMUNICATION
+        }.getOrDefault(false)
+        modeSetByUs = set
+        if (set) ownsCommunicationMode = true
+    }
+
+    /**
+     * Restores the pre-session mode — only if WE set
+     * communication mode and it is still ours to restore.
+     * A real call that started meanwhile (MODE_IN_CALL) is
+     * never stomped back to normal.
+     */
+    private fun restorePreviousMode(manager: AudioManager) {
+        if (!modeSetByUs) return
+        modeSetByUs = false
+        ownsCommunicationMode = false
+        runCatching {
+            if (manager.mode ==
+                AudioManager.MODE_IN_COMMUNICATION
+            ) {
+                manager.mode = previousMode
+            }
+        }
+    }
+
     private fun audioManager(): AudioManager? =
         appContext.getSystemService(Context.AUDIO_SERVICE)
             as? AudioManager
@@ -161,9 +202,7 @@ class NovaAudioRouter(
                 ContextCompat.getMainExecutor(appContext), listener
             )
         }
-        runCatching {
-            manager.mode = AudioManager.MODE_IN_COMMUNICATION
-        }
+        claimCommunicationMode(manager)
         val ok = runCatching {
             manager.setCommunicationDevice(device)
         }.getOrDefault(false)
@@ -172,7 +211,7 @@ class NovaAudioRouter(
         } else {
             NovaAudioRouteLogic.Route.PHONE
         }
-        if (!ok) restoreNormalMode(manager)
+        if (!ok) restorePreviousMode(manager)
     }
 
     @Suppress("DEPRECATION")
@@ -193,16 +232,21 @@ class NovaAudioRouter(
             activeRoute = NovaAudioRouteLogic.Route.PHONE
             return
         }
-        runCatching {
-            manager.mode = AudioManager.MODE_IN_COMMUNICATION
+        claimCommunicationMode(manager)
+        @Suppress("DEPRECATION")
+        val scoStarted = runCatching {
             manager.startBluetoothSco()
             manager.isBluetoothScoOn = true
+            manager.isBluetoothScoOn
+        }.getOrDefault(false)
+        if (!scoStarted) {
+            // Honest fallback: never claim SCO (or leave the
+            // mode stuck in communication) when it failed.
+            restorePreviousMode(manager)
+            activeRoute = NovaAudioRouteLogic.Route.PHONE
+            return
         }
         activeRoute = NovaAudioRouteLogic.Route.SCO
-    }
-
-    private fun restoreNormalMode(manager: AudioManager) {
-        runCatching { manager.mode = AudioManager.MODE_NORMAL }
     }
 
     /**
@@ -234,12 +278,29 @@ class NovaAudioRouter(
                         manager.isBluetoothScoOn = false
                     }
                 }
-                restoreNormalMode(manager)
+                restorePreviousMode(manager)
             }
         } finally {
+            if (modeSetByUs) {
+                modeSetByUs = false
+                ownsCommunicationMode = false
+            }
             deviceListener = null
             activeRoute = NovaAudioRouteLogic.Route.PHONE
             runCatching { onAbandonFocus() }
         }
+    }
+
+    companion object {
+        /**
+         * True while Nova's own Live routing owns
+         * MODE_IN_COMMUNICATION (v1.5.24). The wake service
+         * passes this to WakeCallStateLogic.isInCall so
+         * Bluetooth Live is never a false in-call pause;
+         * another app's VoIP mode still counts as a call.
+         */
+        @Volatile
+        var ownsCommunicationMode: Boolean = false
+            private set
     }
 }

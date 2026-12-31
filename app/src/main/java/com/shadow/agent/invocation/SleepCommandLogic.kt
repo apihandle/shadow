@@ -68,6 +68,41 @@ object SleepCommandLogic {
         matchedPhrase(raw) != null
 
     /**
+     * Live-transcript guard (v1.5.24): only a FINAL user turn
+     * may put Nova to sleep. A partial transcript that
+     * momentarily equals a sleep phrase ("so jao" on its way
+     * to "so jao kal subah...") must never trigger standby.
+     */
+    fun shouldHandleTranscript(
+        raw: String,
+        partial: Boolean
+    ): Boolean = !partial && isSleepCommand(raw)
+
+    /**
+     * Sleep re-arm retry (v1.5.24): one rearm attempt could
+     * fail silently (background FGS start refused, service
+     * not yet created) and wake never came back after sleep.
+     * Retry a bounded number of times while the user is
+     * still opted in, still in standby, and the service is
+     * still not running; a running service (even paused for
+     * battery/thermal) needs no retry.
+     */
+    const val REARM_MAX_ATTEMPTS = 3
+
+    fun rearmRetryDelayMs(attempt: Int): Long =
+        if (attempt <= 1) 2_000L else 5_000L
+
+    fun shouldRetryRearm(
+        attempt: Int,
+        wakeOptedIn: Boolean,
+        standby: Boolean,
+        serviceRunning: Boolean,
+        stopOptOutLatched: Boolean
+    ): Boolean = attempt in 1 until REARM_MAX_ATTEMPTS &&
+        wakeOptedIn && standby && !serviceRunning &&
+        !stopOptOutLatched
+
+    /**
      * Cooldown before the wake word re-arms after sleep
      * (v1.5.21): covers the sleep chime plus the 800 ms echo
      * cooldown, so neither can re-trigger "Hey Nova", then

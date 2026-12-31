@@ -25,24 +25,32 @@ import kotlin.math.sqrt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import android.util.Log
 
 /**
  * "Hey Nova" on-device wake-word engine.
  *
- * Signal flow (Wake Word v2, v1.5.21): AudioRecord 16 kHz mono
+ * Signal flow (Wake Word v2, v1.5.24): AudioRecord 16 kHz mono
  * PCM16 from VOICE_RECOGNITION first (MIC fallback on init
- * failure or sustained zero-RMS frames; hardware
- * AcousticEchoCanceler attached to the record session when the
- * OEM offers it) -> 100 ms frames (1,600-sample
- * step) -> 3-frame energy gate with a smoothly adapting noise
- * floor (short spikes are flushed and never reach inference;
- * constant fan/TV is learned as floor and cannot hold the gate
- * open) -> 1.5 s sliding window (24,000 samples, RAM-only ring
- * buffer) -> 40-bin log-mel spectrogram (frame 640, hop 320,
- * FFT 1024, Hann window) -> DS-CNN .tflite classifier
- * (0 = background, 1 = hey_nova) -> 1 strong hit
- * >= threshold + 0.10 OR 2 consecutive hits >= threshold
+ * failure, sustained zero/error reads, or speech-like frames
+ * attenuated below the gate floor; hardware
+ * AcousticEchoCanceler attached only on the raw MIC source —
+ * stacking it on VOICE_RECOGNITION double-processes and
+ * attenuates soft voice) -> 100 ms frames (1,600-sample
+ * step) -> 2-frame energy gate whose floor is the Soft Voice
+ * preset's, with a smoothly adapting noise floor (a 1-frame
+ * spike is flushed and never reaches inference; constant
+ * fan/TV is learned as a bed and cannot hold the gate open,
+ * but soft speech over that bed re-opens it) -> 1.5 s sliding
+ * window (24,000 samples, RAM-only ring buffer; inference
+ * starts at 0.4 s of audio after start/pause, zero-padded,
+ * so there is no 1.5 s blind window) -> phrase-RMS AGC to
+ * the 0.06 training level -> 40-bin log-mel spectrogram
+ * (frame 640, hop 320, FFT 1024, Hann window) -> DS-CNN
+ * .tflite classifier (0 = background, 1 = hey_nova) -> 1
+ * strong hit >= threshold + 0.20 OR 2 consecutive hits
+ * >= threshold
  * (default 0.55), plus 3.5 s cooldown -> [onWake] with the
  * trailing <= 3 s of
  * RAM-only PCM (see [PcmRingBuffer]) so a one-breath command
@@ -85,10 +93,33 @@ object WakeWordConstants {
     const val LOG_EPSILON = 1e-6
     /** Default sensitivity (v1.5.22: 0.55; was 0.58 in v1.5.21). */
     const val THRESHOLD = 0.55f
-    /** A single hit this far above threshold triggers at once. */
-    const val STRONG_HIT_MARGIN = 0.10f
-    /** Consecutive above-gate frames before any inference. */
-    const val ENERGY_GATE_FRAMES = 3
+    /**
+     * A single hit this far above threshold triggers at once
+     * (v1.5.24: 0.20, was 0.10 — one marginal peak frame at
+     * threshold+0.10 from TV/transient noise fired a wake on
+     * its own; it now counts as hit 1 and needs a second).
+     */
+    const val STRONG_HIT_MARGIN = 0.20f
+    /**
+     * Consecutive above-gate frames before any inference
+     * (v1.5.24: 2 = 200 ms, was 3). Soft/far onset frames
+     * fluctuate around the floor; demanding 3 in a row
+     * flushed real "Hey" onsets. A 1-frame spike is still
+     * flushed, and the model + hit policy guard the rest.
+     * Exposed for Settings/service meters — read this
+     * constant (or WakeLevel.gateRequiredFrames), never a
+     * hardcoded frame count.
+     */
+    const val ENERGY_GATE_FRAMES = 2
+    /**
+     * Inference may run once this much audio is in the ring
+     * (0.4 s), zero-padded to the full window, instead of
+     * waiting for a full 1.5 s after start/pause (the blind
+     * window that swallowed an immediately-spoken phrase).
+     */
+    const val MIN_INFERENCE_SAMPLES = 6400
+    /** Consecutive inference failures before ERROR state. */
+    const val MAX_CONSECUTIVE_INFERENCE_FAILURES = 5
     /** Below-gate frames tolerated before an open gate closes. */
     const val ENERGY_GATE_HANGOVER_FRAMES = 8
     /** 3 s of 16 kHz PCM16 kept in RAM for the wake handoff. */
@@ -109,53 +140,53 @@ object WakeWordConstants {
     /** Settings slider range (v1.5.22: 0.30-0.90). */
     const val MIN_THRESHOLD = 0.30f
     const val MAX_THRESHOLD = 0.90f
+    /**
+     * Slider clamp; NaN/infinite (corrupt pref) falls back to
+     * the default instead of poisoning every comparison
+     * (NaN >= threshold is always false: wake silently dead).
+     */
     fun clampThreshold(v: Float): Float =
-        v.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
+        if (v.isFinite()) {
+            v.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
+        } else {
+            THRESHOLD
+        }
 
     /**
-     * Phone-mic gain varies far more than the +/-6 dB the model
-     * was augmented with, and log-mel has no level invariance:
-     * a quiet mic shifts every mel bin down and scores collapse.
-     * v1.5.21 peak/RMS AGC: normalize each analysis window
-     * toward RMS ~0.25 before mel/TFLite, peak-capped at 0.98
-     * and silence-floor clamped in [SoftVoiceAgc] (the live
-     * path) so silence / room noise is not amplified into
-     * speech. PARITY RISK: the previous target was the training
-     * RMS 0.06; 0.25 is +12.4 dB above it, which shifts every
-     * log-mel bin up by ~2.86. The mel math itself is unchanged
-     * (training parity), but scores at the new level MUST be
-     * re-verified on-device (Settings test meter / instrumented
-     * positive) — if they collapse, this one constant is the
-     * revert knob.
+     * Training-parity AGC target (v1.5.24): the model was
+     * trained at RMS ~0.06 and log-mel has no level
+     * invariance. v1.5.21 normalized toward 0.25 (+12.4 dB,
+     * every mel bin ~+2.86 above training) on the theory
+     * that louder scores better; that broke parity for
+     * normal AND soft speech. Back at 0.06, soft speech is
+     * still boosted to parity by the preset gain caps
+     * (0.002 x30, 0.0012 x50), loud speech scales down, and
+     * the noise ceiling keeps an amplified bed at 1/3 of
+     * target so it cannot score as speech.
      */
-    const val NORMALIZE_TARGET_RMS = 0.25
-    const val NORMALIZE_MAX_GAIN = 31.62 // +30 dB
-    /** Window RMS at/below this is silence: never boosted. */
+    const val NORMALIZE_TARGET_RMS = 0.06
+    const val NORMALIZE_MAX_GAIN = 31.62 // +30 dB (SOFT cap)
+    /** Phrase RMS at/below this is silence: never boosted. */
     const val SILENCE_FLOOR_RMS = 0.0006
     /** Peak ceiling after AGC gain (no hard clipping). */
     const val PEAK_CEILING = 0.98
 
+    /**
+     * The live AGC path ([SoftVoiceAgc.normalize]), exposed
+     * for the instrumented positive test so parity is proven
+     * on the code the engine actually runs — this used to be
+     * a second, divergent normalization that only tests
+     * exercised. [rms] is accepted for call-site compatibility
+     * and ignored: the decision uses phrase RMS.
+     */
     fun normalizeWindow(
         window: FloatArray,
-        rms: Double = RmsGate.rms(window)
-    ): FloatArray {
-        if (rms <= SILENCE_FLOOR_RMS) return window
-        var peak = 0.0
-        for (sample in window) {
-            val a = kotlin.math.abs(sample.toDouble())
-            if (a > peak) peak = a
-        }
-        val peakCap = if (peak > 0.0) PEAK_CEILING / peak
-            else Double.MAX_VALUE
-        val gain = minOf(
-            NORMALIZE_TARGET_RMS / rms,
-            NORMALIZE_MAX_GAIN, peakCap
-        )
-        if (gain == 1.0) return window
-        return FloatArray(window.size) {
-            (window[it] * gain).toFloat().coerceIn(-1f, 1f)
-        }
-    }
+        @Suppress("UNUSED_PARAMETER") rms: Double =
+            RmsGate.rms(window),
+        noiseFloor: Double = EnergyGate.MIN_NOISE_FLOOR,
+        preset: SoftVoiceBoost = SoftVoiceBoost.DEFAULT
+    ): FloatArray =
+        SoftVoiceAgc.normalize(window, noiseFloor, preset).samples
 
     /** STFT frames per window: 1 + (24000-640)/320 = 74. */
     const val MEL_FRAMES =
@@ -273,31 +304,44 @@ object RmsGate {
 }
 
 /**
- * 3-frame energy gate with an adaptive noise floor (v2).
+ * 2-frame energy gate with an adaptive noise floor (v1.5.24).
  *
  * Inference runs only while the gate is OPEN, and the gate
- * opens only after [requiredFrames] CONSECUTIVE frames whose
- * RMS clears max([minGateRms], noiseFloor x [floorFactor]).
- * A shorter spike (door slam, tap, cough) is flushed: the
- * count resets on the first below-gate frame and no inference
- * ever runs for it. Once open, [hangoverFrames] below-gate
- * frames are tolerated before closing, so the natural pause
- * between "Hey" and "Nova" does not close the gate mid-phrase.
+ * opens after [requiredFrames] CONSECUTIVE frames whose RMS
+ * clears the effective threshold. The preset floor
+ * ([minGateRms], set from the Soft Voice preset) is the
+ * floor that wins: the adaptive component starts below it
+ * (initial floor 0.0006 x [floorFactor] 1.6 = 0.00096), so
+ * SOFT (0.0020) / EXTRA_SOFT (0.0012) speech at RMS
+ * 0.002-0.004 opens the gate immediately in a quiet room.
+ * (Before v1.5.24 the initial floor 0.002 x factor 3.0 put
+ * the threshold at 0.006 regardless of preset, and soft
+ * speech below that was learned as floor instead of ever
+ * reaching inference.)
  *
- * The noise floor adapts asymmetrically and smoothly (EMA, no
- * jumps): it falls quickly toward quieter frames, rises toward
- * steady room noise (fan/TV), and barely moves during varying
- * loud speech, so it tracks the room without learning the
- * user's voice as noise. Constant-level sound is the tell: a
- * frame RMS within [STEADY_TOLERANCE] of the previous frame for
- * [STEADY_FRAMES] frames in a row (1.5 s) is a fan/TV/music
- * bed, not a wake phrase, so the floor then rises toward it
- * fast enough that the gate closes and stays closed — constant
- * noise never holds the gate (and inference) open. It is
- * capped so the gate threshold can never rise above
- * [MAX_NOISE_FLOOR] x [floorFactor]. [noteBackground] lets the
- * engine speed adaptation up when inference itself says the
- * open-gate audio is background (confidence near zero).
+ * A 1-frame spike (tap, click) is flushed. Once open,
+ * [hangoverFrames] below-gate frames are tolerated before
+ * closing, so the pause between "Hey" and "Nova" does not
+ * close the gate mid-phrase.
+ *
+ * Noise-floor learning never learns speech: the floor is
+ * frozen while the gate is open, frozen for varying frames
+ * above the preset floor, and [noteBackground] (inference
+ * judged the audio background) only teaches it during a
+ * steady bed. It rises only toward a steady constant-level
+ * bed (fan/TV: RMS within [STEADY_TOLERANCE] frame-to-frame
+ * for [STEADY_FRAMES]) or toward sub-preset room tone, and
+ * falls quickly toward quieter frames.
+ *
+ * Steady bed vs soft-over-fan: once a bed is established
+ * ([bedLevel]), the effective threshold drops to
+ * bed x [BED_SPEECH_FACTOR] (never below the preset floor),
+ * because soft speech over a fan adds in power and reads
+ * only ~1.2x the bed. The steady-close that keeps constant
+ * noise from holding inference open applies only at the
+ * bed level itself; a sustained level above
+ * bed x [BED_SPEECH_FACTOR] is treated as speech over the
+ * bed and is neither closed nor learned.
  * Pure and unit-tested; no Android dependencies.
  */
 class EnergyGate(
@@ -307,7 +351,7 @@ class EnergyGate(
         WakeWordConstants.RMS_GATE_THRESHOLD,
     private val hangoverFrames: Int =
         WakeWordConstants.ENERGY_GATE_HANGOVER_FRAMES,
-    private val floorFactor: Double = 3.0
+    private val floorFactor: Double = DEFAULT_FLOOR_FACTOR
 ) {
     data class State(
         val open: Boolean,
@@ -319,11 +363,14 @@ class EnergyGate(
     )
 
     /**
-     * Absolute gate floor; the Soft Voice Boost preset lowers
-     * it (v1.5.19) so soft speech in a quiet room can open
-     * the gate. The adaptive noise floor still applies on top.
+     * Absolute gate floor — the Soft Voice preset's floor,
+     * applied exactly (config values never override it).
+     * NaN/non-positive writes keep the compiled floor.
      */
-    @Volatile var minGateRms: Double = minGateRms
+    @Volatile var minGateRms: Double = sanitizeFloor(minGateRms)
+        set(value) {
+            field = sanitizeFloor(value)
+        }
 
     var noiseFloor: Double = INITIAL_NOISE_FLOOR
         private set
@@ -331,18 +378,34 @@ class EnergyGate(
         private set
     var framesAbove: Int = 0
         private set
+    /** Learned constant-level bed RMS; 0 = none established. */
+    var bedLevel: Double = 0.0
+        private set
+    /** Consecutive near-identical-RMS frames (constant bed). */
+    var steadyRun: Int = 0
+        private set
     private var belowRun = 0
-    /** Consecutive near-identical-RMS frames (constant noise). */
-    private var steadyRun = 0
     private var prevRms = -1.0
 
-    fun gateThreshold(): Double =
-        max(minGateRms, noiseFloor * floorFactor)
+    val isSteadyBed: Boolean get() = steadyRun >= STEADY_FRAMES
+
+    /**
+     * Effective threshold: preset floor vs adaptive floor,
+     * lowered to bed-relative once a steady bed is known so
+     * soft speech over a fan can open the gate.
+     */
+    fun gateThreshold(): Double {
+        val base = max(minGateRms, noiseFloor * floorFactor)
+        if (bedLevel <= 0.0) return base
+        val overBed = max(minGateRms, bedLevel * BED_SPEECH_FACTOR)
+        return min(base, overBed)
+    }
 
     /** Feed one frame RMS; returns the gate state after it. */
-    fun feed(rms: Double): State {
-        // Constant-level detector: speech RMS jumps around
-        // frame to frame; a fan/TV bed barely moves.
+    fun feed(rawRms: Double): State {
+        // NaN/infinite/negative frames read as silence and
+        // never poison the floor or the steady detector.
+        val rms = if (rawRms.isFinite()) max(0.0, rawRms) else 0.0
         steadyRun = if (prevRms > 0.0 && rms > 0.0 &&
             kotlin.math.abs(rms - prevRms) <=
             STEADY_TOLERANCE * max(rms, prevRms)
@@ -352,23 +415,20 @@ class EnergyGate(
             0
         }
         prevRms = rms
+        if (isSteadyBed) updateBed(rms)
         val threshold = gateThreshold()
-        if (steadyRun >= STEADY_FRAMES && rms >= threshold) {
-            // Constant-level bed (fan/TV/music) for 1.5 s+:
-            // force the gate closed even when the level is
-            // above the capped floor threshold, so constant
-            // noise never holds inference open. A real wake
-            // phrase varies frame to frame and resets the
-            // steady run; speech over the bed changes the
-            // level and re-opens the gate normally.
+        val atBedLevel = bedLevel <= 0.0 ||
+            rms <= bedLevel * BED_CLOSE_FACTOR
+        if (isSteadyBed && rms >= threshold && atBedLevel) {
+            // Constant-level bed at/above the threshold:
+            // force closed so fan/TV/music never holds
+            // inference open. A level sustained ABOVE the
+            // bed (soft speech over fan) is exempt below.
             isOpen = false
             framesAbove = 0
             belowRun = 0
             adapt(rms, threshold)
-            return State(
-                isOpen, framesAbove, requiredFrames,
-                rms, noiseFloor, gateThreshold()
-            )
+            return state(rms)
         }
         if (rms >= threshold) {
             framesAbove = min(requiredFrames, framesAbove + 1)
@@ -388,47 +448,71 @@ class EnergyGate(
             }
         }
         adapt(rms, threshold)
-        return State(
-            isOpen, framesAbove, requiredFrames,
-            rms, noiseFloor, gateThreshold()
-        )
+        return state(rms)
+    }
+
+    private fun state(rms: Double): State = State(
+        isOpen, framesAbove, requiredFrames,
+        rms, noiseFloor, gateThreshold()
+    )
+
+    private fun updateBed(rms: Double) {
+        // Learn the bed only at bed level: a sustained level
+        // well above an established bed is speech over it,
+        // and must not drag the bed up to meet it.
+        if (bedLevel > 0.0 && rms > bedLevel * BED_CLOSE_FACTOR) {
+            return
+        }
+        bedLevel = if (bedLevel <= 0.0) {
+            rms
+        } else {
+            0.90 * bedLevel + 0.10 * rms
+        }
     }
 
     /**
-     * Inference judged the open-gate audio background: let the
-     * floor rise toward it faster than speech adaptation, so
-     * steady room noise closes the gate instead of holding it
-     * open. Only call on near-zero confidence.
+     * Inference judged the open-gate audio background. Only
+     * a steady bed may be learned this way (v1.5.24): the
+     * first frames of a real phrase also score near zero
+     * while the window fills, and learning them raised the
+     * floor mid-phrase until the gate closed on the user.
      */
-    fun noteBackground(rms: Double) {
+    fun noteBackground(rawRms: Double) {
+        if (!isSteadyBed) return
+        val rms = if (rawRms.isFinite()) max(0.0, rawRms) else 0.0
+        if (bedLevel > 0.0 && rms > bedLevel * BED_CLOSE_FACTOR) {
+            return
+        }
         if (rms > noiseFloor) {
-            // v1.5.18: 0.97/0.03 (was 0.99/0.01) — inference
-            // already judged this background, so steady TV /
-            // fan closes the gate in seconds, not a minute.
-            // The MAX cap still protects a following quiet
-            // wake phrase, and the floor decays fast in quiet.
             noiseFloor = (0.97 * noiseFloor + 0.03 * rms)
                 .coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
         }
     }
 
     private fun adapt(rms: Double, threshold: Double) {
+        // Mid-phrase protection: while the gate is open the
+        // floor is frozen (except the steady-bed close path,
+        // which has already forced the gate shut). Speech
+        // frames must never become the noise floor.
+        if (isOpen) return
         noiseFloor = when {
             rms < noiseFloor -> 0.80 * noiseFloor + 0.20 * rms
-            // Constant-level bed at/above the gate for 1.5 s+:
-            // learn it as floor so the gate closes and constant
-            // fan/TV never holds inference open.
-            steadyRun >= STEADY_FRAMES && rms >= threshold ->
+            // Steady bed: learn it so constant noise closes.
+            isSteadyBed && rms >= threshold ->
                 0.95 * noiseFloor + 0.05 * rms
-            rms < threshold -> 0.95 * noiseFloor + 0.05 * rms
-            // Loud, varying frame (speech or spike): barely move.
-            else -> 0.998 * noiseFloor + 0.002 * rms
+            // Sub-preset room tone: gentle rise toward it.
+            rms < minGateRms -> 0.95 * noiseFloor + 0.05 * rms
+            // Varying frame at/above the preset floor is
+            // candidate speech (even if a loud room's
+            // threshold kept the gate shut): never learn it.
+            else -> noiseFloor
         }.coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
     }
 
     /**
-     * Close the gate without forgetting the learned room floor
-     * (hard-pause: live session / Nova speaking / overlay).
+     * Close the gate without forgetting the learned room
+     * floor/bed (hard-pause: live session / Nova speaking /
+     * overlay). The room does not change during a pause.
      */
     fun closeGate() {
         isOpen = false
@@ -440,17 +524,35 @@ class EnergyGate(
 
     fun reset() {
         noiseFloor = INITIAL_NOISE_FLOOR
+        bedLevel = 0.0
         closeGate()
     }
 
     companion object {
-        const val INITIAL_NOISE_FLOOR = 0.002
+        /**
+         * Starts BELOW every preset floor x factor, so the
+         * preset floor governs from the first frame.
+         */
+        const val INITIAL_NOISE_FLOOR = 0.0006
         const val MIN_NOISE_FLOOR = 0.0003
         const val MAX_NOISE_FLOOR = 0.010
+        /** Adaptive component: threshold = floor x this. */
+        const val DEFAULT_FLOOR_FACTOR = 1.6
         /** RMS within 12% of previous frame counts as steady. */
         const val STEADY_TOLERANCE = 0.12
         /** 15 x 100 ms = 1.5 s of constant level = noise bed. */
         const val STEADY_FRAMES = 15
+        /** Speech-over-bed opens at bed RMS x this. */
+        const val BED_SPEECH_FACTOR = 1.18
+        /** Steady-close/learn only within bed RMS x this. */
+        const val BED_CLOSE_FACTOR = 1.10
+
+        private fun sanitizeFloor(v: Double): Double =
+            if (v.isFinite() && v > 0.0) {
+                v
+            } else {
+                WakeWordConstants.RMS_GATE_THRESHOLD
+            }
     }
 }
 
@@ -474,7 +576,15 @@ data class WakeLevel(
     /** True only on the exact triggering frame. */
     val triggered: Boolean = false,
     /** AudioRecord source in use (6=VOICE_RECOGNITION, 1=MIC). */
-    val audioSource: Int = 0
+    val audioSource: Int = 0,
+    /**
+     * Wall-clock ms when this frame was captured (v1.5.24
+     * heartbeat): a watchdog compares it against now to
+     * detect a wedged capture loop still claiming Listening.
+     */
+    val lastFrameAtMs: Long = 0L,
+    /** Wall-clock ms of the last completed inference, 0=none. */
+    val lastInferenceAtMs: Long = 0L
 )
 
 /**
@@ -579,6 +689,9 @@ class WakeRingBuffer(private val capacity: Int) {
     private var totalWritten = 0L
 
     val isFull: Boolean get() = totalWritten >= capacity
+    /** Samples currently held (<= capacity). */
+    val filledSamples: Int
+        get() = min(totalWritten, capacity.toLong()).toInt()
 
     fun write(chunk: FloatArray) {
         for (sample in chunk) {
@@ -591,7 +704,15 @@ class WakeRingBuffer(private val capacity: Int) {
     fun snapshot(): FloatArray {
         val out = FloatArray(capacity)
         if (!isFull) {
-            buffer.copyInto(out, 0, 0, writePos)
+            // Right-align partial audio (v1.5.24): leading
+            // silence + the phrase at the window tail, the
+            // same shape as a phrase ending now. Left-aligned
+            // partial data put the phrase at the window head
+            // with trailing silence, which scores poorly and
+            // forced the 1.5 s blind wait after start/pause.
+            buffer.copyInto(
+                out, capacity - writePos, 0, writePos
+            )
             return out
         }
         val tail = capacity - writePos
@@ -608,9 +729,9 @@ class WakeRingBuffer(private val capacity: Int) {
 }
 
 /**
- * Trigger decision, pure and testable (v1.5.21): ONE strong
+ * Trigger decision, pure and testable (v1.5.24): ONE strong
  * hit >= threshold + [WakeWordConstants.STRONG_HIT_MARGIN]
- * triggers immediately, otherwise TWO consecutive hits
+ * (0.20) triggers immediately, otherwise TWO consecutive hits
  * >= [threshold] (default 0.55) are needed. A sub-threshold
  * score resets the run; after a trigger, hits are ignored
  * for the 3.5 s cooldown.
@@ -634,8 +755,8 @@ class WakeHitTracker(
 
     /**
      * Single-hit trigger level for the current threshold.
-     * Epsilon: 0.55f + 0.10f = 0.65000004f in float, which
-     * would reject an exact nominal strong hit of 0.65f.
+     * Epsilon: 0.55f + 0.20f overshoots 0.75f in float,
+     * which would reject an exact nominal strong hit.
      */
     val strongThreshold: Float
         get() = minOf(
@@ -651,6 +772,12 @@ class WakeHitTracker(
 
     /** True on a strong hit, or on the 2nd consecutive hit. */
     fun feed(confidence: Float, nowMs: Long): Boolean {
+        // NaN/infinite score (broken inference) is a miss,
+        // never a hit and never a stuck run.
+        if (!confidence.isFinite()) {
+            run = 0
+            return false
+        }
         if (nowMs < cooldownUntilMs) {
             run = 0
             return false
@@ -743,14 +870,26 @@ object WakePauseLogic {
     }
 }
 
-/** Pure AEC attach decision for the wake mic session. */
+/**
+ * Pure AEC attach decision for the wake mic session.
+ * v1.5.24: attach ONLY on the raw MIC source.
+ * VOICE_RECOGNITION already runs OEM speech processing
+ * (AEC/NS/AGC on most HALs); stacking a second
+ * AcousticEchoCanceler on it double-processes the signal
+ * and attenuates exactly the soft/far voice the gate and
+ * AGC are tuned to catch. Nova's own voice is already
+ * excluded by the hard-pause + echo-cooldown guards.
+ */
 object WakeAecLogic {
     fun shouldAttach(
         userEnabled: Boolean,
         echoCancelerAvailable: Boolean,
-        audioSessionId: Int
+        audioSessionId: Int,
+        audioSource: Int =
+            WakeAudioSourceLogic.SOURCE_MIC
     ): Boolean = userEnabled && echoCancelerAvailable &&
-        audioSessionId > 0
+        audioSessionId > 0 &&
+        audioSource == WakeAudioSourceLogic.SOURCE_MIC
 }
 
 /**
@@ -777,9 +916,17 @@ object WakeAudioSourceLogic {
     /** Consecutive zero/error reads before fallback or ERROR. */
     const val BAD_READS_TO_FALLBACK = ZERO_RMS_FRAMES_TO_FALLBACK
 
-    /** AudioRecord buffer: max(minBuffer * 2, 4096) bytes. */
-    fun bufferSizeBytes(minBufferBytes: Int): Int =
-        maxOf(minBufferBytes * 2, 4096)
+    /**
+     * AudioRecord buffer (v1.5.24): at least 8 capture steps
+     * (8 x 3200 B = 25,600 B = 800 ms) so a slow inference
+     * frame cannot overrun the HAL buffer and drop audio
+     * mid-phrase; the old max(min*2, 4096) could hold barely
+     * one step on some devices.
+     */
+    fun bufferSizeBytes(minBufferBytes: Int): Int = maxOf(
+        minBufferBytes * 2,
+        WakeWordConstants.STEP_SAMPLES * 2 * 8
+    )
     /** At/below this frame RMS the frame counts as zero. */
     const val ZERO_RMS_EPSILON = 1e-6
 
@@ -874,6 +1021,196 @@ class WakeReadHealthTracker(
 }
 
 /**
+ * Attenuated-source detector (v1.5.24), pure and unit-tested.
+ * Some OEM VOICE_RECOGNITION paths apply aggressive noise
+ * suppression that chops soft/far speech to a fraction of
+ * the gate floor — never exact zero, so the zero-RMS
+ * fallback never fired and soft "Hey Nova" was inaudible to
+ * the engine while normal voice worked. Evidence of an
+ * attempt: frames well above the recent quiet baseline
+ * (>= [ATTEMPT_BASELINE_FACTOR] x the window minimum) yet
+ * still below the preset gate floor, repeated
+ * [ATTEMPTS_TO_FALLBACK] times inside [WINDOW_FRAMES]
+ * (4 s), with no frame ever reaching the gate floor (a
+ * gate-level frame proves the source works and resets).
+ * Steady room/fan noise does not qualify: its frames sit
+ * near its own baseline. On trigger the engine switches
+ * once to raw MIC, same as the silent-source fallback.
+ */
+class AttenuatedSourceDetector(
+    private val attemptsToFallback: Int = ATTEMPTS_TO_FALLBACK,
+    private val windowFrames: Int = WINDOW_FRAMES
+) {
+    private val recent = ArrayDeque<Double>()
+    val attemptFrames: Int get() = attempts
+    private var attempts = 0
+
+    /**
+     * Feed one frame. True once attenuated speech-like
+     * attempts prove VOICE_RECOGNITION is chopping soft
+     * voice below [gateFloorRms].
+     */
+    fun feed(
+        frameRms: Double,
+        gateFloorRms: Double,
+        currentSource: Int,
+        alreadyFellBack: Boolean
+    ): Boolean {
+        if (alreadyFellBack ||
+            currentSource !=
+                WakeAudioSourceLogic.SOURCE_VOICE_RECOGNITION ||
+            !frameRms.isFinite() || !gateFloorRms.isFinite() ||
+            gateFloorRms <= 0.0
+        ) {
+            reset()
+            return false
+        }
+        if (frameRms >= gateFloorRms) {
+            // Source delivers gate-level audio: it works.
+            reset()
+            return false
+        }
+        recent.addLast(max(0.0, frameRms))
+        while (recent.size > windowFrames) recent.removeFirst()
+        if (recent.size < MIN_BASELINE_FRAMES) return false
+        val baseline = recent.minOrNull() ?: return false
+        val attempt = frameRms >= MIN_ATTEMPT_RMS &&
+            frameRms >= baseline * ATTEMPT_BASELINE_FACTOR &&
+            baseline > 0.0
+        if (attempt) attempts++
+        // Attempts age out with the window: recompute from
+        // the retained frames so old attempts cannot combine
+        // with new ones across a long quiet stretch.
+        if (recent.size == windowFrames) {
+            attempts = recent.count {
+                it >= MIN_ATTEMPT_RMS &&
+                    it >= baseline * ATTEMPT_BASELINE_FACTOR
+            }
+        }
+        return attempts >= attemptsToFallback
+    }
+
+    fun reset() {
+        recent.clear()
+        attempts = 0
+    }
+
+    companion object {
+        /** 40 x 100 ms observation window. */
+        const val WINDOW_FRAMES = 40
+        const val MIN_BASELINE_FRAMES = 10
+        /** Speech-like attempts inside the window to switch. */
+        const val ATTEMPTS_TO_FALLBACK = 4
+        /** Attempt frame must clear the quiet baseline by x. */
+        const val ATTEMPT_BASELINE_FACTOR = 1.8
+        /** Below this a frame is room tone, not an attempt. */
+        const val MIN_ATTEMPT_RMS = 0.0003
+    }
+}
+
+/**
+ * Model tensor-shape validation (v1.5.24), pure. The engine
+ * feeds exactly [WakeWordConstants.MEL_FRAMES] x
+ * [WakeWordConstants.MEL_BINS] values and reads 2 scores;
+ * a retrained/swapped model with any other shape must fail
+ * loudly at load (MODEL_INVALID) instead of silently
+ * scoring garbage or throwing inside every inference.
+ * A leading batch dim of 1 is accepted; -1 (dynamic) is
+ * accepted only for that batch dim.
+ */
+object WakeModelShapeLogic {
+    /** Null = valid; otherwise the exact mismatch. */
+    fun validate(
+        inputShape: IntArray,
+        outputShape: IntArray,
+        expectedInputElements: Int =
+            WakeWordConstants.MEL_FRAMES *
+                WakeWordConstants.MEL_BINS,
+        expectedOutputElements: Int = 2,
+        expectedMelFrames: Int = WakeWordConstants.MEL_FRAMES,
+        expectedMelBins: Int = WakeWordConstants.MEL_BINS
+    ): String? {
+        val inputElements = elementCount(inputShape)
+            ?: return "model input shape " +
+                inputShape.contentToString() + " invalid"
+        // Trailing dims must be [melFrames, melBins] in
+        // order: a transposed [40, 74] model has the same
+        // element count but would score garbage.
+        if (inputShape.size >= 2 &&
+            (inputShape[inputShape.size - 2] !=
+                expectedMelFrames ||
+                inputShape[inputShape.size - 1] !=
+                expectedMelBins)
+        ) {
+            return "model input shape " +
+                inputShape.contentToString() +
+                " is not [$expectedMelFrames, " +
+                "$expectedMelBins] log-mel"
+        }
+        if (inputElements != expectedInputElements) {
+            return "model input shape " +
+                inputShape.contentToString() + " = " +
+                "$inputElements elements, expected " +
+                "$expectedInputElements (74x40 log-mel)"
+        }
+        val outputElements = elementCount(outputShape)
+            ?: return "model output shape " +
+                outputShape.contentToString() + " invalid"
+        if (outputElements != expectedOutputElements) {
+            return "model output shape " +
+                outputShape.contentToString() + " = " +
+                "$outputElements elements, expected " +
+                "$expectedOutputElements (background/hey_nova)"
+        }
+        return null
+    }
+
+    private fun elementCount(shape: IntArray): Int? {
+        if (shape.isEmpty()) return null
+        var count = 1
+        for ((index, dim) in shape.withIndex()) {
+            when {
+                dim > 0 -> count *= dim
+                // Dynamic batch dim only.
+                dim == -1 && index == 0 -> Unit
+                else -> return null
+            }
+        }
+        return count
+    }
+}
+
+/**
+ * Consecutive inference-failure budget (v1.5.24), pure.
+ * One transient TFLite failure is tolerated; reaching
+ * [WakeWordConstants.MAX_CONSECUTIVE_INFERENCE_FAILURES]
+ * in a row means the model path is broken and the engine
+ * must surface ERROR instead of claiming Listening while
+ * every inference silently returns null.
+ */
+class WakeInferenceHealthTracker(
+    private val maxConsecutiveFailures: Int =
+        WakeWordConstants.MAX_CONSECUTIVE_INFERENCE_FAILURES
+) {
+    var consecutiveFailures: Int = 0
+        private set
+
+    /** True when the failure budget is exhausted. */
+    fun onFailure(): Boolean {
+        consecutiveFailures++
+        return consecutiveFailures >= maxConsecutiveFailures
+    }
+
+    fun onSuccess() {
+        consecutiveFailures = 0
+    }
+
+    fun reset() {
+        consecutiveFailures = 0
+    }
+}
+
+/**
  * Auto-start decision (v1.5.22), pure and unit-tested. Wake
  * listening re-arms from MainActivity.onResume / app open —
  * NOT from any Home card (the v1.5.21 Home cleanup removed
@@ -917,8 +1254,12 @@ object WakeAutoStartLogic {
  * ERROR/DISCONNECTED clears session + Live-speaking (echo
  * cooldown still applies from [speechEndedAtMs]); a CONNECTING
  * session older than [CONNECTING_STALE_MS] is stale, not a
- * reason to stay paused; an overlay flag with no token held
- * is a leak and clears.
+ * reason to stay paused; the overlay flag is reconciled to
+ * the REAL held-token check (v1.5.24) in both directions:
+ * a mirror with no token held is a leak and clears, and a
+ * held token pauses even when a restart cleared the mirror
+ * (inverse leak). The [overlayVisible] mirror input is kept
+ * for call-site compatibility and no longer trusted.
  */
 object WakePauseRecoveryLogic {
     const val CONNECTING_STALE_MS = 30_000L
@@ -947,7 +1288,8 @@ object WakePauseRecoveryLogic {
             sessionActive = sessionActive,
             // Playback speaking cannot outlive its session.
             liveSpeaking = liveSpeaking && sessionActive,
-            overlayVisible = overlayVisible && overlayTokenHeld
+            // Real held set wins over the mirror, both ways.
+            overlayVisible = overlayTokenHeld
         )
     }
 }
@@ -1033,13 +1375,18 @@ class LogMelExtractor(
             .toFloat()
     }
     private val melWeights: Array<FloatArray> = buildMelWeights()
+    // Scratch reused across calls (v1.5.24): extract() runs
+    // every 100 ms on the capture thread; allocating FFT
+    // buffers per call added GC pauses inside the step
+    // budget. Single-threaded use only (the capture loop);
+    // the returned mel array is still freshly allocated.
+    private val re = DoubleArray(config.fftLength)
+    private val im = DoubleArray(config.fftLength)
+    private val power = DoubleArray(config.fftLength / 2 + 1)
 
     fun extract(window: FloatArray): FloatArray {
         val frames = config.melFrames
         val out = FloatArray(frames * config.melBins)
-        val re = DoubleArray(config.fftLength)
-        val im = DoubleArray(config.fftLength)
-        val power = DoubleArray(config.fftLength / 2 + 1)
         for (f in 0 until frames) {
             re.fill(0.0); im.fill(0.0)
             val start = f * config.frameStep
@@ -1184,7 +1531,26 @@ object WakeWordRuntime {
         val modelState: WakeModelState =
             WakeModelState.NOT_LOADED,
         /** Exact last error (model/mic/read), never swallowed. */
-        val lastError: String? = null
+        val lastError: String? = null,
+        /**
+         * Wall-clock ms of the last service/engine heartbeat
+         * (v1.5.24). 0 = none received yet; Settings shows
+         * that honestly instead of inventing liveness. The
+         * service/engine stamps it via [noteHeartbeat].
+         */
+        val lastHeartbeatAtMs: Long = 0L,
+        /**
+         * Capture heartbeat (v1.5.24): wall-clock ms of the
+         * last frame the engine actually read, refreshed by
+         * the engine at most once a second while listening.
+         * A service watchdog treats LISTENING with a stale
+         * heartbeat as a wedged loop. 0 = no frame yet.
+         * Service onLevel copies must preserve this field
+         * (copy() does) or set it from level.lastFrameAtMs.
+         */
+        val lastFrameAtMs: Long = 0L,
+        /** Wall-clock ms of last completed inference. */
+        val lastInferenceAtMs: Long = 0L
     ) {
         /** Live RMS for diagnostics (same value as [rms]). */
         val liveRms: Float get() = rms
@@ -1206,17 +1572,88 @@ object WakeWordRuntime {
                     "PAUSED(" + (pauseReason ?: reason) + ")"
                 else -> engineState.name
             }
+
+        /**
+         * Honest heartbeat label (v1.5.24): never claims the
+         * service is alive when no heartbeat ever arrived, and
+         * a future/clock-skewed stamp reads as "abhi" rather
+         * than a negative age.
+         */
+        fun heartbeatText(nowMs: Long): String {
+            if (lastHeartbeatAtMs <= 0L) {
+                return "Heartbeat: abhi tak nahi aaya"
+            }
+            val ageSec = ((nowMs - lastHeartbeatAtMs) / 1000L)
+                .coerceAtLeast(0L)
+            return when {
+                ageSec < 2L -> "Heartbeat: abhi"
+                ageSec < 60L -> "Heartbeat: ${ageSec}s pehle"
+                else -> "Heartbeat: ${ageSec / 60L}m " +
+                    "${ageSec % 60L}s pehle"
+            }
+        }
+
+        /**
+         * Failure/pause pill text for Home/Settings (v1.5.24),
+         * or null when there is nothing wrong to surface.
+         * [optedIn] is the persisted wake opt-in: a stopped
+         * engine is only a failure when the user asked for it.
+         * The test meter owning the mic is not a failure.
+         */
+        fun failureReasonPill(optedIn: Boolean): String? = when {
+            testMode -> null
+            engineState == WakeEngineState.ERROR ->
+                "Wake word fail: " + (lastError ?: reason)
+            !optedIn -> null
+            engineState == WakeEngineState.PAUSED ->
+                "Wake word pause: " + (pauseReason ?: reason)
+            !running || serviceState == WakeServiceState.STOPPED ->
+                "Wake word band hai: " + reason
+            else -> null
+        }
     }
     private val _status = MutableStateFlow(Status())
     val status: StateFlow<Status> = _status.asStateFlow()
     fun publish(status: Status) { _status.value = status }
+
+    /**
+     * Atomic read-modify-write (v1.5.24): StateFlow.update is
+     * a CAS loop, so concurrent publishers (service level
+     * frames, Settings test meter, pause collectors) can no
+     * longer lose each other's fields the way
+     * `value = transform(value)` did.
+     */
     fun update(transform: (Status) -> Status) {
-        _status.value = transform(_status.value)
+        _status.update(transform)
     }
+
+    /** Stamp a service/engine heartbeat (v1.5.24). */
+    fun noteHeartbeat(nowMs: Long = System.currentTimeMillis()) {
+        update { it.copy(lastHeartbeatAtMs = nowMs) }
+    }
+
+    /**
+     * Diagnostics reset for a (re)start (v1.5.24): peak and
+     * last errors from the previous run must not be shown as
+     * if they belonged to the new one. Live levels/gate clear
+     * too; the heartbeat stamps the start moment.
+     */
+    fun resetForStart(
+        current: Status,
+        nowMs: Long = System.currentTimeMillis()
+    ): Status = current.copy(
+        rms = 0f, confidence = 0f, normalizedEnergy = 0f,
+        gateOpen = false, gateFrames = 0,
+        peakConfidence = 0f,
+        inferenceErrors = 0, lastInferenceError = null,
+        lastError = null, pauseReason = null,
+        lastHeartbeatAtMs = nowMs
+    )
     // ---- Diagnostic state transitions (v1.5.22), pure ----
     fun listening(
-        current: Status, source: Int, threshold: Float
-    ): Status = current.copy(
+        current: Status, source: Int, threshold: Float,
+        nowMs: Long = System.currentTimeMillis()
+    ): Status = resetForStart(current, nowMs).copy(
         running = true, reason = "Listening",
         serviceState = WakeServiceState.RUNNING,
         micCaptureActive = true, audioSource = source,
@@ -1231,6 +1668,7 @@ object WakeWordRuntime {
         threshold: Float
     ): Status = current.copy(
         running = false, rms = 0f, confidence = 0f,
+        normalizedEnergy = 0f,
         gateOpen = false, gateFrames = 0,
         reason = pauseReason,
         serviceState = WakeServiceState.RUNNING,
@@ -1242,11 +1680,17 @@ object WakeWordRuntime {
     fun error(
         current: Status, error: String,
         threshold: Float = current.threshold,
-        modelError: Boolean = false
+        modelError: Boolean = false,
+        // Honest service state (v1.5.24): callers that know
+        // the FGS died (or never started) pass STOPPED;
+        // in-service errors keep the live RUNNING state.
+        serviceState: WakeServiceState = current.serviceState
     ): Status = current.copy(
         running = false, rms = 0f, confidence = 0f,
+        normalizedEnergy = 0f,
         gateOpen = false, gateFrames = 0,
         reason = error, micCaptureActive = false,
+        serviceState = serviceState,
         engineState = WakeEngineState.ERROR,
         pauseReason = null, lastError = error,
         modelState = if (modelError) {
@@ -1262,6 +1706,7 @@ object WakeWordRuntime {
         threshold: Float = current.threshold
     ): Status = current.copy(
         running = false, rms = 0f, confidence = 0f,
+        normalizedEnergy = 0f, testMode = false,
         gateOpen = false, gateFrames = 0,
         reason = reason,
         serviceState = WakeServiceState.STOPPED,
@@ -1288,10 +1733,12 @@ object WakeWordRuntime {
             "AudioRecord init failed / mic busy: " +
                 (detail ?: "dusra app mic use kar raha hoga")
         NovaWakeWordEngine.StartResult.NOT_READY -> when (decision) {
-            InvocationLogic.WakeDecision.LOW_BATTERY ->
-                "Battery 15% ya usse kam hai, wake word pause hai"
+            // Battery texts delegate to InvocationLogic
+            // (v1.5.24) so the charging exception / saver
+            // wording can never drift between surfaces.
+            InvocationLogic.WakeDecision.LOW_BATTERY,
             InvocationLogic.WakeDecision.BATTERY_SAVER ->
-                "Battery Saver on hai, wake word pause hai"
+                InvocationLogic.wakeStatusText(decision)
             InvocationLogic.WakeDecision.IN_CALL ->
                 "Call ke dauran wake word pause hai"
             InvocationLogic.WakeDecision.SCREEN_OFF_NOT_CHARGING ->
@@ -1325,6 +1772,18 @@ class NovaWakeWordEngine(
      * plus any one-breath command already spoken). The owner
      * streams it into Gemini Live; see NovaWakeWordService.
      */
+    /**
+     * Fired once when the engine stops itself on a hard
+     * error (dead capture, exhausted inference-failure
+     * budget) with the exact reason (v1.5.24). The engine
+     * also publishes WakeWordRuntime ERROR itself; this
+     * callback lets the service stop/restart the FGS
+     * instead of idling over a dead engine. Null = status
+     * publication only (Settings test meter). Declared
+     * before [onWake] so existing trailing-lambda call
+     * sites keep binding to onWake.
+     */
+    private val onError: ((String) -> Unit)? = null,
     private val onWake: (ShortArray) -> Unit
 ) {
     @Volatile var lastDecision: InvocationLogic.WakeDecision? = null
@@ -1335,6 +1794,24 @@ class NovaWakeWordEngine(
         private set
     @Volatile var lastInferenceError: String? = null
         private set
+    /**
+     * Capture heartbeat (v1.5.24): wall-clock ms of the last
+     * frame read / last completed inference. Exposed for a
+     * service watchdog; 0 until the first frame/inference.
+     */
+    @Volatile var lastFrameAtMs: Long = 0L
+        private set
+    @Volatile var lastInferenceAtMs: Long = 0L
+        private set
+    /** Frames read since this engine was created. */
+    @Volatile var framesProcessed: Long = 0L
+        private set
+    /**
+     * Gate frames required to open (v1.5.24): the constant,
+     * exposed so service/Settings meters never hardcode it.
+     */
+    val gateRequiredFrames: Int
+        get() = WakeWordConstants.ENERGY_GATE_FRAMES
     var threshold: Float
         get() = hitTracker.threshold
         set(value) {
@@ -1348,10 +1825,11 @@ class NovaWakeWordEngine(
      */
     @Volatile var echoCancelerEnabled: Boolean = true
     /**
-     * Soft Voice Boost preset (v1.5.19): lowers the energy
-     * gate floor and raises the pre-extractor AGC cap for
-     * soft/far speech; gain stays noise-floor clamped.
-     * Applied to the live gate and the next window.
+     * Soft Voice Boost preset (v1.5.19): its gate floor is
+     * applied to the live gate exactly (v1.5.24: preset
+     * wins over any config gate value) and its gain cap
+     * bounds the pre-extractor AGC; gain stays noise-floor
+     * clamped. Applied to the next frame/window.
      */
     @Volatile var softVoiceBoost: SoftVoiceBoost =
         SoftVoiceBoost.DEFAULT
@@ -1391,6 +1869,12 @@ class NovaWakeWordEngine(
     @Volatile private var runGeneration = 0L
     private val lifecycleLock = Any()
     private val extractor = LogMelExtractor(config)
+    // Reused inference buffers (v1.5.24): allocateDirect per
+    // 100 ms frame churned native memory inside the step
+    // budget. Sized on first use from the validated model
+    // tensors; capture thread only.
+    private var inferenceInput: ByteBuffer? = null
+    private var inferenceOutput: ByteBuffer? = null
     private val hitTracker = WakeHitTracker(
         config.threshold, config.consecutiveHits, config.cooldownMs
     )
@@ -1559,10 +2043,12 @@ class NovaWakeWordEngine(
 
     /**
      * Attach hardware AEC to this AudioRecord session when the
-     * user left audio preprocessing on and the OEM HAL offers
-     * it, so Nova's speaker output is cancelled from the wake
-     * mic path. Any failure is a graceful no-op: capture
-     * continues on the plain mic, availability never faked.
+     * user left audio preprocessing on, the OEM HAL offers
+     * it, and the source is raw MIC (never stacked on
+     * VOICE_RECOGNITION's own processing, v1.5.24), so Nova's
+     * speaker output is cancelled from the wake mic path.
+     * Any failure is a graceful no-op: capture continues on
+     * the plain mic, availability never faked.
      */
     private fun attachEchoCanceler(record: AudioRecord) {
         releaseEchoCanceler()
@@ -1571,12 +2057,16 @@ class NovaWakeWordEngine(
         }.getOrDefault(false)
         if (!WakeAecLogic.shouldAttach(
                 echoCancelerEnabled, available,
-                record.audioSessionId
+                record.audioSessionId, currentAudioSource
             )
         ) {
             Log.i(TAG, "wake AEC not attached " +
                 "(enabled=$echoCancelerEnabled " +
-                "available=$available)")
+                "available=$available " +
+                "source=" +
+                WakeAudioSourceLogic.sourceName(
+                    currentAudioSource
+                ) + ")")
             return
         }
         echoCanceler = runCatching {
@@ -1605,17 +2095,24 @@ class NovaWakeWordEngine(
         // v1.5.22: zero-RMS frames AND read errors share one
         // 10-bad-read budget (fallback, then ERROR).
         val health = WakeReadHealthTracker()
+        // v1.5.24: soft voice attenuated below the gate by
+        // VOICE_RECOGNITION processing -> raw MIC fallback.
+        val attenuated = AttenuatedSourceDetector()
+        // v1.5.24: repeated inference failure -> ERROR,
+        // never silent Listening with a broken model path.
+        val inferenceHealth = WakeInferenceHealthTracker()
+        var lastHeartbeatPublishMs = 0L
         fun alive(): Boolean =
             isRunning && generation == runGeneration
         var fellBackToMic = currentAudioSource ==
             WakeAudioSourceLogic.SOURCE_MIC
         val ring = WakeRingBuffer(config.windowSamples)
         val pcmRing = PcmRingBuffer()
+        // Preset floor wins exactly (v1.5.24): the bundled
+        // config gate (0.008, capped 0.0035) must not raise
+        // SOFT/EXTRA_SOFT floors back up.
         val gate = EnergyGate(
-            minGateRms = minOf(
-                config.rmsGateThreshold,
-                softVoiceBoost.gateFloorRms
-            )
+            minGateRms = softVoiceBoost.gateFloorRms
         )
         val step = ShortArray(config.stepSamples)
         val stepFloat = FloatArray(config.stepSamples)
@@ -1640,7 +2137,9 @@ class NovaWakeWordEngine(
                     noiseFloor = state.noiseFloor.toFloat(),
                     gateThreshold = state.gateThreshold.toFloat(),
                     triggered = triggered,
-                    audioSource = currentAudioSource
+                    audioSource = currentAudioSource,
+                    lastFrameAtMs = lastFrameAtMs,
+                    lastInferenceAtMs = lastInferenceAtMs
                 )
             )
         }
@@ -1693,6 +2192,7 @@ class NovaWakeWordEngine(
                             currentRecord = replacement
                             fellBackToMic = true
                             health.reset()
+                            attenuated.reset()
                             hitTracker.resetRun()
                             gate.reset(); ring.reset()
                             pcmRing.clear()
@@ -1718,6 +2218,26 @@ class NovaWakeWordEngine(
                 val frame = if (filled == step.size) stepFloat
                     else stepFloat.copyOf(filled)
                 val frameRms = RmsGate.rms(frame)
+                // Heartbeat (v1.5.24): every read frame stamps
+                // lastFrameAtMs; the shared status heartbeat
+                // is refreshed at most once a second so a
+                // watchdog can tell live capture from wedged.
+                val frameNowMs = System.currentTimeMillis()
+                lastFrameAtMs = frameNowMs
+                framesProcessed++
+                if (frameNowMs - lastHeartbeatPublishMs >=
+                    1000L
+                ) {
+                    lastHeartbeatPublishMs = frameNowMs
+                    WakeWordRuntime.update {
+                        it.copy(
+                            lastHeartbeatAtMs = frameNowMs,
+                            lastFrameAtMs = frameNowMs,
+                            lastInferenceAtMs =
+                                lastInferenceAtMs
+                        )
+                    }
+                }
                 // Hard-pause race guard (v1.5.18): live session /
                 // Nova speaking / echo tail / overlay visible.
                 // No inference, no trigger, and the rings are
@@ -1764,12 +2284,22 @@ class NovaWakeWordEngine(
                             )
                     )
                 }
+                val attenuatedVoice = attenuated.feed(
+                    frameRms, softVoiceBoost.gateFloorRms,
+                    currentAudioSource, fellBackToMic
+                )
                 if (healthAction ==
-                    WakeReadHealthTracker.Action.FALLBACK_TO_MIC
+                    WakeReadHealthTracker.Action.FALLBACK_TO_MIC ||
+                    attenuatedVoice
                 ) {
-                    Log.w(TAG, "VOICE_RECOGNITION zero/error " +
-                        "reads x${WakeAudioSourceLogic.BAD_READS_TO_FALLBACK}; " +
-                        "falling back to MIC")
+                    val fallbackReason = if (attenuatedVoice) {
+                        "attenuating soft voice below gate floor"
+                    } else {
+                        "zero/error reads " +
+                            "x${WakeAudioSourceLogic.BAD_READS_TO_FALLBACK}"
+                    }
+                    Log.w(TAG, "VOICE_RECOGNITION " +
+                        "$fallbackReason; falling back to MIC")
                     val replacement = switchToMicFallback(
                         currentRecord, generation
                     )
@@ -1784,6 +2314,7 @@ class NovaWakeWordEngine(
                     currentRecord = replacement
                     fellBackToMic = true
                     health.reset()
+                    attenuated.reset()
                     WakeWordRuntime.update {
                         WakeWordRuntime.listening(
                             it, currentAudioSource, threshold
@@ -1810,13 +2341,18 @@ class NovaWakeWordEngine(
                 // a one-breath command is never clipped.
                 pcmRing.write(step, filled)
                 ring.write(frame)
-                // Preset may change live from Settings.
-                gate.minGateRms = minOf(
-                    config.rmsGateThreshold,
-                    softVoiceBoost.gateFloorRms
-                )
+                // Preset may change live from Settings; its
+                // floor wins exactly (v1.5.24).
+                gate.minGateRms = softVoiceBoost.gateFloorRms
                 val gateState = gate.feed(frameRms)
-                if (!ring.isFull || !gateState.open) {
+                if (ring.filledSamples <
+                    WakeWordConstants.MIN_INFERENCE_SAMPLES ||
+                    !gateState.open
+                ) {
+                    // No 1.5 s blind window (v1.5.24): from
+                    // 0.4 s of audio the right-aligned,
+                    // zero-padded window already scores a
+                    // phrase spoken right after start/pause.
                     // Gate closed: zero inference. Short spikes
                     // are flushed inside the gate; a closed gate
                     // also breaks any consecutive-hit run.
@@ -1827,10 +2363,10 @@ class NovaWakeWordEngine(
                     continue
                 }
                 val window = ring.snapshot()
-                // Peak/RMS AGC pre-extractor (v1.5.21):
-                // silence-floor-clamped gain toward RMS ~0.25
-                // before mel/TFLite (parity risk noted on
-                // WakeWordConstants.NORMALIZE_TARGET_RMS).
+                // Phrase-RMS AGC pre-extractor (v1.5.24):
+                // gain decided on the loudest 300 ms of the
+                // window, toward the 0.06 training level,
+                // noise-floor clamped (see SoftVoiceAgc).
                 val agc = SoftVoiceAgc.normalize(
                     window, gate.noiseFloor, softVoiceBoost
                 )
@@ -1839,11 +2375,22 @@ class NovaWakeWordEngine(
                     report(
                         frameRms.toFloat(), 0f, gateState,
                         normalizedEnergy =
-                            agc.normalizedRms.toFloat(),
+                            agc.normalizedPhraseRms.toFloat(),
                         agcGain = agc.gain.toFloat()
                     )
+                    if (inferenceHealth.onFailure()) {
+                        throw IllegalStateException(
+                            "Wake inference failed " +
+                                "${WakeWordConstants.MAX_CONSECUTIVE_INFERENCE_FAILURES}x " +
+                                "in a row: " +
+                                (lastInferenceError
+                                    ?: "unknown")
+                        )
+                    }
                     continue
                 }
+                inferenceHealth.onSuccess()
+                lastInferenceAtMs = System.currentTimeMillis()
                 if (confidence < BACKGROUND_CONFIDENCE) {
                     gate.noteBackground(frameRms)
                 }
@@ -1853,7 +2400,8 @@ class NovaWakeWordEngine(
                 report(
                     frameRms.toFloat(), confidence, gateState,
                     triggered,
-                    normalizedEnergy = agc.normalizedRms.toFloat(),
+                    normalizedEnergy =
+                        agc.normalizedPhraseRms.toFloat(),
                     agcGain = agc.gain.toFloat()
                 )
                 if (triggered) {
@@ -1879,6 +2427,14 @@ class NovaWakeWordEngine(
                 publishDiagnosticError(
                     "Mic band ho gaya: $lastFailureDetail"
                 )
+                // Surface to the owner (v1.5.24) so the
+                // service can stop/restart instead of idling
+                // over a dead engine claiming Listening.
+                runCatching {
+                    onError?.invoke(
+                        lastFailureDetail ?: "capture failed"
+                    )
+                }
             }
             stop()
         } finally {
@@ -1914,39 +2470,80 @@ class NovaWakeWordEngine(
         }
     }
 
-    /** Returns P(hey_nova), or null on any inference failure. */
+    /**
+     * Returns P(hey_nova), or null on any inference failure.
+     * Every failure path counts (v1.5.24): unsupported dtype
+     * and NaN scores used to return null/0 silently without
+     * touching the error counters, so a broken model path
+     * looked exactly like quiet background forever.
+     */
     private fun runInference(
         model: Interpreter,
         window: FloatArray
     ): Float? = runCatching {
         val mel = extractor.extract(window)
         val inputTensor = model.getInputTensor(0)
-        val input = ByteBuffer.allocateDirect(
+        val outputTensor = model.getOutputTensor(0)
+        val shapeError = WakeModelShapeLogic.validate(
+            inputTensor.shape(), outputTensor.shape(),
+            expectedInputElements = mel.size,
+            expectedMelFrames = config.melFrames,
+            expectedMelBins = config.melBins
+        )
+        require(shapeError == null) { shapeError ?: "shape" }
+        val inputBytes =
             mel.size * inputTensor.dataType().byteSize()
-        ).order(ByteOrder.nativeOrder())
+        val input = inferenceInput
+            ?.takeIf { it.capacity() >= inputBytes }
+            ?: ByteBuffer.allocateDirect(inputBytes)
+                .order(ByteOrder.nativeOrder())
+                .also { inferenceInput = it }
+        input.clear()
         val inQuant = inputTensor.quantizationParams()
         when (inputTensor.dataType()) {
             org.tensorflow.lite.DataType.FLOAT32 ->
                 mel.forEach { input.putFloat(it) }
-            org.tensorflow.lite.DataType.INT8 -> mel.forEach {
-                // roundToInt, not toInt: training used np.round;
-                // truncation biased every value down ~0.5 LSB.
-                val q = (it / inQuant.scale + inQuant.zeroPoint)
-                    .roundToInt().coerceIn(-128, 127)
-                input.put(q.toByte())
+            org.tensorflow.lite.DataType.INT8 -> {
+                require(inQuant.scale > 0f &&
+                    inQuant.scale.isFinite()) {
+                    "model input quant scale ${inQuant.scale}"
+                }
+                mel.forEach {
+                    // roundToInt, not toInt: training used
+                    // np.round; truncation biased every
+                    // value down ~0.5 LSB.
+                    val q = (it / inQuant.scale +
+                        inQuant.zeroPoint)
+                        .roundToInt().coerceIn(-128, 127)
+                    input.put(q.toByte())
+                }
             }
-            org.tensorflow.lite.DataType.UINT8 -> mel.forEach {
-                val q = (it / inQuant.scale + inQuant.zeroPoint)
-                    .roundToInt().coerceIn(0, 255)
-                input.put(q.toByte())
+            org.tensorflow.lite.DataType.UINT8 -> {
+                require(inQuant.scale > 0f &&
+                    inQuant.scale.isFinite()) {
+                    "model input quant scale ${inQuant.scale}"
+                }
+                mel.forEach {
+                    val q = (it / inQuant.scale +
+                        inQuant.zeroPoint)
+                        .roundToInt().coerceIn(0, 255)
+                    input.put(q.toByte())
+                }
             }
-            else -> return null
+            else -> throw IllegalStateException(
+                "unsupported model input dtype " +
+                    inputTensor.dataType()
+            )
         }
         input.rewind()
-        val outputTensor = model.getOutputTensor(0)
-        val output = ByteBuffer.allocateDirect(
+        val outputBytes =
             2 * outputTensor.dataType().byteSize()
-        ).order(ByteOrder.nativeOrder())
+        val output = inferenceOutput
+            ?.takeIf { it.capacity() >= outputBytes }
+            ?: ByteBuffer.allocateDirect(outputBytes)
+                .order(ByteOrder.nativeOrder())
+                .also { inferenceOutput = it }
+        output.clear()
         model.run(input, output)
         output.rewind()
         val outQuant = outputTensor.quantizationParams()
@@ -1960,8 +2557,14 @@ class NovaWakeWordEngine(
                 org.tensorflow.lite.DataType.UINT8 ->
                     ((output.get().toInt() and 0xFF) -
                         outQuant.zeroPoint) * outQuant.scale
-                else -> 0f
+                else -> throw IllegalStateException(
+                    "unsupported model output dtype " +
+                        outputTensor.dataType()
+                )
             }
+        }
+        require(scores[1].isFinite()) {
+            "model returned NaN/infinite score"
         }
         scores[1].coerceIn(0f, 1f)
     }.onFailure {
@@ -1977,20 +2580,58 @@ class NovaWakeWordEngine(
         }
     }.getOrNull()
 
+    /**
+     * Shape-check a freshly created interpreter (v1.5.24):
+     * a wrong-shape model fails at load as MODEL_INVALID
+     * with the exact mismatch, and is closed, instead of
+     * erroring inside every inference frame.
+     */
+    private fun validateModel(model: Interpreter): Interpreter? {
+        val error = runCatching {
+            WakeModelShapeLogic.validate(
+                model.getInputTensor(0).shape(),
+                model.getOutputTensor(0).shape(),
+                expectedInputElements =
+                    config.melFrames * config.melBins,
+                expectedMelFrames = config.melFrames,
+                expectedMelBins = config.melBins
+            )
+        }.getOrElse {
+            it.message ?: it.javaClass.simpleName
+        }
+        if (error != null) {
+            lastFailureDetail = error
+            Log.e(TAG, "model shape invalid: $error")
+            runCatching { model.close() }
+            return null
+        }
+        return model
+    }
+
     private fun loadModel(): Interpreter? {
         lastFailureDetail = null
-        // Fast path: mmap uncompressed asset (noCompress tflite).
+        // Fast path: mmap uncompressed asset (noCompress
+        // tflite). The AssetFileDescriptor and stream are
+        // closed once mapped (v1.5.24 FD leak: both stayed
+        // open for the engine's lifetime on every start);
+        // the mapping itself stays valid after close.
         runCatching {
-            val fd = context.assets.openFd(config.modelFile)
-            val buffer: MappedByteBuffer = FileInputStream(
-                fd.fileDescriptor
-            ).channel.map(
-                FileChannel.MapMode.READ_ONLY,
-                fd.startOffset, fd.declaredLength
-            )
-            return Interpreter(
+            val buffer: MappedByteBuffer =
+                context.assets.openFd(config.modelFile).use { fd ->
+                    FileInputStream(fd.fileDescriptor).use { fis ->
+                        fis.channel.map(
+                            FileChannel.MapMode.READ_ONLY,
+                            fd.startOffset, fd.declaredLength
+                        )
+                    }
+                }
+            val model = Interpreter(
                 buffer, Interpreter.Options().setNumThreads(2)
             )
+            return validateModel(model)
+                ?: throw IllegalStateException(
+                    lastFailureDetail ?: "model shape invalid"
+                )
         }.onFailure {
             // Not swallowed: kept as detail until the byte
             // fallback either succeeds or replaces it with
@@ -2007,9 +2648,13 @@ class NovaWakeWordEngine(
             val buffer = ByteBuffer.allocateDirect(bytes.size)
                 .order(ByteOrder.nativeOrder())
             buffer.put(bytes); buffer.rewind()
-            Interpreter(
+            val model = Interpreter(
                 buffer, Interpreter.Options().setNumThreads(2)
             )
+            validateModel(model)
+                ?: throw IllegalStateException(
+                    lastFailureDetail ?: "model shape invalid"
+                )
         }.onFailure {
             lastFailureDetail =
                 it.message ?: it.javaClass.simpleName

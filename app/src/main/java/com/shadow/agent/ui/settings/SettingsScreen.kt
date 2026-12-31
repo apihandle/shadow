@@ -110,7 +110,10 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(
     container: AppContainer,
     onBack: (() -> Unit)? = null,
-    onOpenPermissions: () -> Unit = {}
+    onOpenPermissions: () -> Unit = {},
+    // Deep route (v1.5.24): a no-API-key wake lands here
+    // already on the Gemini API & Voice category.
+    initialCategory: SettingsCategory? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -132,7 +135,14 @@ fun SettingsScreen(
         .collectAsState()
     // Categorized hub (v1.5.19): null = hub list, else sub-screen.
     var category by remember {
-        mutableStateOf<SettingsCategory?>(null)
+        mutableStateOf(initialCategory)
+    }
+    // Already composed (wake while Settings open): follow
+    // a fresh deep route instead of staying on the hub.
+    androidx.compose.runtime.LaunchedEffect(initialCategory) {
+        if (initialCategory != null) {
+            category = initialCategory
+        }
     }
     var healthTick by remember { mutableStateOf(0) }
     var accessibilityHealth by remember {
@@ -144,7 +154,13 @@ fun SettingsScreen(
             )
         )
     }
-    var batteryWhitelisted by remember { mutableStateOf(false) }
+    var batteryWhitelisted by remember {
+        mutableStateOf(
+            com.shadow.agent.accessibility
+                .AccessibilityHealthChecker
+                .isBatteryWhitelisted(context)
+        )
+    }
     androidx.compose.runtime.LaunchedEffect(healthTick, category) {
         if (category == SettingsCategory.ACCESSIBILITY_HEALTH) {
             accessibilityHealth = com.shadow.agent.accessibility
@@ -313,15 +329,26 @@ fun SettingsScreen(
     val recordingVisible by com.shadow.agent.security
         .ScreenRecordingState.isRecordingVisible.collectAsState()
 
-    val micGranted = ContextCompat.checkSelfPermission(
-        context, Manifest.permission.RECORD_AUDIO
-    ) == PackageManager.PERMISSION_GRANTED
-    val notifGranted = if (Build.VERSION.SDK_INT >= 33) {
-        ContextCompat.checkSelfPermission(
-            context, Manifest.permission.POST_NOTIFICATIONS
-        ) == PackageManager.PERMISSION_GRANTED
-    } else {
-        true
+    // Permission states are mutable + rechecked on ON_RESUME
+    // (v1.5.24, bug #14): granting/revoking in system
+    // Settings and coming back must not leave stale rows.
+    var micGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var notifGranted by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= 33) {
+                ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        )
     }
     var btGranted by remember {
         mutableStateOf(
@@ -349,7 +376,40 @@ fun SettingsScreen(
     var wakeTestPeak by remember { mutableStateOf(0f) }
     var wakeGateOpen by remember { mutableStateOf(false) }
     var wakeGateFrames by remember { mutableStateOf(0) }
-    var wakeGateRequired by remember { mutableStateOf(4) }
+    var wakeGateRequired by remember {
+        mutableStateOf(
+            com.shadow.agent.invocation.WakeWordConstants
+                .ENERGY_GATE_FRAMES
+        )
+    }
+    // Threshold slider draft (v1.5.24): drags update this +
+    // the test engine at once; DataStore is written debounced
+    // / on release, never per slider tick.
+    var wakeThresholdDraft by remember {
+        mutableStateOf<Float?>(null)
+    }
+    val effectiveWakeThreshold = wakeThresholdDraft
+        ?: prefs?.wakeThreshold ?: 0.55f
+    androidx.compose.runtime.LaunchedEffect(wakeThresholdDraft) {
+        val draft = wakeThresholdDraft
+            ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(400)
+        if (draft != prefs?.wakeThreshold) {
+            container.preferencesStore.setWakeThreshold(draft)
+        }
+    }
+    // Battery-whitelist prompt shown at wake opt-in (v1.5.24).
+    var showWakeBatteryPrompt by remember {
+        mutableStateOf(false)
+    }
+    // 1s tick so the heartbeat age in diagnostics stays live.
+    var wakeHeartbeatTick by remember { mutableStateOf(0L) }
+    androidx.compose.runtime.LaunchedEffect(category) {
+        while (category == SettingsCategory.WAKE_AUDIO) {
+            wakeHeartbeatTick = System.currentTimeMillis()
+            kotlinx.coroutines.delay(1000)
+        }
+    }
     var wakeTriggered by remember { mutableStateOf(false) }
     var wakeTestMessage by remember { mutableStateOf<String?>(null) }
     val wakeTestEngine = remember {
@@ -357,6 +417,7 @@ fun SettingsScreen(
             .NovaWakeWordEngine?>(null)
     }
     fun stopWakeTest(resumeService: Boolean) {
+        val wasRunning = wakeTestRunning
         wakeTestEngine.value?.destroy()
         wakeTestEngine.value = null
         wakeTestRms = 0f
@@ -364,38 +425,137 @@ fun SettingsScreen(
         wakeTestScore = 0f
         wakeGateOpen = false
         wakeGateFrames = 0
-        if (wakeTestRunning) {
-            wakeTestRunning = false
+        wakeGateRequired = com.shadow.agent.invocation
+            .WakeWordConstants.ENERGY_GATE_FRAMES
+        wakeTestRunning = false
+        // Always clear the test mirror (v1.5.24, bug #9) —
+        // even if the test never fully started, a stale
+        // testMode must not survive toggle-off/dispose.
+        if (wasRunning || com.shadow.agent.invocation
+                .WakeWordRuntime.status.value.testMode
+        ) {
             com.shadow.agent.invocation.WakeWordRuntime.update {
-                it.copy(testMode = false, rms = 0f, confidence = 0f)
+                it.copy(
+                    testMode = false, rms = 0f, confidence = 0f,
+                    normalizedEnergy = 0f,
+                    gateOpen = false, gateFrames = 0
+                )
             }
-            if (resumeService && prefs?.wakeWordOptIn == true) {
-                com.shadow.agent.invocation.NovaWakeWordService
+        }
+        // A held test pause is ALWAYS undone (v1.5.24):
+        // resumed only when this stop may resume AND wake
+        // is opted in; toggle OFF (resumeService=false)
+        // clears the lease without starting/refreshing
+        // the FGS, so a quick OFF->ON cannot inherit it.
+        when (com.shadow.agent.invocation.WakeTestPauseLogic
+            .afterTestAction(
+                testPauseHeld = wasRunning ||
+                    com.shadow.agent.invocation
+                        .NovaWakeWordService.isTestPauseHeld,
+                wakeOptedIn = resumeService &&
+                    prefs?.wakeWordOptIn == true
+            )
+        ) {
+            com.shadow.agent.invocation.WakeTestPauseLogic
+                .AfterTestAction.RESUME_SERVICE ->
+                com.shadow.agent.invocation
+                    .NovaWakeWordService
                     .resumeAfterTest(context)
-            }
+            com.shadow.agent.invocation.WakeTestPauseLogic
+                .AfterTestAction.CLEAR_ONLY ->
+                com.shadow.agent.invocation
+                    .NovaWakeWordService.clearTestPause()
+            com.shadow.agent.invocation.WakeTestPauseLogic
+                .AfterTestAction.NONE -> Unit
         }
     }
     DisposableEffect(Unit) {
         onDispose { stopWakeTest(resumeService = true) }
     }
+    // Test pause lease heartbeat (v1.5.24): renew while
+    // the meter owns the mic; if this screen dies without
+    // disposing, the lease expires and wake resumes.
+    androidx.compose.runtime.LaunchedEffect(wakeTestRunning) {
+        while (wakeTestRunning) {
+            com.shadow.agent.invocation.NovaWakeWordService
+                .heartbeatTestPause()
+            kotlinx.coroutines.delay(
+                com.shadow.agent.invocation.WakeTestPauseLogic
+                    .HEARTBEAT_MS
+            )
+        }
+    }
+    fun maybeShowWakeBatteryPrompt() {
+        batteryWhitelisted = com.shadow.agent.accessibility
+            .AccessibilityHealthChecker
+            .isBatteryWhitelisted(context)
+        if (!batteryWhitelisted) showWakeBatteryPrompt = true
+    }
+    // Notification permission at wake opt-in (v1.5.24): the
+    // FGS notification is the user's only persistent signal
+    // that the mic service is alive, so ask for it as part
+    // of opting in; denial does not block the wake word.
+    val wakeNotifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notifGranted = granted
+        if (!granted) {
+            wakeTestMessage = "Notification permission nahi " +
+                "mili — wake word chalega, par uska " +
+                "notification nahi dikhega."
+        }
+        maybeShowWakeBatteryPrompt()
+    }
+    fun afterWakeOptIn() {
+        if (Build.VERSION.SDK_INT >= 33 && !notifGranted) {
+            wakeNotifLauncher.launch(
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+        } else {
+            maybeShowWakeBatteryPrompt()
+        }
+    }
+    // Opt-in launcher ONLY (toggle ON): grant persists the
+    // opt-in and starts the persistent service.
     val wakeMicLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         wakeMicGranted = granted
+        micGranted = granted
         if (granted) {
             scope.launch {
                 container.preferencesStore.setWakeWordOptIn(true)
                 com.shadow.agent.invocation.NovaWakeWordService
                     .start(context, userInitiated = true)
             }
+            afterWakeOptIn()
         } else {
             com.shadow.agent.invocation.WakeWordRuntime.update {
                 com.shadow.agent.invocation.WakeWordRuntime.error(
                     it,
                     "Mic permission nahi mili — " +
-                        "wake word nahi chal sakta"
+                        "wake word nahi chal sakta",
+                    serviceState = com.shadow.agent.invocation
+                        .WakeServiceState.STOPPED
                 )
             }
+        }
+    }
+    // Test-meter launcher ONLY (v1.5.24, bug #14): granting
+    // mic for a test must NEVER silently opt in or start
+    // the persistent FGS. It only records the grant; the
+    // user taps the test button again to run the meter.
+    val wakeTestMicLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        wakeMicGranted = granted
+        micGranted = granted
+        wakeTestMessage = if (granted) {
+            "Mic permission mil gayi — test shuru karne ke " +
+                "liye button phir dabao. Wake word ON nahi " +
+                "kiya gaya hai."
+        } else {
+            "Mic permission nahi mili — test nahi chal sakta."
         }
     }
     val accessibilityOn = accessibilityConnected ||
@@ -432,6 +592,77 @@ fun SettingsScreen(
         )
     }
     var dndMessage by remember { mutableStateOf<String?>(null) }
+    // Stale-permission resync (v1.5.24, bug #14): every
+    // return to Settings re-reads the real grant state —
+    // mic, notifications, Bluetooth, battery whitelist,
+    // usage access, DND policy — and bumps a tick so rows
+    // computed during composition (accessibility, notif
+    // reader) recompute too.
+    var permissionResumeTick by remember { mutableStateOf(0) }
+    val settingsLifecycleOwner =
+        androidx.compose.ui.platform.LocalLifecycleOwner.current
+    DisposableEffect(settingsLifecycleOwner) {
+        val observer = androidx.lifecycle
+            .LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle
+                        .Event.ON_RESUME
+                ) {
+                    permissionResumeTick++
+                    val wasMicGranted = micGranted
+                    micGranted = ContextCompat
+                        .checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                    wakeMicGranted = micGranted
+                    // Mic re-granted in system Settings
+                    // (v1.5.24): resume opted-in wake
+                    // instead of staying dead until the
+                    // next app open.
+                    if (!wasMicGranted && micGranted) {
+                        com.shadow.agent.ui.onboarding
+                            .resumeWakeAfterMicRegrant(
+                                context,
+                                wasGranted = false
+                            )
+                    }
+                    notifGranted =
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission
+                                    .POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                        } else {
+                            true
+                        }
+                    btGranted = Build.VERSION.SDK_INT < 31 ||
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.BLUETOOTH_CONNECT
+                        ) == PackageManager.PERMISSION_GRANTED
+                    batteryWhitelisted =
+                        com.shadow.agent.accessibility
+                            .AccessibilityHealthChecker
+                            .isBatteryWhitelisted(context)
+                    focusGranted = com.shadow.agent.focus
+                        .FocusStatsReader
+                        .hasUsageAccess(context)
+                    dndPolicyGranted = com.shadow.agent.focus
+                        .StudyDndManager
+                        .hasPolicyAccess(context)
+                    healthTick++
+                }
+            }
+        settingsLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            settingsLifecycleOwner.lifecycle
+                .removeObserver(observer)
+        }
+    }
+    // Read during composition so ON_RESUME recomposes rows
+    // whose state is computed inline (see above).
+    val permissionTickRead = permissionResumeTick
     val backupExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(
             com.shadow.agent.backup.BackupLogic.MIME_TYPE
@@ -1757,23 +1988,35 @@ fun SettingsScreen(
                                 wakeMicLauncher.launch(
                                     Manifest.permission.RECORD_AUDIO
                                 )
-                            } else {
+                            } else if (enabled) {
                                 scope.launch {
                                     container.preferencesStore
-                                        .setWakeWordOptIn(enabled)
-                                    if (enabled) {
-                                        com.shadow.agent.invocation
-                                            .NovaWakeWordService
-                                            .start(
-                                                context,
-                                                userInitiated = true
-                                            )
-                                    } else {
-                                        stopWakeTest(false)
-                                        com.shadow.agent.invocation
-                                            .NovaWakeWordService
-                                            .stop(context)
-                                    }
+                                        .setWakeWordOptIn(true)
+                                    com.shadow.agent.invocation
+                                        .NovaWakeWordService
+                                        .start(
+                                            context,
+                                            userInitiated = true
+                                        )
+                                }
+                                // Notification permission +
+                                // battery-whitelist prompt are
+                                // part of opting in (v1.5.24).
+                                afterWakeOptIn()
+                            } else {
+                                // Toggle OFF during a test
+                                // (v1.5.24, bug #9): stop the
+                                // meter and clear testMode
+                                // immediately, then persist
+                                // opt-out and stop the FGS.
+                                stopWakeTest(false)
+                                showWakeBatteryPrompt = false
+                                scope.launch {
+                                    container.preferencesStore
+                                        .setWakeWordOptIn(false)
+                                    com.shadow.agent.invocation
+                                        .NovaWakeWordService
+                                        .stop(context)
                                 }
                             }
                         },
@@ -1784,6 +2027,110 @@ fun SettingsScreen(
                     )
                 }
 
+                // Failure/pause reason pill (v1.5.24): shown
+                // only when opted-in wake word is not actually
+                // listening, with the exact reason.
+                wakeStatus.failureReasonPill(
+                    prefs?.wakeWordOptIn == true
+                )?.let { pill ->
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                ShadowAmber.copy(alpha = 0.18f)
+                            )
+                            .padding(
+                                horizontal = 10.dp,
+                                vertical = 4.dp
+                            )
+                    ) {
+                        Text(
+                            pill, color = ShadowAmber,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                // Battery whitelist (v1.5.24, bug #4): prompt
+                // dialog at opt-in + a persistent inline row
+                // while opted in and not whitelisted, so an
+                // OEM saver killing the FGS is explainable.
+                if (showWakeBatteryPrompt &&
+                    !batteryWhitelisted
+                ) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            showWakeBatteryPrompt = false
+                        },
+                        title = {
+                            Text("Battery whitelist on karo?")
+                        },
+                        text = {
+                            Text(
+                                "Wake word background me sunta " +
+                                    "hai. Battery whitelist off " +
+                                    "raha to phone ka battery " +
+                                    "saver Nova ko band kar " +
+                                    "sakta hai aur 'Hey Nova' " +
+                                    "kaam nahi karega."
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                showWakeBatteryPrompt = false
+                                runCatching {
+                                    context.startActivity(
+                                        com.shadow.agent
+                                            .accessibility
+                                            .AccessibilityHealthChecker
+                                            .batteryWhitelistIntent(
+                                                context
+                                            )
+                                    )
+                                }.onFailure {
+                                    runCatching {
+                                        context.startActivity(
+                                            com.shadow.agent
+                                                .accessibility
+                                                .AccessibilityHealthChecker
+                                                .batterySettingsIntent()
+                                        )
+                                    }
+                                }
+                            }) {
+                                Text("Whitelist karo")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                showWakeBatteryPrompt = false
+                            }) {
+                                Text("Baad me")
+                            }
+                        }
+                    )
+                }
+                if (prefs?.wakeWordOptIn == true &&
+                    !batteryWhitelisted
+                ) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "Battery whitelist off hai — phone " +
+                            "Nova ko background me band kar " +
+                            "sakta hai.",
+                        color = ShadowAmber, fontSize = 13.sp
+                    )
+                    TextButton(onClick = {
+                        showWakeBatteryPrompt = true
+                    }) {
+                        Text(
+                            "Battery Whitelist On Karo",
+                            color = ShadowAmber,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
                 Spacer(Modifier.height(14.dp))
                 Text(
                     "Soft Voice Boost",
@@ -1830,17 +2177,26 @@ fun SettingsScreen(
                 )
                 Text(
                     "Sensitivity threshold: " +
-                        String.format("%.2f", prefs?.wakeThreshold ?: 0.55f) +
-                        " (kam = zyada sensitive; 1 strong hit (+0.10) ya 2 lagatar hit)",
+                        String.format("%.2f", effectiveWakeThreshold) +
+                        " (kam = zyada sensitive; 1 strong hit (+0.20) ya 2 lagatar hit)",
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Slider(
-                    value = prefs?.wakeThreshold ?: 0.55f,
+                    value = effectiveWakeThreshold,
                     onValueChange = { v ->
+                        // Draft + live test engine only;
+                        // DataStore write is debounced
+                        // (400 ms) / on release (v1.5.24).
+                        wakeThresholdDraft = v
                         wakeTestEngine.value?.threshold = v
-                        scope.launch {
-                            container.preferencesStore
-                                .setWakeThreshold(v)
+                    },
+                    onValueChangeFinished = {
+                        val draft = wakeThresholdDraft
+                        if (draft != null) {
+                            scope.launch {
+                                container.preferencesStore
+                                    .setWakeThreshold(draft)
+                            }
                         }
                     },
                     valueRange = 0.30f..0.90f
@@ -1863,9 +2219,10 @@ fun SettingsScreen(
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
-                    // Full bar = AGC target RMS 0.25 (v1.5.21).
+                    // Full bar = AGC target RMS 0.06
+                    // (NORMALIZE_TARGET_RMS, v1.5.24).
                     progress = {
-                        (wakeTestNormalizedEnergy / 0.25f)
+                        (wakeTestNormalizedEnergy / 0.06f)
                             .coerceIn(0f, 1f)
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -1891,7 +2248,8 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Energy-gate badge: inference runs only
-                    // while Open; X/4 = consecutive loud frames.
+                    // while Open; X/ENERGY_GATE_FRAMES =
+                    // consecutive loud frames.
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
@@ -1974,7 +2332,9 @@ fun SettingsScreen(
                         stopWakeTest(resumeService = true)
                         wakeTestMessage = null
                     } else if (!wakeMicGranted) {
-                        wakeMicLauncher.launch(
+                        // Test-only launcher: never opts in /
+                        // starts the FGS (v1.5.24, bug #14).
+                        wakeTestMicLauncher.launch(
                             Manifest.permission.RECORD_AUDIO
                         )
                     } else {
@@ -2014,25 +2374,27 @@ fun SettingsScreen(
                                 wakeTestMessage =
                                     "Wake word suna gaya!"
                             }
-                        engine.threshold =
-                            prefs?.wakeThreshold ?: 0.55f
+                        engine.threshold = effectiveWakeThreshold
                         engine.softVoiceBoost =
                             prefs?.softVoiceBoost
                                 ?: SoftVoiceBoost.DEFAULT
                         wakeTestEngine.value = engine
-                        val result = engine.start(
-                            listeningModeOn = true,
-                            environment = com.shadow.agent.invocation
-                                .InvocationLogic.WakeEnvironment(
-                                    userOptIn = true,
-                                    modelBundled = true,
-                                    batteryPercent = 100,
-                                    charging = true,
-                                    batterySaverOn = false,
-                                    inCall = false,
-                                    screenOn = true
-                                )
-                        )
+                        val result = runCatching {
+                            engine.start(
+                                listeningModeOn = true,
+                                environment = com.shadow.agent
+                                    .invocation.InvocationLogic
+                                    .WakeEnvironment(
+                                        userOptIn = true,
+                                        modelBundled = true,
+                                        batteryPercent = 100,
+                                        charging = true,
+                                        batterySaverOn = false,
+                                        inCall = false,
+                                        screenOn = true
+                                    )
+                            )
+                        }.getOrNull()
                         if (result == com.shadow.agent.invocation
                                 .NovaWakeWordEngine
                                 .StartResult.STARTED
@@ -2042,22 +2404,75 @@ fun SettingsScreen(
                                 "Test chal raha hai — \"Hey Nova\" bolo"
                             com.shadow.agent.invocation
                                 .WakeWordRuntime.update {
-                                    it.copy(testMode = true)
+                                    com.shadow.agent.invocation
+                                        .WakeWordRuntime
+                                        .resetForStart(it)
+                                        .copy(testMode = true)
                                 }
                         } else {
-                            wakeTestMessage =
+                            // Test start failure clears every
+                            // test latch on the Settings side
+                            // (v1.5.24, bug #9): no stale
+                            // testMode/levels, engine dropped.
+                            wakeTestMessage = if (result == null) {
+                                "Test start fail ho gaya."
+                            } else {
                                 com.shadow.agent.invocation
                                     .WakeWordRuntime.reasonFor(
                                         result,
                                         engine.lastDecision,
                                         engine.lastFailureDetail
                                     )
+                            }
                             engine.destroy()
                             wakeTestEngine.value = null
-                            if (prefs?.wakeWordOptIn == true) {
+                            wakeTestRunning = false
+                            wakeGateOpen = false
+                            wakeGateFrames = 0
+                            com.shadow.agent.invocation
+                                .WakeWordRuntime.update {
+                                    it.copy(
+                                        testMode = false,
+                                        rms = 0f, confidence = 0f,
+                                        normalizedEnergy = 0f,
+                                        gateOpen = false,
+                                        gateFrames = 0
+                                    )
+                                }
+                            // pauseForTest() already ran, so
+                            // the lease is held even though
+                            // the test never started: always
+                            // undo it (v1.5.24), resuming
+                            // only when wake is opted in.
+                            when (com.shadow.agent.invocation
+                                .WakeTestPauseLogic
+                                .afterTestAction(
+                                    testPauseHeld = true,
+                                    wakeOptedIn =
+                                        prefs?.wakeWordOptIn ==
+                                            true
+                                )
+                            ) {
                                 com.shadow.agent.invocation
-                                    .NovaWakeWordService
-                                    .resumeAfterTest(context)
+                                    .WakeTestPauseLogic
+                                    .AfterTestAction
+                                    .RESUME_SERVICE ->
+                                    com.shadow.agent
+                                        .invocation
+                                        .NovaWakeWordService
+                                        .resumeAfterTest(context)
+                                com.shadow.agent.invocation
+                                    .WakeTestPauseLogic
+                                    .AfterTestAction
+                                    .CLEAR_ONLY ->
+                                    com.shadow.agent
+                                        .invocation
+                                        .NovaWakeWordService
+                                        .clearTestPause()
+                                com.shadow.agent.invocation
+                                    .WakeTestPauseLogic
+                                    .AfterTestAction.NONE ->
+                                    Unit
                             }
                         }
                     }
@@ -2089,16 +2504,42 @@ fun SettingsScreen(
                 } else {
                     wakeStatus.liveScore
                 }
+                // Honest states (v1.5.24): while the test
+                // meter owns the mic, say so instead of
+                // showing the paused service as if it were
+                // the thing capturing.
                 Text(
-                    "Service: " + wakeStatus.serviceState.name,
+                    "Service: " + if (wakeTestRunning) {
+                        "TEST (service pause hai)"
+                    } else {
+                        wakeStatus.serviceState.name
+                    },
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Text(
-                    "Mic Capture: " + wakeStatus.micCaptureText,
+                    "Mic Capture: " + if (wakeTestRunning) {
+                        "ACTIVE(test meter)"
+                    } else {
+                        wakeStatus.micCaptureText
+                    },
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Text(
-                    "Engine: " + wakeStatus.engineStateText,
+                    "Engine: " + if (wakeTestRunning) {
+                        "TEST LISTENING"
+                    } else {
+                        wakeStatus.engineStateText
+                    },
+                    color = ShadowTextSecondary, fontSize = 13.sp
+                )
+                Text(
+                    wakeStatus.heartbeatText(
+                        if (wakeHeartbeatTick > 0L) {
+                            wakeHeartbeatTick
+                        } else {
+                            System.currentTimeMillis()
+                        }
+                    ),
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Text(
@@ -2120,14 +2561,24 @@ fun SettingsScreen(
                     "Live Wake Score: " +
                         String.format("%.2f", diagScore) +
                         " / Threshold " + String.format(
-                            "%.2f",
-                            prefs?.wakeThreshold ?: 0.55f
+                            "%.2f", effectiveWakeThreshold
                         ),
                     color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
                     progress = { diagScore.coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "Peak confidence: " + String.format(
+                        "%.2f",
+                        if (wakeTestRunning) {
+                            wakeTestPeak
+                        } else {
+                            wakeStatus.peakConfidence
+                        }
+                    ),
+                    color = ShadowTextSecondary, fontSize = 13.sp
                 )
                 Text(
                     "Last Error: " +
@@ -2141,7 +2592,19 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 Button(onClick = {
-                    if (prefs?.wakeWordOptIn == true) {
+                    if (wakeTestRunning) {
+                        wakeTestMessage =
+                            "Pehle test band karo, phir restart"
+                    } else if (prefs?.wakeWordOptIn == true) {
+                        // Reset peak/lastError so the new run's
+                        // diagnostics start clean (v1.5.24);
+                        // listening() resets again on start.
+                        com.shadow.agent.invocation
+                            .WakeWordRuntime.update {
+                                com.shadow.agent.invocation
+                                    .WakeWordRuntime
+                                    .resetForStart(it)
+                            }
                         com.shadow.agent.invocation
                             .NovaWakeWordService
                             .restart(context)

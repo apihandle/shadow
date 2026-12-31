@@ -108,17 +108,17 @@ class WakeWordFixTest {
 
     @Test
     fun normalizeWindow_quietMicBoostedCapped() {
-        // v1.5.21: quiet window RMS 0.01 -> toward 0.25
-        // (constant window peak = RMS, peak cap not binding).
+        // v1.5.24: quiet window RMS 0.01 -> toward the 0.06
+        // training level via the live SoftVoiceAgc path.
         val quiet = FloatArray(24000) { 0.01f }
         val out = WakeWordConstants.normalizeWindow(quiet)
         val rms = com.shadow.agent.invocation.RmsGate.rms(out)
-        assertTrue(rms > 0.24 && rms < 0.26)
-        // Loud window RMS 0.50 -> scaled down toward 0.25.
+        assertTrue(rms > 0.055 && rms < 0.065)
+        // Loud window RMS 0.50 -> scaled down toward 0.06.
         val loud = FloatArray(24000) { 0.50f }
         val out2 = WakeWordConstants.normalizeWindow(loud)
         val rms2 = com.shadow.agent.invocation.RmsGate.rms(out2)
-        assertTrue(rms2 > 0.24 && rms2 < 0.26)
+        assertTrue(rms2 > 0.055 && rms2 < 0.065)
         // Silence untouched.
         val sil = WakeWordConstants.normalizeWindow(
             FloatArray(24000)

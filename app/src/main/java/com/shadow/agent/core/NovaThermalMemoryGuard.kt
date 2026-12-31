@@ -75,7 +75,8 @@ object ThermalLogic {
             unbindCamera = false,
             torchOff = false,
             textFirstStudy = false,
-            banner = "Phone thoda garam hai — lightweight mode active"
+            banner = "Phone thoda garam hai — lightweight mode, " +
+                "\"Hey Nova\" wake word pause hai"
         )
         ThermalTier.SEVERE -> ThermalPolicy(
             maxVisionPx = 480,
@@ -84,7 +85,8 @@ object ThermalLogic {
             unbindCamera = true,
             torchOff = true,
             textFirstStudy = true,
-            banner = "Phone thoda garam hai — Nova lightweight mode active"
+            banner = "Phone zyada garam hai — lightweight mode, " +
+                "\"Hey Nova\" wake word pause hai"
         )
     }
 
@@ -96,6 +98,24 @@ object ThermalLogic {
         level >= 15 -> TrimAction.FLUSH_CACHES // RUNNING_CRITICAL, UI_HIDDEN
         else -> TrimAction.NONE // RUNNING_LOW / RUNNING_MODERATE / below
     }
+
+    /**
+     * Honest wake-pause reason per tier (v1.5.24): MODERATE
+     * already pauses wake, so the status must say so (and
+     * that it self-resumes on cooling) instead of a generic
+     * "phone garam hai" that reads like a fault. Null when
+     * wake is not thermally paused.
+     */
+    fun wakePauseReason(tier: ThermalTier): String? =
+        when (tier) {
+            ThermalTier.NORMAL -> null
+            ThermalTier.MODERATE ->
+                "Phone thoda garam hai — wake word pause hai, " +
+                    "thanda hote hi khud chalega"
+            ThermalTier.SEVERE ->
+                "Phone zyada garam hai — wake word pause hai, " +
+                    "thanda hote hi khud chalega"
+        }
 
     /**
      * Milliseconds still to wait before the next screenshot is allowed.

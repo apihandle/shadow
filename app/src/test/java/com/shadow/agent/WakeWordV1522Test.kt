@@ -96,15 +96,17 @@ class WakeWordV1522Test {
     }
 
     @Test
-    fun fallback_bufferIsMaxMinTimesTwoOr4096() {
+    fun fallback_bufferHoldsEightSteps() {
+        // v1.5.24: at least 8 capture steps (25,600 B) so a
+        // slow inference cannot overrun the HAL buffer.
         assertEquals(
-            4096, WakeAudioSourceLogic.bufferSizeBytes(1024)
+            25600, WakeAudioSourceLogic.bufferSizeBytes(1024)
         )
         assertEquals(
-            4096, WakeAudioSourceLogic.bufferSizeBytes(2048)
+            25600, WakeAudioSourceLogic.bufferSizeBytes(6400)
         )
         assertEquals(
-            12800, WakeAudioSourceLogic.bufferSizeBytes(6400)
+            40000, WakeAudioSourceLogic.bufferSizeBytes(20000)
         )
     }
 

@@ -145,12 +145,11 @@ class V1519SoftWakeSleepLockHealthTest {
             window, noiseFloor = 0.001, SoftVoiceBoost.SOFT
         )
         assertEquals(0.004, result.rawRms, 1e-6)
-        // v1.5.21: toward RMS 0.25; SOFT max gain 31.62 caps
-        // the 62.5x desired gain, so RMS lands ~0.126.
-        assertTrue(result.gain > 30.0)
+        // v1.5.24: toward training RMS 0.06; gain 15x.
+        assertEquals(15.0, result.gain, 0.1)
         assertTrue(
-            result.normalizedRms > 0.12 &&
-                result.normalizedRms < 0.13
+            result.normalizedRms > 0.055 &&
+                result.normalizedRms < 0.065
         )
         assertFalse(result.noiseFloorClamped)
     }
@@ -158,14 +157,14 @@ class V1519SoftWakeSleepLockHealthTest {
     @Test
     fun `agc gain is clamped by loud noise floor`() {
         // Speech 0.016 over a fan floor 0.008: desired gain
-        // toward 0.25 is 15.6x; the 0.04 noise ceiling caps
-        // gain at 5x so the bed stays background.
+        // toward 0.06 is 3.75x; the 0.02 noise ceiling caps
+        // gain at 2.5x so the bed stays background.
         val (gain, clamped) = SoftVoiceAgc.gainFor(
             rawRms = 0.016, peak = 0.05, noiseFloor = 0.008,
             preset = SoftVoiceBoost.EXTRA_SOFT
         )
         assertTrue(clamped)
-        assertEquals(5.0, gain, 1e-9)
+        assertEquals(2.5, gain, 1e-9)
         assertTrue(gain * 0.008 <= SoftVoiceAgc.NOISE_CEILING_RMS)
     }
 
@@ -191,7 +190,7 @@ class V1519SoftWakeSleepLockHealthTest {
             noiseFloor = 0.001, SoftVoiceBoost.SOFT
         )
         assertTrue(loud.gain < 1.0)
-        assertTrue(loud.normalizedRms in 0.24..0.26)
+        assertTrue(loud.normalizedRms in 0.055..0.065)
         // High peak caps gain below the preset max.
         val (gain, _) = SoftVoiceAgc.gainFor(
             rawRms = 0.004, peak = 0.5, noiseFloor = 0.001,

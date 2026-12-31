@@ -143,6 +143,15 @@ private fun ApiKeyPage(container: AppContainer, onNext: () -> Unit) {
             "Key phone me encrypted rehti hai, kahin share nahi hoti.",
         color = ShadowTextSecondary, fontSize = 15.sp, lineHeight = 22.sp
     )
+    Spacer(Modifier.height(8.dp))
+    // Wake routing honesty (v1.5.24): "Hey Nova" needs the key.
+    Text(
+        "\"Hey Nova\" wake word bhi isi key se chalega — " +
+            "bina key ke wake bolne par Nova yahin khulega " +
+            "aur key mangega, voice start nahi hogi. Skip " +
+            "karne par baad me Settings se key laga sakte ho.",
+        color = ShadowTextSecondary, fontSize = 13.sp, lineHeight = 19.sp
+    )
     Spacer(Modifier.height(28.dp))
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
@@ -361,6 +370,7 @@ private fun PermissionsPage(
     }
 
     fun refresh() {
+        val wasMicGranted = state.microphoneVerified
         state = OnboardingLogic.refresh(
             state = state,
             sdkInt = Build.VERSION.SDK_INT,
@@ -368,6 +378,9 @@ private fun PermissionsPage(
             notificationsGranted = notifGranted(),
             accessibilityEnabled = isAccessibilityEnabled(context)
         )
+        if (state.microphoneVerified) {
+            resumeWakeAfterMicRegrant(context, wasMicGranted)
+        }
     }
 
     val micLauncher = rememberLauncherForActivityResult(

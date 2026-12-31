@@ -40,6 +40,10 @@ class CursorOverlayManager(context: Context) {
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val density = context.resources.displayMetrics.density
 
+    /** Token ownership (v1.5.24): release only what we took. */
+    private var ownsCursorToken = false
+    private var ownsStopPillToken = false
+
     private var cursorView: CursorRendererView? = null
     private var cursorParams: WindowManager.LayoutParams? = null
     private var stopPillView: TextView? = null
@@ -65,6 +69,13 @@ class CursorOverlayManager(context: Context) {
         cursorFps = fps
         if (cursorView != null) {
             cursorView?.setTheme(theme)
+            // Long agent run: keep the lease alive so the
+            // token reaper never resumes wake over the cursor.
+            if (ownsCursorToken) {
+                OverlayVisibility.renew(
+                    OverlayVisibility.TOKEN_CURSOR
+                )
+            }
             return
         }
         if (!OverlayVisibility.acquire(
@@ -74,6 +85,7 @@ class CursorOverlayManager(context: Context) {
             // Another cursor instance already holds the lock.
             return
         }
+        ownsCursorToken = true
         val sizePx = (CursorRendererView.WINDOW_SIZE_DP * density).roundToInt()
         val view = CursorRendererView(appContext).apply {
             setTheme(theme)
@@ -96,6 +108,7 @@ class CursorOverlayManager(context: Context) {
             true
         }.getOrDefault(false)
         if (!added) {
+            ownsCursorToken = false
             OverlayVisibility.release(
                 OverlayVisibility.TOKEN_CURSOR
             )
@@ -182,6 +195,11 @@ class CursorOverlayManager(context: Context) {
     }
 
     fun setThinking(thinking: Boolean) {
+        if (ownsCursorToken) {
+            OverlayVisibility.renew(
+                OverlayVisibility.TOKEN_CURSOR
+            )
+        }
         cursorView?.setThinking(thinking, cursorFps)
     }
 
@@ -217,13 +235,21 @@ class CursorOverlayManager(context: Context) {
     }
 
     fun showStopPill() {
-        if (stopPillView != null) return
+        if (stopPillView != null) {
+            if (ownsStopPillToken) {
+                OverlayVisibility.renew(
+                    OverlayVisibility.TOKEN_STOP_PILL
+                )
+            }
+            return
+        }
         if (!OverlayVisibility.acquire(
                 OverlayVisibility.TOKEN_STOP_PILL
             )
         ) {
             return
         }
+        ownsStopPillToken = true
         val pill = TextView(appContext).apply {
             text = "Stop"
             setTextColor(0xFFFAFAFA.toInt())
@@ -252,6 +278,7 @@ class CursorOverlayManager(context: Context) {
             true
         }.getOrDefault(false)
         if (!added) {
+            ownsStopPillToken = false
             OverlayVisibility.release(
                 OverlayVisibility.TOKEN_STOP_PILL
             )
@@ -266,9 +293,15 @@ class CursorOverlayManager(context: Context) {
         if (pill != null) {
             runCatching { windowManager.removeView(pill) }
         }
-        OverlayVisibility.release(
-            OverlayVisibility.TOKEN_STOP_PILL
-        )
+        // Only release a token THIS manager acquired; an
+        // unconditional release could steal another owner's
+        // token and resume wake over its overlay.
+        if (ownsStopPillToken) {
+            ownsStopPillToken = false
+            OverlayVisibility.release(
+                OverlayVisibility.TOKEN_STOP_PILL
+            )
+        }
     }
 
     /** Detaches the cursor and Stop pill and cancels all animation. */
@@ -289,9 +322,12 @@ class CursorOverlayManager(context: Context) {
         if (view != null) {
             runCatching { windowManager.removeView(view) }
         }
-        OverlayVisibility.release(
-            OverlayVisibility.TOKEN_CURSOR
-        )
+        if (ownsCursorToken) {
+            ownsCursorToken = false
+            OverlayVisibility.release(
+                OverlayVisibility.TOKEN_CURSOR
+            )
+        }
     }
 
     private fun tipInsetPx(): Int =

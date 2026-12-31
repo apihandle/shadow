@@ -39,31 +39,30 @@ class WakeWordV1521Test {
     // ---- Quiet-voice gain normalization ------------------------
 
     @Test
-    fun agc_quietVoiceNormalizedToward025() {
+    fun agc_quietVoiceNormalizedToward006() {
         // Quiet speech RMS 0.01 in a quiet room (floor 0.001):
-        // desired gain 25x is inside the SOFT cap (31.62x) and
-        // the noise ceiling (0.04 / 0.001 = 40x), peak cap is
-        // far away, so the window lands on the 0.25 target.
+        // v1.5.24 training parity: gain 6x lands the phrase
+        // on the 0.06 target (was 0.25, +12 dB off parity).
         val result = SoftVoiceAgc.normalize(
             sineWindow(0.01), noiseFloor = 0.001,
             SoftVoiceBoost.SOFT
         )
         assertEquals(0.01, result.rawRms, 0.0005)
-        assertEquals(25.0, result.gain, 0.5)
-        assertEquals(0.25, result.normalizedRms, 0.01)
+        assertEquals(6.0, result.gain, 0.1)
+        assertEquals(0.06, result.normalizedRms, 0.005)
         assertFalse(result.noiseFloorClamped)
     }
 
     @Test
     fun agc_veryQuietVoiceGainCappedNotExploding() {
-        // Whisper RMS 0.002, floor 0.0005, EXTRA_SOFT: desired
-        // 125x, preset caps at 63.10x -> RMS ~0.126, no clip.
+        // Whisper RMS 0.002, floor 0.0005, EXTRA_SOFT:
+        // desired 30x to parity, inside the 63.10x cap.
         val result = SoftVoiceAgc.normalize(
             sineWindow(0.002), noiseFloor = 0.0005,
             SoftVoiceBoost.EXTRA_SOFT
         )
-        assertEquals(63.10, result.gain, 0.01)
-        assertEquals(0.126, result.normalizedRms, 0.005)
+        assertEquals(30.0, result.gain, 0.5)
+        assertEquals(0.06, result.normalizedRms, 0.005)
         assertTrue(result.samples.all { it in -1f..1f })
     }
 
@@ -90,23 +89,23 @@ class WakeWordV1521Test {
 
     @Test
     fun agc_noiseFloorClampsGainOverFan() {
-        // Speech RMS 0.02 over fan floor 0.01: desired 12.5x
-        // would raise the bed to 0.125; ceiling 0.04 caps
-        // gain at 4x.
+        // Speech RMS 0.02 over fan floor 0.01: desired 3x
+        // would raise the bed to 0.03; ceiling 0.02 caps
+        // gain at 2x.
         val (gain, clamped) = SoftVoiceAgc.gainFor(
             rawRms = 0.02, peak = 0.06, noiseFloor = 0.01,
             preset = SoftVoiceBoost.SOFT
         )
         assertTrue(clamped)
-        assertEquals(4.0, gain, 1e-9)
+        assertEquals(2.0, gain, 1e-9)
         assertTrue(gain * 0.01 <= SoftVoiceAgc.NOISE_CEILING_RMS)
     }
 
     @Test
     fun agc_peakCapPreventsClipping() {
         // Spiky quiet window: RMS 0.01 but peak 0.50. Peak
-        // ceiling 0.98 caps gain at 1.96x, far below the
-        // 25x RMS desire — transients never hard-clip.
+        // ceiling 0.98 caps gain at 1.96x, below the 6x RMS
+        // desire — transients never hard-clip.
         val (gain, _) = SoftVoiceAgc.gainFor(
             rawRms = 0.01, peak = 0.50, noiseFloor = 0.001,
             preset = SoftVoiceBoost.SOFT
@@ -122,7 +121,7 @@ class WakeWordV1521Test {
             SoftVoiceBoost.SOFT
         )
         assertTrue(result.gain < 1.0)
-        assertEquals(0.25, result.normalizedRms, 0.01)
+        assertEquals(0.06, result.normalizedRms, 0.005)
     }
 
     @Test
@@ -134,24 +133,26 @@ class WakeWordV1521Test {
             0.0012, SoftVoiceBoost.EXTRA_SOFT.gateFloorRms, 0.0
         )
         assertEquals(
-            0.25, WakeWordConstants.NORMALIZE_TARGET_RMS, 0.0
+            0.06, WakeWordConstants.NORMALIZE_TARGET_RMS, 0.0
         )
     }
 
     // ---- 1-strong / 2-hit trigger ------------------------------
 
     @Test
-    fun trigger_oneStrongHitAtThresholdPlus010() {
+    fun trigger_oneStrongHitAtThresholdPlus020() {
         val tracker = WakeHitTracker()
         assertEquals(0.55f, tracker.threshold)
-        assertEquals(0.65f, tracker.strongThreshold, 0.001f)
-        // Just below strong: counts as hit 1 only.
-        assertFalse(tracker.feed(0.64f, 0L))
+        // v1.5.24: single-peak margin 0.20 (was 0.10).
+        assertEquals(0.75f, tracker.strongThreshold, 0.001f)
+        // A lone 0.65 peak is hit 1 only, never a wake.
+        assertFalse(tracker.feed(0.65f, 0L))
         assertEquals(1, tracker.consecutiveRun)
-        // Strong hit triggers immediately (also as hit 2).
-        assertTrue(tracker.feed(0.65f, 100L))
+        assertFalse(tracker.feed(0.54f, 50L)) // reset
+        // Strong hit triggers immediately.
+        assertTrue(tracker.feed(0.75f, 100L))
         // After cooldown, a lone strong hit triggers alone.
-        assertTrue(tracker.feed(0.65f, 3600L))
+        assertTrue(tracker.feed(0.75f, 3600L))
     }
 
     @Test
@@ -174,10 +175,10 @@ class WakeWordV1521Test {
 
     @Test
     fun trigger_customThresholdStrongMargin() {
-        // Slider extremes: strong = threshold + 0.10, capped 1.
+        // Slider extremes: strong = threshold + 0.20, capped 1.
         val low = WakeHitTracker(threshold = 0.35f)
-        assertEquals(0.45f, low.strongThreshold, 0.001f)
-        assertTrue(low.feed(0.45f, 0L))
+        assertEquals(0.55f, low.strongThreshold, 0.001f)
+        assertTrue(low.feed(0.55f, 0L))
         val high = WakeHitTracker(threshold = 0.90f)
         assertEquals(1.0f, high.strongThreshold, 0.001f)
         assertFalse(high.feed(0.99f, 0L)) // non-strong hit 1

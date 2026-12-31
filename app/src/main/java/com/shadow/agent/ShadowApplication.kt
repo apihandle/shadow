@@ -3,7 +3,9 @@ package com.shadow.agent
 import android.app.Application
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStore
 import com.shadow.agent.accessibility.AppLauncherResolver
 import com.shadow.agent.accessibility.ShadowAccessibilityService
@@ -71,9 +73,12 @@ class ShadowApplication : Application() {
             // an eyes-free reject haptic cue when Nova is on
             // screen (no VIBRATE permission involved).
             container.stopPomodoroIfCreated()
-            // Wake-word listening stops too (v1.5.13); opt-in
-            // preference is untouched, next app open re-arms.
-            com.shadow.agent.invocation.NovaWakeWordService.stop(this)
+            // Wake-word listening stops too (v1.5.13);
+            // emergency stop (v1.5.24) also clears the
+            // wake opt-in, so the kill switch is not undone
+            // by the next app open / boot re-arm.
+            com.shadow.agent.invocation.NovaWakeWordService
+                .emergencyStop(this)
             com.shadow.agent.core.NovaHapticsController
                 .emergencyStop()
             container.geminiLiveClient.disconnect()
@@ -122,7 +127,16 @@ class ShadowApplication : Application() {
 }
 
 private val Context.settingsDataStore: DataStore<Preferences> by
-    preferencesDataStore(name = "shadow_settings")
+    preferencesDataStore(
+        name = "shadow_settings",
+        // Corruption recovery (v1.5.24): a damaged file is
+        // replaced with empty preferences (defaults, wake
+        // OFF) instead of crashing every collector and
+        // blocking all future writes.
+        corruptionHandler = ReplaceFileCorruptionHandler {
+            emptyPreferences()
+        }
+    )
 
 /**
  * Manual dependency container — plain Kotlin, no code generation, so
@@ -560,6 +574,13 @@ class AppContainer(application: ShadowApplication) {
         lastSleepHandledAtMs = now
         com.shadow.agent.invocation.NovaStandby.enter(now)
         stopOfflineTtsIfCreated()
+        // Prompt mic stop (v1.5.24): typed/offline sleep used
+        // to leave the Live mic (and offline STT) capturing
+        // until the delayed disconnect below. Sleep means
+        // stop listening NOW; only the session teardown and
+        // wake re-arm wait for the cooldown.
+        runCatching { geminiLiveClient.stopMic() }
+        stopOfflineSttIfCreated()
         runCatching { audioEngine.flushPlayback() }
         // Close external overlays (confirmation / cursor /
         // Stop pill); in-app UI is untouched.
@@ -589,15 +610,42 @@ class AppContainer(application: ShadowApplication) {
                 com.shadow.agent.invocation.SleepCommandLogic
                     .REARM_COOLDOWN_MS
             )
-            val prefs = runCatching {
-                preferencesStore.preferences.first()
-            }.getOrNull()
-            if (prefs?.wakeWordOptIn == true &&
-                com.shadow.agent.invocation.NovaStandby
-                    .standby.value
-            ) {
+            // Re-arm with bounded retry (v1.5.24): a single
+            // refused background FGS start used to leave wake
+            // dead after sleep with no second attempt.
+            var attempt = 0
+            while (true) {
+                attempt++
+                val prefs = runCatching {
+                    preferencesStore.preferences.first()
+                }.getOrNull()
+                val optedIn = prefs?.wakeWordOptIn == true
+                val standby = com.shadow.agent.invocation
+                    .NovaStandby.standby.value
+                if (!optedIn || !standby) break
                 com.shadow.agent.invocation.NovaWakeWordService
                     .rearmAfterSleep(appContext)
+                val running = com.shadow.agent.invocation
+                    .NovaWakeWordService.isServiceRunning
+                if (!com.shadow.agent.invocation
+                        .SleepCommandLogic.shouldRetryRearm(
+                            attempt = attempt,
+                            wakeOptedIn = optedIn,
+                            standby = standby,
+                            serviceRunning = running,
+                            stopOptOutLatched =
+                                com.shadow.agent.invocation
+                                    .NovaWakeWordService
+                                    .stopOptOutLatched
+                        )
+                ) {
+                    break
+                }
+                kotlinx.coroutines.delay(
+                    com.shadow.agent.invocation
+                        .SleepCommandLogic
+                        .rearmRetryDelayMs(attempt)
+                )
             }
         }
         return line
@@ -778,6 +826,15 @@ class AppContainer(application: ShadowApplication) {
         // provenance for confirmations.
         toolExecutor.noteUserInstruction(trimmed)
         val local = LocalCommandRouter.parse(trimmed)
+        if (local?.toolName == "nova_sleep") {
+            // Typed/offline sleep (v1.5.24): handle NOW, not
+            // in the async tool coroutine below, so the mic
+            // stops promptly instead of capturing through
+            // the tool round-trip.
+            val reply = novaSleep()
+            geminiLiveClient.appendLocalExchange(trimmed, reply)
+            return
+        }
         if (local != null) {
             applicationScope.launch {
                 val outcome = runCatching {
@@ -1005,9 +1062,14 @@ class AppContainer(application: ShadowApplication) {
                     }
                     return@collect
                 }
+                // Final turns only (v1.5.24): a partial that
+                // momentarily equals a sleep phrase is not a
+                // sleep command.
                 if (!com.shadow.agent.invocation
                         .SleepCommandLogic
-                        .isSleepCommand(lastUser.text)
+                        .shouldHandleTranscript(
+                            lastUser.text, lastUser.partial
+                        )
                 ) {
                     return@collect
                 }

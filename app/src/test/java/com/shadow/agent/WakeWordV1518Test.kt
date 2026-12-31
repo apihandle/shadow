@@ -119,8 +119,10 @@ class WakeWordV1518Test {
         assertFalse(tracker.feed(0.54f, 100L)) // resets run
         assertFalse(tracker.feed(0.58f, 200L))
         assertTrue(tracker.feed(0.58f, 300L))
-        // After cooldown a strong hit triggers alone.
-        assertTrue(tracker.feed(0.65f, 3900L))
+        // After cooldown a strong hit (v1.5.24: >= 0.75)
+        // triggers alone; a lone 0.65 peak does not.
+        assertFalse(tracker.feed(0.65f, 3900L))
+        assertTrue(tracker.feed(0.75f, 4000L))
     }
 
     @Test

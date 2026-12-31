@@ -181,6 +181,8 @@ internal fun HomeScreen(
     val micAmplitude by container.audioEngine.micAmplitude.collectAsState()
     val wakeStatus by com.shadow.agent.invocation.WakeWordRuntime
         .status.collectAsState()
+    val homePrefs by container.preferencesStore.preferences
+        .collectAsState(initial = null)
     val playbackAmplitude by container.audioEngine.playbackAmplitude
         .collectAsState()
     val speaking by container.audioEngine.isSpeaking.collectAsState()
@@ -356,6 +358,9 @@ internal fun HomeScreen(
                         hasKey = hasKey,
                         standby = standby,
                         wakeStatus = wakeStatus,
+                        wakeOptedIn =
+                            homePrefs?.wakeWordOptIn ?: false,
+                        onOpenWakeSettings = onOpenSettings,
                         accessibilityHealthy =
                             accessibilityHealthy,
                         accessibilityWarningDismissed =
@@ -583,6 +588,8 @@ private fun HomeContent(
     hasKey: Boolean,
     standby: Boolean,
     wakeStatus: com.shadow.agent.invocation.WakeWordRuntime.Status,
+    wakeOptedIn: Boolean = false,
+    onOpenWakeSettings: () -> Unit = {},
     accessibilityHealthy: Boolean,
     accessibilityWarningDismissed: Boolean,
     onDismissAccessibilityWarning: () -> Unit,
@@ -679,6 +686,38 @@ private fun HomeContent(
             palette, Icons.Filled.School, "Study Mode",
             Modifier, onStudy
         )
+        // Wake failure/pause pill (v1.5.24): only while
+        // opted-in wake is not actually listening, with
+        // the exact reason; tap opens Settings.
+        wakeStatus.failureReasonPill(wakeOptedIn)
+            ?.let { pill ->
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .shadow(6.dp, RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.card)
+                        .clickable { onOpenWakeSettings() }
+                        .padding(
+                            horizontal = 14.dp,
+                            vertical = 9.dp
+                        ),
+                    verticalAlignment =
+                        Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(7.dp).clip(CircleShape)
+                            .background(ShadowAmber)
+                    )
+                    Text(
+                        "  $pill",
+                        color = palette.textPrimary,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
         // Tiny dismissible 1-line warning pill, only while
         // accessibility is OFF; tap opens Accessibility
         // Settings, X dismisses it for this OFF spell.

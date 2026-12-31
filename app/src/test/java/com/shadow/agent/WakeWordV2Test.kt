@@ -23,29 +23,26 @@ class WakeWordV2Test {
     @Test
     fun gate_shortSpikeFlushedNeverOpens() {
         val gate = EnergyGate()
-        // 2 loud frames (200 ms spike), then quiet: flushed.
-        repeat(2) { assertFalse(gate.feed(0.05).open) }
-        assertEquals(2, gate.framesAbove)
+        // v1.5.24: 2-frame gate; a 1-frame spike is flushed.
+        assertFalse(gate.feed(0.05).open)
+        assertEquals(1, gate.framesAbove)
         val quiet = gate.feed(0.001)
         assertFalse(quiet.open)
         assertEquals(0, quiet.framesAbove)
-        // A later 2-frame spike still cannot open it.
-        repeat(2) { gate.feed(0.05) }
+        assertFalse(gate.feed(0.05).open)
         assertFalse(gate.isOpen)
     }
 
     @Test
-    fun gate_opensOnThirdConsecutiveFrame() {
+    fun gate_opensOnSecondConsecutiveFrame() {
         val gate = EnergyGate()
-        repeat(2) { i ->
-            val s = gate.feed(0.05)
-            assertFalse(s.open)
-            assertEquals(i + 1, s.framesAbove)
-            assertEquals(3, s.requiredFrames)
-        }
+        val first = gate.feed(0.05)
+        assertFalse(first.open)
+        assertEquals(1, first.framesAbove)
+        assertEquals(2, first.requiredFrames)
         val opened = gate.feed(0.05)
         assertTrue(opened.open)
-        assertEquals(3, opened.framesAbove)
+        assertEquals(2, opened.framesAbove)
     }
 
     @Test
@@ -71,7 +68,9 @@ class WakeWordV2Test {
             state = gate.feed(0.02)
         }
         assertTrue(gate.noiseFloor > initialFloor)
-        assertTrue(state.gateThreshold > 0.02)
+        // Steady-bed close holds it shut at the bed level
+        // even though the bed-relative threshold sits below
+        // the fan RMS (soft-over-fan opening, v1.5.24).
         assertFalse(state.open)
     }
 
@@ -241,7 +240,7 @@ class WakeWordV2Test {
         assertEquals(3500L, WakeWordConstants.COOLDOWN_MS)
         assertEquals(800L, WakeWordConstants.ECHO_COOLDOWN_MS)
         assertEquals(2, WakeWordConstants.CONSECUTIVE_HITS)
-        assertEquals(3, WakeWordConstants.ENERGY_GATE_FRAMES)
+        assertEquals(2, WakeWordConstants.ENERGY_GATE_FRAMES)
         val stepMs = WakeWordConstants.STEP_SAMPLES * 1000 /
             WakeWordConstants.SAMPLE_RATE
         assertTrue(stepMs in 80..160)

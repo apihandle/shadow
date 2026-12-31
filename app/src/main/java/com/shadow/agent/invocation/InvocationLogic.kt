@@ -31,6 +31,22 @@ object InvocationLogic {
     fun isLowBattery(percent: Int): Boolean =
         percent in 0..LOW_BATTERY_PERCENT
 
+    // BatteryManager constants, mirrored for JVM tests.
+    const val BATTERY_STATUS_CHARGING = 2
+    const val BATTERY_STATUS_FULL = 5
+
+    /**
+     * Charging for the low-battery exception (v1.5.24): plugged
+     * in counts even when the status is NOT_CHARGING (battery
+     * held at a charge limit / full) — the phone is on external
+     * power, so <=15% must not pause wake. [plugged] is
+     * BatteryManager.EXTRA_PLUGGED (0 = on battery).
+     */
+    fun isCharging(status: Int, plugged: Int): Boolean =
+        plugged != 0 ||
+            status == BATTERY_STATUS_CHARGING ||
+            status == BATTERY_STATUS_FULL
+
     enum class TileLaunchMode { PENDING_INTENT, LEGACY_INTENT }
 
     /**
@@ -57,6 +73,37 @@ object InvocationLogic {
             null -> AssistRoute.MINI_ORB
             else -> AssistRoute.OPEN_MAIN
         }
+    }
+
+    /** Where a heard "Hey Nova" may actually go (v1.5.24). */
+    enum class WakeEntryRoute {
+        HOME_LIVE, MINI_ORB, OPEN_MAIN_ADD_API_KEY
+    }
+
+    /**
+     * Honest no-key explanation (v1.5.24): without a Gemini API
+     * key a wake can neither start Live nor show the Mini Orb
+     * voice sheet, so it routes to Nova main / onboarding and
+     * SAYS why instead of silently opening the app.
+     */
+    const val NO_API_KEY_WAKE_EXPLANATION =
+        "\"Hey Nova\" suna gaya, lekin Gemini API key nahi " +
+            "hai — pehle key lagao, phir voice chalegi."
+
+    /** Intent extra flagging a no-key wake landing in main. */
+    const val EXTRA_WAKE_NO_API_KEY =
+        "com.shadow.agent.extra.WAKE_NO_API_KEY"
+
+    fun wakeEntryRoute(
+        hasApiKey: Boolean,
+        mainActivityForeground: Boolean,
+        screenOn: Boolean,
+        deviceLocked: Boolean
+    ): WakeEntryRoute = when {
+        !hasApiKey -> WakeEntryRoute.OPEN_MAIN_ADD_API_KEY
+        mainActivityForeground && screenOn && !deviceLocked ->
+            WakeEntryRoute.HOME_LIVE
+        else -> WakeEntryRoute.MINI_ORB
     }
 
     enum class WakeDecision {
@@ -91,8 +138,12 @@ object InvocationLogic {
      * listening needs charging OR the microphone foreground
      * service (v1.5.21: FGS enabled = keep listening with the
      * screen off/locked); auto-pause at/below 15%
-     * battery (charging or not, v2 battery guard), on Battery
-     * Saver, and during calls. With no model
+     * battery ONLY when not charging (v1.5.24 charging
+     * exception: on external power the guard has nothing to
+     * protect), on Battery Saver, and during calls. Low
+     * battery outranks Battery Saver so the surfaced reason
+     * is the binding one — "saver off karo" must not promise
+     * a resume that a 10% battery would still block. With no model
      * bundled the answer is always MODEL_NOT_BUNDLED once the user
      * opts in, so no mic service starts without the model.
      */
@@ -100,9 +151,9 @@ object InvocationLogic {
         !env.userOptIn -> WakeDecision.DISABLED_BY_USER
         !env.modelBundled -> WakeDecision.MODEL_NOT_BUNDLED
         env.inCall -> WakeDecision.IN_CALL
-        env.batterySaverOn -> WakeDecision.BATTERY_SAVER
-        isLowBattery(env.batteryPercent) ->
+        isLowBattery(env.batteryPercent) && !env.charging ->
             WakeDecision.LOW_BATTERY
+        env.batterySaverOn -> WakeDecision.BATTERY_SAVER
         !env.screenOn && !env.charging &&
             !env.foregroundServiceEnabled ->
             WakeDecision.SCREEN_OFF_NOT_CHARGING
@@ -118,9 +169,13 @@ object InvocationLogic {
             "Hey Nova model abhi bundled nahi hai — wake word " +
                 "abhi kaam nahi karega, mic start nahi hoga."
         WakeDecision.LOW_BATTERY ->
-            "Battery 15% ya usse kam hai, wake word pause rahega."
+            "Battery 15% ya usse kam hai aur charging nahi " +
+                "hai — wake word pause hai. Charger lagate hi " +
+                "ya battery 15% se upar jaate hi khud chalega."
         WakeDecision.BATTERY_SAVER ->
-            "Battery Saver on hai, wake word pause rahega."
+            "Battery Saver on hai — wake word pause hai. " +
+                "Saver off hote hi khud chalega; charging se " +
+                "is pause par farak nahi padta."
         WakeDecision.IN_CALL ->
             "Call ke dauran wake word pause rahega."
         WakeDecision.SCREEN_OFF_NOT_CHARGING ->

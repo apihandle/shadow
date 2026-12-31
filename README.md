@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.23 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.24 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -442,3 +442,24 @@ foreground or state proof.
   chat thread swaps, persona confirms + greets. GF pill + warm
   accent in UI. GF tools disabled by default (setup omits tool
   declarations and execution is gated) unless phone control is on.
+
+## v1.5.24 — Wake-word reliability
+
+- Settings permission rows recheck on resume (mic,
+  notifications, Bluetooth, battery whitelist, usage access,
+  DND policy); the wake test meter has its own mic-permission
+  request and never silently opts in or starts the persistent
+  wake service. Toggling wake off during a test, or a failed
+  test start, clears the test state.
+- Wake opt-in now asks for notification permission (API 33+)
+  and prompts for the battery whitelist, with a persistent
+  inline row while opted in and not whitelisted.
+- Wake diagnostics are honest: atomic runtime updates, peak /
+  last-error reset on start and restart, heartbeat age,
+  failure/pause reason pill, correct energy-gate
+  badge, test-meter mic ownership labelled as such.
+- Threshold slider writes DataStore debounced/on release (not
+  per tick); NaN/Infinity thresholds fall back to the default;
+  a corrupt DataStore file degrades to defaults (wake OFF)
+  instead of crashing collectors. 65 tools and GF mode
+  unchanged.
