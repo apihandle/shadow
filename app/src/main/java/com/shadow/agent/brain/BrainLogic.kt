@@ -163,7 +163,11 @@ object BrainLogic {
                 )
             }
         }
-        val words = devanagari.split(Regex("""(\s+)"""))
+        // Split on whitespace WITHOUT keeping separators:
+        // keeping them made every separator flush the run,
+        // so spelled digits never reached the 4-word minimum.
+        val words = devanagari.split(Regex("""\s+"""))
+            .filter { it.isNotEmpty() }
         val out = StringBuilder()
         var run = mutableListOf<String>()
         fun flushRun() {
@@ -187,11 +191,11 @@ object BrainLogic {
                 run += clean
             } else {
                 flushRun()
-                out.append(word)
+                out.append(word).append(' ')
             }
         }
         flushRun()
-        return out.toString()
+        return out.toString().trim()
     }
 
     private val SPELLED_DIGITS = mapOf(

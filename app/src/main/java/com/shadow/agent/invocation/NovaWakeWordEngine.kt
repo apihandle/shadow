@@ -632,10 +632,16 @@ class WakeHitTracker(
     private val requiredHits: Int =
         WakeWordConstants.CONSECUTIVE_HITS
 
-    /** Single-hit trigger level for the current threshold. */
+    /**
+     * Single-hit trigger level for the current threshold.
+     * Epsilon: 0.55f + 0.10f = 0.65000004f in float, which
+     * would reject an exact nominal strong hit of 0.65f.
+     */
     val strongThreshold: Float
         get() = minOf(
-            1f, threshold + WakeWordConstants.STRONG_HIT_MARGIN
+            1f,
+            threshold + WakeWordConstants.STRONG_HIT_MARGIN -
+                1e-6f
         )
     private var run = 0
     private var cooldownUntilMs = Long.MIN_VALUE

@@ -348,7 +348,7 @@ class SafetyMatrixTest {
     // ---- Hard-block integration -------------------------------------------
 
     @Test
-    fun `blind gesture in payment app blocks, precise tap confirms`() {
+    fun `blind and precise tap in payment app block`() {
         val blind = matrix.classify(
             SafetyActionKind.TAP_GENERIC,
             SafetyContext(
@@ -366,9 +366,9 @@ class SafetyMatrixTest {
                 blindGesture = false
             )
         )
-        assertEquals(
-            RiskLevel.CONFIRM_REQUIRED, precise.level
-        )
+        // v1.5.22 hard stop: ANY tap inside a payment app
+        // blocks, precise or blind.
+        assertEquals(RiskLevel.BLOCKED, precise.level)
     }
 
     @Test

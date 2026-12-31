@@ -114,12 +114,12 @@ class WakeWordV2Test {
     }
 
     @Test
-    fun trigger_twoConsecutiveAtDefault058() {
+    fun trigger_twoConsecutiveAtDefault055() {
         val tracker = WakeHitTracker()
-        assertFalse(tracker.feed(0.57f, 0L)) // below threshold
-        assertFalse(tracker.feed(0.58f, 100L)) // hit 1
+        assertFalse(tracker.feed(0.54f, 0L)) // below threshold
+        assertFalse(tracker.feed(0.55f, 100L)) // hit 1
         assertEquals(1, tracker.consecutiveRun)
-        assertTrue(tracker.feed(0.58f, 200L)) // hit 2
+        assertTrue(tracker.feed(0.55f, 200L)) // hit 2
         assertEquals(0, tracker.consecutiveRun)
     }
 
@@ -127,7 +127,7 @@ class WakeWordV2Test {
     fun trigger_subThresholdResetsAndCooldownBlocks() {
         val tracker = WakeHitTracker()
         assertFalse(tracker.feed(0.60f, 0L))
-        assertFalse(tracker.feed(0.57f, 100L)) // resets run
+        assertFalse(tracker.feed(0.54f, 100L)) // resets run
         assertFalse(tracker.feed(0.60f, 200L))
         assertTrue(tracker.feed(0.60f, 300L))
         // 3.5 s cooldown: even strong hits inside it are

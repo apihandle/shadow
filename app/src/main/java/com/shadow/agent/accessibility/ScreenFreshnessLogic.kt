@@ -67,7 +67,10 @@ object ScreenQuestionIntent {
      */
     fun isScreenQuestion(text: String?): Boolean {
         val normalized = text.orEmpty().lowercase()
-            .replace(Regex("[^\\p{L}\\p{N}' ]"), " ")
+            // \p{M} keeps Devanagari combining marks (vowel
+            // signs/virama); without it "स्क्रीन" was mangled
+            // and never matched the Devanagari phrases.
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}' ]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         if (normalized.isEmpty()) return false
