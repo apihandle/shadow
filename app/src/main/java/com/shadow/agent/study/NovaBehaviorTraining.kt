@@ -10,7 +10,7 @@ package com.shadow.agent.study
  * fresh-screen rules. This trains behaviour only: it adds no
  * tools, weakens no safety rule (verified completion,
  * confirmations, payment/OTP hard-stop all stay), and every
- * tool named in the examples is one of the real 65 declared
+ * tool named in the examples is one of the real 66 declared
  * in LiveProtocol.toolDeclarations().
  *
  * Example format: U=user, ->tool call/result, N=Nova reply.

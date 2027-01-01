@@ -267,9 +267,11 @@ fun PersonaSettingsSection(container: AppContainer) {
         Spacer(Modifier.height(14.dp))
         PersonaToggleRow(
             title = "Allow phone control in GF Mode",
-            subtitle = "Off (default): GF mode me sirf " +
-                "baat-cheet, phone tools band. On: saare " +
-                "tools GF lehje me chalenge.",
+            subtitle = "On (default): GF mode me saare " +
+                "66 tools GF lehje me chalenge — app " +
+                "kholna, message, alarm, sab. Off: sirf " +
+                "baat-cheet, phone tools band (mode switch " +
+                "phir bhi chalega).",
             checked = persona.phoneControlInGf
         ) { enabled ->
             scope.launch {
@@ -466,11 +468,12 @@ private fun personaFieldColors():
 
 
 /**
- * GF 3D character image (v1.5.26): 1-tap Photo Picker,
- * copied into app-private filesDir/gf_avatar.png (no
- * gallery duplicate), shown immediately, Reset deletes
- * it. No file -> gradient + initial fallback. Home reads
- * the same file for its GF portrait stage.
+ * GF 3D character image (v1.5.27): 1-tap Photo Picker
+ * (button or tap the preview), copied into app-private
+ * filesDir/gf_avatar.png (no gallery duplicate), shown
+ * immediately. No custom file -> bundled default asset;
+ * Reset deletes the custom file and returns to bundled.
+ * Home reads the same resolution for its portrait.
  */
 @Composable
 private fun GfAvatarCard(
@@ -482,35 +485,22 @@ private fun GfAvatarCard(
     val scope = rememberCoroutineScope()
     var avatarVersion by remember { mutableStateOf(0) }
     val avatarFile = GfAvatarLogic.avatarFile(context.filesDir)
-    val bitmap = remember(avatarVersion) {
+    // Custom pick overrides; otherwise the bundled default
+    // character shows (Reset returns to it, v1.5.27).
+    val customBitmap = remember(avatarVersion) {
         loadGfAvatarBitmap(avatarFile)
     }
+    val bundledBitmap = remember {
+        loadBundledGfAvatarBitmap(context)
+    }
+    val bitmap = customBitmap ?: bundledBitmap
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val saved = withContext(Dispatchers.IO) {
-                runCatching {
-                    val bytes = context.contentResolver
-                        .openInputStream(uri)?.use {
-                            it.readBytes()
-                        } ?: return@runCatching false
-                    // Decode (sampled) + PNG re-encode:
-                    // validates the image, caps size, and
-                    // strips EXIF. A non-image pick saves
-                    // nothing and keeps any old avatar.
-                    val decoded = decodeSampledBitmap(
-                        bytes, maxDimension = 1600
-                    ) ?: return@runCatching false
-                    val out = ByteArrayOutputStream()
-                    decoded.compress(
-                        Bitmap.CompressFormat.PNG, 100, out
-                    )
-                    GfAvatarLogic.saveAvatar(
-                        context.filesDir, out.toByteArray()
-                    )
-                }.getOrDefault(false)
+                saveGfAvatarFromUri(context, uri)
             }
             if (saved) {
                 avatarVersion++
@@ -521,6 +511,14 @@ private fun GfAvatarCard(
                 )
             }
         }
+    }
+    fun openPicker() {
+        picker.launch(
+            PickVisualMediaRequest(
+                ActivityResultContracts
+                    .PickVisualMedia.ImageOnly
+            )
+        )
     }
     PersonaCard("GF 3D Character Image") {
         Text(
@@ -543,7 +541,8 @@ private fun GfAvatarCard(
                             palette.accentDeep
                         )
                     )
-                ),
+                )
+                .clickable { openPicker() },
             contentAlignment = Alignment.Center
         ) {
             if (bitmap != null) {
@@ -551,6 +550,7 @@ private fun GfAvatarCard(
                     bitmap = bitmap.asImageBitmap(),
                     contentDescription = "GF character image",
                     contentScale = ContentScale.Crop,
+                    alignment = Alignment.TopCenter,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
@@ -567,14 +567,7 @@ private fun GfAvatarCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Button(
-                onClick = {
-                    picker.launch(
-                        PickVisualMediaRequest(
-                            ActivityResultContracts
-                                .PickVisualMedia.ImageOnly
-                        )
-                    )
-                },
+                onClick = { openPicker() },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = GfAccent,
                     contentColor = Color.White
@@ -586,7 +579,7 @@ private fun GfAvatarCard(
                     fontWeight = FontWeight.Bold
                 )
             }
-            if (bitmap != null) {
+            if (customBitmap != null) {
                 TextButton(onClick = {
                     scope.launch {
                         val deleted = withContext(
@@ -599,7 +592,7 @@ private fun GfAvatarCard(
                         if (deleted) {
                             avatarVersion++
                             onMessage(
-                                "GF character image hata di."
+                                "Default character wapas aa gaya."
                             )
                         } else {
                             onMessage(
@@ -644,6 +637,45 @@ internal fun loadGfAvatarBitmap(
         )
     }.getOrNull()
 }
+
+/**
+ * Bundled default GF character from assets (v1.5.27),
+ * sampled decode. Null only if the asset is missing /
+ * corrupt — callers then show the gradient fallback.
+ */
+internal fun loadBundledGfAvatarBitmap(
+    context: android.content.Context,
+    maxDimension: Int = 1200
+): Bitmap? = runCatching {
+    val bytes = context.assets.open(
+        GfAvatarLogic.BUNDLED_ASSET_NAME
+    ).use { it.readBytes() }
+    decodeSampledBitmap(bytes, maxDimension)
+}.getOrNull()
+
+/**
+ * Photo Picker result -> app-private gf_avatar.png
+ * (shared by Settings and GF Home tap-to-pick): sampled
+ * decode validates the image, caps size and strips EXIF
+ * via PNG re-encode. A non-image pick saves nothing and
+ * keeps any old avatar. Call off the main thread.
+ */
+internal fun saveGfAvatarFromUri(
+    context: android.content.Context,
+    uri: android.net.Uri
+): Boolean = runCatching {
+    val bytes = context.contentResolver
+        .openInputStream(uri)?.use { it.readBytes() }
+        ?: return@runCatching false
+    val decoded = decodeSampledBitmap(
+        bytes, maxDimension = 1600
+    ) ?: return@runCatching false
+    val out = ByteArrayOutputStream()
+    decoded.compress(Bitmap.CompressFormat.PNG, 100, out)
+    GfAvatarLogic.saveAvatar(
+        context.filesDir, out.toByteArray()
+    )
+}.getOrDefault(false)
 
 private fun decodeSampledBitmap(
     bytes: ByteArray,

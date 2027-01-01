@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -17,6 +18,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -47,10 +49,12 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -58,6 +62,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -106,7 +111,10 @@ import com.shadow.agent.ui.update.UpdateBottomSheet
 import java.util.Calendar
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 
 /**
@@ -199,6 +207,8 @@ internal fun HomeScreen(
         .collectAsState()
 
     var tab by state.tabState
+    val homeScope = rememberCoroutineScope()
+    var gfSwitchConfirm by remember { mutableStateOf(false) }
     val standby by com.shadow.agent.invocation.NovaStandby
         .standby.collectAsState()
     // Accessibility warning pill dismissal; resets whenever
@@ -352,17 +362,68 @@ internal fun HomeScreen(
                     if (!hasKey) onOpenApiKeySettings()
                     else toggleVoice()
                 },
-                onOpenSettings = onOpenSettings
+                onOpenSettings = onOpenSettings,
+                onGfPillTap = { gfSwitchConfirm = true }
             )
+            if (gfSwitchConfirm) {
+                // GF pill quick-switch (v1.5.27): confirm,
+                // then the same switchPersonaMode API the
+                // Settings persona toggle uses (persist +
+                // Live reconnect + thread swap).
+                AlertDialog(
+                    onDismissRequest = {
+                        gfSwitchConfirm = false
+                    },
+                    title = { Text("Normal mode?") },
+                    text = {
+                        Text(
+                            "GF mode band karke Normal " +
+                                "assistant mode me switch " +
+                                "karun?"
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            gfSwitchConfirm = false
+                            homeScope.launch {
+                                container.switchPersonaMode(
+                                    com.shadow.agent.persona
+                                        .NovaPersonaMode.NORMAL
+                                )
+                            }
+                        }) { Text("Normal mode") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            gfSwitchConfirm = false
+                        }) { Text("GF mode me raho") }
+                    }
+                )
+            }
             Box(modifier = Modifier.weight(1f)) {
                 when {
                     tab == NovaTab.HOME -> HomeContent(
                         palette = palette,
                         persona = persona,
-                        greeting = OnboardingLogic.greeting(
-                            Calendar.getInstance()
-                                .get(Calendar.HOUR_OF_DAY)
-                        ),
+                        greeting = com.shadow.agent.persona
+                            .GfHomeLogic.homeGreeting(
+                                mode = persona.mode,
+                                hourOfDay = Calendar
+                                    .getInstance()
+                                    .get(Calendar.HOUR_OF_DAY),
+                                nickname =
+                                    persona.displayNickname,
+                                gfName =
+                                    persona.displayGfName,
+                                normal = OnboardingLogic
+                                    .greeting(
+                                        Calendar.getInstance()
+                                            .get(
+                                                Calendar
+                                                    .HOUR_OF_DAY
+                                            )
+                                    )
+                            ),
                         connection = connection,
                         hasKey = hasKey,
                         standby = standby,
@@ -505,7 +566,8 @@ private fun TopBar(
     micActive: Boolean,
     wakeRunning: Boolean,
     onStatusPill: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onGfPillTap: () -> Unit = {}
 ) {
     // Clean top bar (v1.5.26): Nova left (GF pill only in
     // GF mode, nothing in Normal), status pill + a
@@ -544,6 +606,9 @@ private fun TopBar(
                 .pillLabel(persona.mode, persona)
             if (pill.isNotEmpty()) {
                 Spacer(Modifier.requiredSize(10.dp))
+                // Short "GF" pill (v1.5.27), tappable:
+                // confirmation -> switch to Normal, so
+                // the user is never trapped in GF mode.
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
@@ -551,8 +616,9 @@ private fun TopBar(
                             com.shadow.agent.ui.settings
                                 .GfAccent.copy(alpha = 0.18f)
                         )
+                        .clickable { onGfPillTap() }
                         .padding(
-                            horizontal = 10.dp, vertical = 5.dp
+                            horizontal = 12.dp, vertical = 5.dp
                         )
                 ) {
                     Text(
@@ -562,8 +628,7 @@ private fun TopBar(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
+                        softWrap = false
                     )
                 }
             }
@@ -670,8 +735,8 @@ private fun HomeContent(
                     amplitude
                 },
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(340.dp)
+                    .fillMaxWidth(0.84f)
+                    .aspectRatio(3f / 4f)
             )
         } else {
             LivingOrb(
@@ -712,16 +777,39 @@ private fun HomeContent(
             softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
-        Spacer(Modifier.height(16.dp))
-        // Single Study Mode pill below the orb.
-        QuickPill(
-            palette, Icons.Filled.School, "Study Mode",
-            Modifier, onStudy
-        )
+        if (com.shadow.agent.persona.GfHomeLogic
+                .showStudyPill(persona.mode)
+        ) {
+            Spacer(Modifier.height(16.dp))
+            // Single Study Mode pill below the orb
+            // (Normal mode only; hidden on GF Home).
+            QuickPill(
+                palette, Icons.Filled.School, "Study Mode",
+                Modifier, onStudy
+            )
+        }
         // Wake failure/pause pill (v1.5.24): only while
         // opted-in wake is not actually listening, with
         // the exact reason; tap opens Settings.
+        // GF Home (v1.5.27): routine wake-pause banner
+        // hidden during a normal Live session; a real
+        // wake error still shows.
         wakeStatus.failureReasonPill(wakeOptedIn)
+            ?.takeIf {
+                com.shadow.agent.persona.GfHomeLogic
+                    .showWakeBanner(
+                        mode = persona.mode,
+                        hasBanner = true,
+                        isWakeError = wakeStatus
+                            .engineState ==
+                            com.shadow.agent.invocation
+                                .WakeEngineState.ERROR,
+                        liveActive = connection ==
+                            ConnectionState.CONNECTED ||
+                            connection ==
+                            ConnectionState.CONNECTING
+                    )
+            }
             ?.let { pill ->
                 Spacer(Modifier.height(12.dp))
                 Row(
@@ -1129,12 +1217,14 @@ private fun LivingOrb(
 
 
 /**
- * GF portrait stage (v1.5.26): full-height rounded
- * portrait from app-private filesDir/gf_avatar.png (set
- * in Settings -> Persona), breathing scale
+ * GF portrait stage (v1.5.27): tall 3:4 rounded portrait,
+ * custom filesDir/gf_avatar.png overriding the bundled
+ * default character asset, breathing scale
  * 1.00 <-> 1.015, speaking aura pulse synced to
  * [amplitude], listening ring while the mic is live.
- * No saved image -> gradient + initial fallback.
+ * Tap the portrait -> Android Photo Picker directly.
+ * Gradient + initial only if even the bundled asset
+ * fails to decode.
  */
 @Composable
 private fun GfPortraitStage(
@@ -1146,19 +1236,42 @@ private fun GfPortraitStage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val stageScope = rememberCoroutineScope()
+    var avatarVersion by remember { mutableStateOf(0) }
     val avatarFile = com.shadow.agent.persona.GfAvatarLogic
         .avatarFile(context.filesDir)
-    // Re-read when the file changes (Settings pick/reset
-    // then back to Home) or the stage first composes.
+    // Re-read when the file changes (Settings/Home pick
+    // or reset) or the stage first composes.
     val fileStamp = if (avatarFile.exists()) {
         avatarFile.lastModified() to avatarFile.length()
     } else {
         0L to 0L
     }
-    val bitmap = remember(fileStamp) {
+    // Resolution: custom > bundled default > fallback.
+    val customBitmap = remember(fileStamp, avatarVersion) {
         com.shadow.agent.ui.settings.loadGfAvatarBitmap(
             avatarFile
         )
+    }
+    val bundledBitmap = remember {
+        com.shadow.agent.ui.settings
+            .loadBundledGfAvatarBitmap(context)
+    }
+    val bitmap = customBitmap ?: bundledBitmap
+    // Tap portrait/placeholder -> Photo Picker directly.
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) {
+            return@rememberLauncherForActivityResult
+        }
+        stageScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                com.shadow.agent.ui.settings
+                    .saveGfAvatarFromUri(context, uri)
+            }
+            if (saved) avatarVersion++
+        }
     }
     val transition = rememberInfiniteTransition(
         label = "gf-portrait"
@@ -1228,7 +1341,15 @@ private fun GfPortraitStage(
                     } else {
                         Modifier
                     }
-                ),
+                )
+                .clickable {
+                    picker.launch(
+                        PickVisualMediaRequest(
+                            ActivityResultContracts
+                                .PickVisualMedia.ImageOnly
+                        )
+                    )
+                },
             contentAlignment = Alignment.Center
         ) {
             if (bitmap != null) {
@@ -1236,6 +1357,9 @@ private fun GfPortraitStage(
                     bitmap = bitmap.asImageBitmap(),
                     contentDescription = gfName,
                     contentScale = ContentScale.Crop,
+                    // Face-safe framing for the full-body
+                    // character: crop from the top.
+                    alignment = Alignment.TopCenter,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {

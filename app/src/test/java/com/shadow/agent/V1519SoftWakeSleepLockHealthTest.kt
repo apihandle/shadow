@@ -501,11 +501,11 @@ class V1519SoftWakeSleepLockHealthTest {
     // ---- Tools -------------------------------------------------
 
     @Test
-    fun `65 tools lock unlock sleep mapped safety tiers`() {
+    fun `66 tools lock unlock sleep mapped safety tiers`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(65, names.size)
+        assertEquals(66, names.size)
         // v1.5.20 appended 9 control tools after these.
         assertTrue(
             names.containsAll(

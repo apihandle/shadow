@@ -168,7 +168,19 @@ class ToolExecutor(
      * this tool response can still be delivered first.
      */
     private val onNovaSleep: () -> String =
-        { "Nova standby me ja rahi hai." }
+        { "Nova standby me ja rahi hai." },
+    /**
+     * switch_persona_mode tool (v1.5.27, tool #66):
+     * container persists + reconnects Live + swaps threads
+     * (same path as the voice/chat intercept) and returns
+     * true when the mode actually changed. The Live path
+     * intercepts this tool in the container before here;
+     * this branch keeps direct execute() callers honest —
+     * a real switch, never a fake EXECUTE.
+     */
+    private val onSwitchPersonaMode:
+        suspend (com.shadow.agent.persona.NovaPersonaMode)
+        -> Boolean = { false }
 ) {
 
     /** Local lock/unlock (v1.5.19); credential never leaves it. */
@@ -900,6 +912,33 @@ class ToolExecutor(
         val planned = LiveProtocol.plannedActionFor(call)
             ?: return LiveProtocol.decideTool(call, null, false)
 
+        // switch_persona_mode (v1.5.27): local-only, both
+        // modes, no accessibility, no confirmed argument
+        // exists or is read (model cannot self-confirm).
+        if (call.name == com.shadow.agent.persona
+                .PersonaLogic.SWITCH_TOOL_NAME
+        ) {
+            val target = com.shadow.agent.persona
+                .PersonaLogic.switchToolTarget(call.args)
+                ?: return ToolOutcome(
+                    ToolDecision.EXECUTE,
+                    "switch_persona_mode needs mode=NORMAL " +
+                        "or mode=GF; nothing was switched."
+                )
+            val switched = onSwitchPersonaMode(target)
+            return ToolOutcome(
+                ToolDecision.EXECUTE,
+                if (switched) {
+                    "Persona mode switched to " + target.name +
+                        ". Session reconnected with the new " +
+                        "mode; say nothing more."
+                } else {
+                    "Already in " + target.name +
+                        " mode; nothing changed."
+                }
+            )
+        }
+
         // Universal SafetyGate verdict for the early/local
         // tools (v1.5.22): study profile, DND, language,
         // web_search, flashcards, OCR, focus stats, pomodoro
@@ -1075,7 +1114,7 @@ class ToolExecutor(
         if (call.name == "scan_qr_code") {
             return scanQrCode(call)
         }
-        // v1.5.20 tools (65 total): SafetyMatrix.classify
+        // v1.5.20 tools: SafetyMatrix.classify
         // (which runs the existing SafetyGate) before any
         // execution inside v1520Tool; confirmed=true satisfies
         // CONFIRM_REQUIRED, BLOCKED never runs.
@@ -8902,6 +8941,7 @@ class ToolExecutor(
         "lock_phone" -> "locked the phone"
         "unlock_phone" -> "unlocked the phone"
         "nova_sleep" -> "went to standby"
+        "switch_persona_mode" -> "switched persona mode"
         "device_settings" ->
             "did device settings ${call.args["action"].orEmpty()}"
         "alarm_control" ->
@@ -9000,7 +9040,9 @@ private val UNGUARDED_TOOLS = setOf(
     "pomodoro_timer",
     // v1.5.19: sleep is a stop command, never budget-blocked.
     // lock/unlock stay guarded (one step each).
-    "nova_sleep"
+    "nova_sleep",
+    // v1.5.27: persona switch is local, never budget-blocked.
+    "switch_persona_mode"
 )
 
 /** Screen-changing tools watched by the stuck-loop detector. */

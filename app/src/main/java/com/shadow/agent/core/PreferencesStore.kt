@@ -98,10 +98,11 @@ data class ShadowPreferences(
      */
     val chatModel: String = ChatLogic.CHAT_MODEL,
     /**
-     * Persona mode + GF settings (v1.5.23): NORMAL/GF,
-     * GF name/nickname/voice/vibe/language, auto-remember
-     * (default ON), phone control in GF (default OFF),
-     * biometric protect GF chat (default OFF).
+     * Persona mode + GF settings: NORMAL/GF, GF
+     * name/nickname/voice/vibe/language, auto-remember
+     * (default ON), phone control in GF (default ON since
+     * v1.5.27, saved OFF auto-migrated once), biometric
+     * protect GF chat (default OFF).
      */
     val persona: com.shadow.agent.persona.PersonaSettings =
         com.shadow.agent.persona.PersonaSettings()
@@ -192,8 +193,18 @@ class PreferencesStore(
                     .GfLanguage.decode(stored[KEY_GF_LANGUAGE]),
                 autoRemember = stored[KEY_GF_AUTO_REMEMBER]
                     ?: true,
-                phoneControlInGf =
-                    stored[KEY_GF_PHONE_CONTROL] ?: false,
+                // v1.5.27: default ON + one-time migration
+                // of any saved OFF to ON (read-path, so the
+                // very first GF session after update already
+                // has full phone control; the persisted
+                // rewrite lands via
+                // migrateGfPhoneControlDefault on launch).
+                phoneControlInGf = com.shadow.agent.persona
+                    .PersonaLogic.migratePhoneControlInGf(
+                        stored[KEY_GF_PHONE_CONTROL],
+                        stored[KEY_GF_PHONE_CONTROL_MIGRATED]
+                            ?: false
+                    ),
                 biometricProtectGfChat =
                     stored[KEY_GF_BIOMETRIC] ?: false
             )
@@ -409,7 +420,30 @@ class PreferencesStore(
     }
 
     suspend fun setGfPhoneControl(enabled: Boolean) {
-        dataStore.edit { it[KEY_GF_PHONE_CONTROL] = enabled }
+        dataStore.edit {
+            it[KEY_GF_PHONE_CONTROL] = enabled
+            // An explicit Settings choice is post-migration
+            // by definition: it must stick, including OFF.
+            it[KEY_GF_PHONE_CONTROL_MIGRATED] = true
+        }
+    }
+
+    /**
+     * One-time launch migration (v1.5.27): rewrites a saved
+     * GF phone-control OFF (old default or old explicit
+     * choice) to ON and sets the migration flag, so GF
+     * mode has full phone control by default. After this,
+     * the Settings toggle rules — turning it off sticks.
+     * Safe to call on every launch; reads already expose
+     * the migrated value before this write lands.
+     */
+    suspend fun migrateGfPhoneControlDefault() {
+        dataStore.edit { stored ->
+            if (stored[KEY_GF_PHONE_CONTROL_MIGRATED] != true) {
+                stored[KEY_GF_PHONE_CONTROL] = true
+                stored[KEY_GF_PHONE_CONTROL_MIGRATED] = true
+            }
+        }
     }
 
     suspend fun setGfBiometricProtect(enabled: Boolean) {
@@ -516,6 +550,10 @@ class PreferencesStore(
             booleanPreferencesKey("gf_auto_remember")
         private val KEY_GF_PHONE_CONTROL =
             booleanPreferencesKey("gf_phone_control")
+        private val KEY_GF_PHONE_CONTROL_MIGRATED =
+            booleanPreferencesKey(
+                "gf_phone_control_v1527_migrated"
+            )
         private val KEY_GF_BIOMETRIC =
             booleanPreferencesKey("gf_biometric_protect")
     }

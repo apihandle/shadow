@@ -114,8 +114,27 @@ class GeminiLiveClient(
      * after the handshake, by which time the cache is warm.
      */
     private val brainContextRefresher: (suspend () -> Unit)? =
-        null
+        null,
+    /**
+     * Offline TTS speaking right now (v1.5.27): the mic
+     * VAD gate hard-mutes outgoing frames during TTS
+     * playback + echo tail too, so a spoken confirmation
+     * or greeting can never echo into the Live session
+     * and make Nova reply to herself.
+     */
+    private val externalPlaybackActive: () -> Boolean =
+        { false }
 ) {
+
+    /**
+     * Client-side mic VAD/energy gate (v1.5.27): ambient
+     * noise, fan hum and speaker echo are dropped before
+     * the WebSocket; only confirmed speech (plus pre-roll
+     * and trailing hangover silence) is streamed. See
+     * [LiveMicVadGate]. Wake-word audio bypasses it: a
+     * verified "Hey Nova" is explicit user speech.
+     */
+    private val micVadGate = LiveMicVadGate()
 
     /** Accumulated input transcript for the current turn. */
     private val userTurnBuffer = StringBuilder()
@@ -138,8 +157,12 @@ class GeminiLiveClient(
         private set
     @Volatile
     private var gfPrompt: String = ""
+    // GF phone control ON by default (v1.5.27); the
+    // container syncs the persisted (migrated) value in
+    // before connect, this initial value only covers a
+    // connect that races the first DataStore read.
     @Volatile
-    private var gfToolsEnabled: Boolean = false
+    private var gfToolsEnabled: Boolean = true
     private val partitionedMessages =
         mutableMapOf<com.shadow.agent.persona.NovaPersonaMode,
             List<ChatMessage>>()
@@ -490,6 +513,7 @@ class GeminiLiveClient(
         voiceName: String
     ): Boolean {
         synchronized(lifecycleLock) {
+            val previousMode = personaMode
             val modeChanged = mode != personaMode
             val changed = modeChanged ||
                 prompt != gfPrompt ||
@@ -507,9 +531,23 @@ class GeminiLiveClient(
             gfToolsEnabled = toolsEnabledInGf
             lastVoice = LiveProtocol.sanitizeVoice(voiceName)
             val state = _connectionState.value
-            if (!changed || (state !=
-                    ConnectionState.CONNECTED &&
-                    state != ConnectionState.CONNECTING)
+            // Reconnect intent (v1.5.27): a mode change on a
+            // live/connecting session ALWAYS tears down and
+            // reconnects with the new prompt/voice/tools —
+            // never stay on the old WebSocket. Prompt/voice/
+            // tool-gate-only changes reconnect too.
+            val plan = com.shadow.agent.persona.PersonaLogic
+                .planSwitch(
+                    current = previousMode,
+                    target = mode,
+                    liveActive = state ==
+                        ConnectionState.CONNECTED ||
+                        state == ConnectionState.CONNECTING
+                )
+            if (!changed || !(plan.reconnectLive ||
+                    (state == ConnectionState.CONNECTED ||
+                        state ==
+                        ConnectionState.CONNECTING))
             ) {
                 return modeChanged
             }
@@ -936,6 +974,9 @@ class GeminiLiveClient(
                 return false
             }
             val generation = sessionGeneration.get()
+            // Fresh run/ring per mic session; the learned
+            // room noise floor survives (same room).
+            micVadGate.reset()
             val started = try {
                 audioEngine.startMic { frame ->
                     // Frames from a superseded session (rapid
@@ -947,14 +988,46 @@ class GeminiLiveClient(
                         return@startMic
                     }
                     val socket = webSocket ?: return@startMic
-                    touchActivity()
-                    sendChecked(
-                        socket,
-                        LiveProtocol.buildAudioChunkJson(
-                            frame, frame.size
-                        ),
-                        "mic_frame"
+                    // VAD gate (v1.5.27): drop silence, fan/
+                    // ambient noise and — hard-muted for the
+                    // whole playback + 900 ms echo tail —
+                    // Nova's own Live/TTS speaker echo, so
+                    // she never starts speaking by herself.
+                    val nowMs = System.currentTimeMillis()
+                    val ttsActive = try {
+                        externalPlaybackActive()
+                    } catch (error: Exception) {
+                        logEvent(
+                            "external_playback_check_failed",
+                            "error=" +
+                                error.javaClass.simpleName
+                        )
+                        false
+                    }
+                    val playbackEndsAtMs = maxOf(
+                        audioEngine.playbackEndsAtMs(),
+                        if (ttsActive) nowMs else 0L
                     )
+                    val gated = micVadGate.process(
+                        frame, nowMs, playbackEndsAtMs
+                    )
+                    if (gated.framesToSend.isEmpty()) {
+                        return@startMic
+                    }
+                    // Only real speech counts as activity:
+                    // an open mic in a silent room must not
+                    // hold the session (and idle watchdog)
+                    // open forever.
+                    touchActivity()
+                    gated.framesToSend.forEach { sendFrame ->
+                        sendChecked(
+                            socket,
+                            LiveProtocol.buildAudioChunkJson(
+                                sendFrame, sendFrame.size
+                            ),
+                            "mic_frame"
+                        )
+                    }
                 }
             } catch (error: Exception) {
                 logEvent("mic_start_failed",
@@ -994,6 +1067,9 @@ class GeminiLiveClient(
             logEvent("mic_stop_failed",
                 "error=${error.javaClass.simpleName}")
         }
+        // No candidate run/pre-roll may leak into the next
+        // mic session (learned noise floor is kept).
+        micVadGate.reset()
         _micActive.value = false
         finalizePartial(ChatRole.USER)
     }
@@ -1231,6 +1307,12 @@ class GeminiLiveClient(
                     _errorMessage.value = null
                     transition(ConnectionEvent.SETUP_COMPLETE)
                     startIdleWatchdog()
+                    // Never auto-greet / auto-speak on
+                    // connect (v1.5.27): only user-originated
+                    // input is flushed here — verified wake
+                    // audio and typed texts. Nova speaks
+                    // first only after a mic tap or a
+                    // verified "Hey Nova".
                     // Wake audio first: it was spoken before
                     // any queued text / live mic audio.
                     flushPendingWakeAudio()
@@ -1261,6 +1343,14 @@ class GeminiLiveClient(
                 is ServerEvent.OutputTranscript -> {
                     if (!isCurrent(webSocket, generation)) return
                     touchActivity()
+                    // Model reply started = user turn is
+                    // finished (v1.5.27): finalize the user
+                    // transcript NOW so the deterministic
+                    // mode-switch intercept in the container
+                    // fires alongside the reply, not only at
+                    // TurnComplete (which an interrupt could
+                    // delay past the whole GF reply).
+                    finalizePartial(ChatRole.USER)
                     appendTranscript(ChatRole.SHADOW, event.text)
                 }
                 ServerEvent.Interrupted -> {
@@ -1288,6 +1378,11 @@ class GeminiLiveClient(
                         )
                     }
                     audioEngine.flushPlayback()
+                    // The interrupting user turn is complete
+                    // enough to finalize (v1.5.27): a switch
+                    // phrase spoken over Nova must still hit
+                    // the deterministic intercept.
+                    finalizePartial(ChatRole.USER)
                     // Offline TTS must not talk over the user.
                     try {
                         onBargeIn()
@@ -1327,6 +1422,11 @@ class GeminiLiveClient(
                         return
                     }
                     touchActivity()
+                    // User turn finished (v1.5.27): finalize
+                    // so the mode-switch intercept and the
+                    // switch_persona_mode tool cannot both
+                    // be left half-fired.
+                    finalizePartial(ChatRole.USER)
                     event.calls.forEach { call ->
                         dispatchToolCall(webSocket, call)
                     }
@@ -1376,12 +1476,26 @@ class GeminiLiveClient(
                 )
                 return
             }
+            // switch_persona_mode (v1.5.27) is a fast local
+            // switch, not a device action: it bypasses the
+            // tool queue and is NOT registered in toolJobs,
+            // because its own execution tears down this
+            // session (disconnectLocked cancels registered
+            // tool jobs — it must not cancel itself
+            // mid-switch).
+            val isPersonaSwitch = call.name ==
+                com.shadow.agent.persona.PersonaLogic
+                    .SWITCH_TOOL_NAME
             val job = scope.launch(
                 Dispatchers.Default,
                 start = kotlinx.coroutines.CoroutineStart.LAZY
             ) {
                 val outcome = try {
-                    toolMutex.withLock { toolExecutor(call) }
+                    if (isPersonaSwitch) {
+                        toolExecutor(call)
+                    } else {
+                        toolMutex.withLock { toolExecutor(call) }
+                    }
                 } catch (error: kotlinx.coroutines
                     .CancellationException
                 ) {
@@ -1423,9 +1537,18 @@ class GeminiLiveClient(
                     // result is reported locally, not injected.
                     logEvent("tool_response_stale_session",
                         "tool=${call.name}")
-                    _errorMessage.value =
-                        "Connection badal gaya, isliye pichhle " +
-                            "kaam ka result nahi bheja gaya."
+                    // switch_persona_mode (v1.5.27) replaces
+                    // the session BY DESIGN (teardown +
+                    // reconnect with the new mode): that is
+                    // success, not an error to surface.
+                    if (call.name != com.shadow.agent.persona
+                            .PersonaLogic.SWITCH_TOOL_NAME
+                    ) {
+                        _errorMessage.value =
+                            "Connection badal gaya, isliye " +
+                                "pichhle kaam ka result " +
+                                "nahi bheja gaya."
+                    }
                     return@launch
                 }
                 val sent = sendChecked(
@@ -1439,9 +1562,11 @@ class GeminiLiveClient(
                             "bheja gaya. Connection check karo."
                 }
             }
-            synchronized(toolJobs) { toolJobs += job }
-            job.invokeOnCompletion {
-                synchronized(toolJobs) { toolJobs -= job }
+            if (!isPersonaSwitch) {
+                synchronized(toolJobs) { toolJobs += job }
+                job.invokeOnCompletion {
+                    synchronized(toolJobs) { toolJobs -= job }
+                }
             }
             job.start()
         }

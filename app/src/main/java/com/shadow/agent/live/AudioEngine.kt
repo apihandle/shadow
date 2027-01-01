@@ -116,6 +116,27 @@ class AudioEngine(
     @Volatile private var lastPlaybackAtMs: Long = 0L
 
     /**
+     * Scheduled end of queued playback (v1.5.27): each
+     * queued chunk extends it by its exact PCM duration,
+     * so the Live mic VAD gate can hard-mute for the whole
+     * playback plus its echo tail even when chunks arrive
+     * in a burst faster than realtime. A flush/release
+     * re-stamps it to now (playback stopped there; the
+     * gate's tail runs from that moment).
+     */
+    @Volatile private var playbackEndsAtMs: Long = 0L
+
+    /** See [playbackEndsAtMs]; 0 when nothing ever played. */
+    fun playbackEndsAtMs(): Long = playbackEndsAtMs
+
+    /** True while queued Live audio is still playing out. */
+    fun isPlaybackActive(nowMs: Long): Boolean =
+        nowMs < playbackEndsAtMs
+
+    /** Clears [isSpeaking] once playback truly ends. */
+    private var speakingClearJob: Job? = null
+
+    /**
      * Starts mic capture; [onFrame] receives 100 ms PCM frames.
      * Caller must hold RECORD_AUDIO. Returns false if the recorder
      * could not initialise (surfaced to the user, never silent).
@@ -430,6 +451,15 @@ class AudioEngine(
                 queuedPlaybackBytes.addAndGet(-bytes.size)
                 Log.w(TAG, "event=playback_enqueue_failed")
                 _playbackError.value = PLAYBACK_ERROR
+            } else {
+                // Exact scheduled end (v1.5.27): burst-queued
+                // chunks play back-to-back, so extend from
+                // the previous end, not from arrival time.
+                val nowMs = System.currentTimeMillis()
+                val durationMs = bytes.size * 1000L /
+                    (PLAYBACK_SAMPLE_RATE * 2L)
+                playbackEndsAtMs =
+                    maxOf(nowMs, playbackEndsAtMs) + durationMs
             }
             sent
         }
@@ -438,6 +468,26 @@ class AudioEngine(
         _isSpeaking.value = true
         lastPlaybackAtMs = System.currentTimeMillis()
         ducker?.acquire()
+        scheduleSpeakingClear()
+    }
+
+    /**
+     * [isSpeaking] must clear when playback ends even if
+     * no UI/wake poller calls [refreshSpeakingState]
+     * (v1.5.27): a stuck speaking flag would pause wake
+     * and hold ducking forever. One replaceable timer,
+     * re-armed by every chunk to the scheduled end.
+     */
+    private fun scheduleSpeakingClear() {
+        speakingClearJob?.cancel()
+        speakingClearJob = scope.launch {
+            val waitMs =
+                playbackEndsAtMs - System.currentTimeMillis()
+            if (waitMs > 0L) {
+                kotlinx.coroutines.delay(waitMs + 60L)
+            }
+            refreshSpeakingState()
+        }
     }
 
     /** Caller holds [playbackLock]. (Re)creates channel + writer. */
@@ -538,6 +588,10 @@ class AudioEngine(
     /** Barge-in: drop everything queued and restart the stream clean. */
     fun flushPlayback() {
         playbackGeneration.incrementAndGet()
+        // Playback stops now: the mic gate's 900 ms echo
+        // tail runs from the flush, not the old schedule.
+        playbackEndsAtMs = System.currentTimeMillis()
+        speakingClearJob?.cancel()
         val track: AudioTrack?
         synchronized(playbackLock) {
             track = audioTrack
@@ -594,6 +648,10 @@ class AudioEngine(
 
     fun releasePlayback() {
         playbackGeneration.incrementAndGet()
+        // Same echo-tail stamp as flush: a mic starting
+        // right after teardown stays muted for the tail.
+        playbackEndsAtMs = System.currentTimeMillis()
+        speakingClearJob?.cancel()
         val track: AudioTrack?
         val channel: Channel<PlaybackChunk>?
         val writer: Job?
@@ -704,7 +762,7 @@ class AudioEngine(
     fun refreshSpeakingState() {
         if (_isSpeaking.value &&
             queuedPlaybackBytes.get() <= 0 &&
-            System.currentTimeMillis() - lastPlaybackAtMs > 600L
+            System.currentTimeMillis() >= playbackEndsAtMs
         ) {
             _isSpeaking.value = false
             _playbackAmplitude.value = 0f

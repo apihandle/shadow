@@ -264,11 +264,11 @@ class SpeedLogicTest {
     }
 
     @Test
-    fun `65 tools compound mapped with safety tiers`() {
+    fun `66 tools compound mapped with safety tiers`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(65, names.size)
+        assertEquals(66, names.size)
         assertEquals(names.size, names.toSet().size)
         assertTrue("type_and_submit" in names)
         assertTrue("open_app_and_wait" in names)

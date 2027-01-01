@@ -28,7 +28,7 @@ class V1526UiPersonaTest {
     // ---- Pill label -------------------------------------------
 
     @Test
-    fun `normal pill label is empty, gf pill keeps name`() {
+    fun `normal pill label is empty, gf pill is short GF`() {
         val settings = PersonaSettings(gfName = "Aisha")
         assertEquals(
             "",
@@ -37,7 +37,7 @@ class V1526UiPersonaTest {
             )
         )
         assertEquals(
-            "GF Mode · Aisha",
+            "GF",
             PersonaLogic.pillLabel(
                 NovaPersonaMode.GF, settings
             )
@@ -217,7 +217,7 @@ class V1526UiPersonaTest {
             assertEquals(dir, file.parentFile)
             assertFalse(GfAvatarLogic.hasAvatar(file))
             assertEquals(
-                GfAvatarDisplay.FALLBACK,
+                GfAvatarDisplay.BUNDLED_PORTRAIT,
                 GfAvatarLogic.display(
                     NovaPersonaMode.GF, file
                 )
@@ -266,7 +266,7 @@ class V1526UiPersonaTest {
             assertFalse(file.exists())
             assertTrue(GfAvatarLogic.deleteAvatar(dir))
             assertEquals(
-                GfAvatarDisplay.FALLBACK,
+                GfAvatarDisplay.BUNDLED_PORTRAIT,
                 GfAvatarLogic.display(
                     NovaPersonaMode.GF, file
                 )

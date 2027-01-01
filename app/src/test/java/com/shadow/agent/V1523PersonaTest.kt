@@ -93,7 +93,8 @@ class V1523PersonaTest {
         val settings = PersonaSettings()
         assertEquals(NovaPersonaMode.NORMAL, settings.mode)
         assertTrue(settings.autoRemember)
-        assertFalse(settings.phoneControlInGf)
+        // v1.5.27: GF phone control ON by default.
+        assertTrue(settings.phoneControlInGf)
         assertFalse(settings.biometricProtectGfChat)
         assertEquals(
             NovaPersonaMode.NORMAL,
@@ -108,7 +109,14 @@ class V1523PersonaTest {
     // ---- Tool gating ----------------------------------------------
 
     @Test
-    fun `gf tools disabled by default, toggle enables`() {
+    fun `gf tools on by default, toggle off gates phone tools`() {
+        // Default settings: GF exposes tools.
+        assertTrue(
+            PersonaLogic.toolsEnabled(
+                NovaPersonaMode.GF,
+                PersonaSettings().phoneControlInGf
+            )
+        )
         assertFalse(
             PersonaLogic.toolsEnabled(NovaPersonaMode.GF, false)
         )
@@ -133,7 +141,7 @@ class V1523PersonaTest {
     }
 
     @Test
-    fun `gf setup omits tools and carries gf prompt`() {
+    fun `gf setup declares full tools by default, switch-only when off`() {
         val settings = PersonaSettings(
             mode = NovaPersonaMode.GF
         )
@@ -146,8 +154,21 @@ class V1523PersonaTest {
                 NovaPersonaMode.GF, settings.phoneControlInGf
             )
         )
-        assertFalse(setup.contains("functionDeclarations"))
+        // v1.5.27 default: full 66 tools in GF setup.
+        assertTrue(setup.contains("functionDeclarations"))
+        assertTrue(setup.contains("switch_persona_mode"))
+        assertTrue(setup.contains("open_app"))
         assertTrue(setup.contains("GF mode"))
+        // Toggled off: only switch_persona_mode declared.
+        val gated = LiveProtocol.buildSetupJson(
+            model = "gemini-live-1",
+            voiceName = settings.gfVoice,
+            personaMode = NovaPersonaMode.GF,
+            gfPrompt = GfPersonaPromptBuilder.build(settings),
+            toolsEnabled = false
+        )
+        assertTrue(gated.contains("switch_persona_mode"))
+        assertFalse(gated.contains("\"open_app\""))
         // Phone control ON re-declares all tools.
         val withTools = LiveProtocol.buildSetupJson(
             model = "gemini-live-1",
@@ -158,7 +179,7 @@ class V1523PersonaTest {
         )
         assertTrue(withTools.contains("functionDeclarations"))
         assertEquals(
-            65, LiveProtocol.toolDeclarations().size
+            66, LiveProtocol.toolDeclarations().size
         )
     }
 

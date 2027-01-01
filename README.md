@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.26 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.27 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -502,3 +502,30 @@ foreground or state proof.
 - GF Mode Home shows a portrait character stage (breathing,
   speaking aura, listening ring) with a Settings photo
   picker stored app-private as filesDir/gf_avatar.png.
+
+## v1.5.27 — Persona switch + GF phone control (66 tools)
+
+- Deterministic mode-switch intercept before/alongside the LLM in
+  both Live voice transcription and Chat text: "normal mode",
+  "simple mode", "assistant mode", "normal me switch", "simple me
+  switch", "gf mode band", "gf band karo", "exit gf" (plus the
+  older "simple mode me switch ho jao" / "normal mode me aa jao" /
+  "switch to normal mode" / "exit gf mode") switch GF -> Normal;
+  "gf mode", "girlfriend mode", "gf me switch", "girlfriend me
+  switch" (plus "gf mode me switch ho jao" / "girlfriend mode on
+  karo" / "switch to gf mode" / "jaan mode") switch Normal -> GF.
+  A switch persists NovaPersonaMode in DataStore, updates the
+  StateFlow, tears down and reconnects the Live WebSocket with the
+  new prompt/voice/tools, and swaps the Home UI + chat thread
+  immediately. Sentences merely mentioning a mode never switch.
+- New tool #66 `switch_persona_mode(mode=NORMAL|GF)`, declared in
+  both modes (even with GF phone control toggled off, it is the
+  one declaration still sent, so GF is never a trap). It takes no
+  `confirmed` argument; execution runs the same switch path as
+  the intercept. Total declared tools: 66.
+- GF phone control ON by default (`allowPhoneControlInGfMode`):
+  a saved OFF auto-migrates to ON once (migration flag), after
+  which the Settings toggle can turn it off again and it sticks.
+  GF mode exposes the full 66 tools and executes them in her GF
+  tone — never "khud open kar lo" while enabled. Chat history and
+  GF memory stay strictly separate from Normal mode.

@@ -16,8 +16,8 @@ android {
         applicationId = "com.shadow.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 35
-        versionName = "1.5.26"
+        versionCode = 36
+        versionName = "1.5.27"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

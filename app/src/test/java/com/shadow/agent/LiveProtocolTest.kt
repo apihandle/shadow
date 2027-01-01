@@ -91,11 +91,13 @@ class LiveProtocolTest {
                 "device_settings", "alarm_control",
                 "contacts_comms", "notification_control",
                 "social_control", "browser_control",
-                "everyday_control", "edit_text", "select_text"
+                "everyday_control", "edit_text", "select_text",
+                // v1.5.27 persona switch (65 -> 66), both modes.
+                "switch_persona_mode"
             ),
             names
         )
-        assertEquals(65, names.size)
+        assertEquals(66, names.size)
     }
 
     @Test

@@ -163,7 +163,7 @@ class V1522BehaviorTrainingTest {
                 it.jsonObject["name"]!!.jsonPrimitive.content
             }
             .toSet()
-        assertEquals(65, declared.size)
+        assertEquals(66, declared.size)
         val named = Regex("""->([a-z_]+)\(""")
             .findAll(NovaBehaviorTraining.TRAINING)
             .map { it.groupValues[1] }

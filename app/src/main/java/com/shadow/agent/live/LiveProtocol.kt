@@ -141,7 +141,15 @@ object LiveProtocol {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** Device-control function declarations sent in setup. */
+    /** Total declared tools (v1.5.27: 65 + switch_persona_mode). */
+    const val TOOL_COUNT = 66
+
+    /**
+     * Device-control function declarations sent in setup:
+     * all [TOOL_COUNT] tools, in BOTH persona modes (GF
+     * phone control is ON by default since v1.5.27). The
+     * last declaration is switch_persona_mode.
+     */
     fun toolDeclarations(): JsonArray = buildJsonArray {
         add(declaration(
             "open_app", "Open an installed app by its name.",
@@ -1218,7 +1226,50 @@ object LiveProtocol {
             ),
             required = listOf("action")
         ))
+        // ---- v1.5.27: persona switch (65 -> 66) ------------
+        // Declared in BOTH modes, always (see buildSetupJson:
+        // even with GF phone control toggled off this one
+        // declaration is still sent). Only `mode` — no
+        // confirmed argument exists for the model to
+        // self-supply. Execution switches for real in the
+        // container (persist + Live reconnect + thread swap),
+        // same path as the deterministic voice/chat intercept.
+        add(switchPersonaModeDeclaration())
     }
+
+    /** The switch_persona_mode declaration (tool #66). */
+    fun switchPersonaModeDeclaration(): JsonObject =
+        typedDeclaration(
+            com.shadow.agent.persona.PersonaLogic
+                .SWITCH_TOOL_NAME,
+            "Switch Nova's persona mode immediately: " +
+                "mode=NORMAL for normal/simple/assistant " +
+                "mode ('normal mode', 'simple mode me " +
+                "switch ho jao', 'gf band karo', 'exit " +
+                "gf'), mode=GF for GF/girlfriend mode " +
+                "('gf mode', 'girlfriend me switch', " +
+                "'jaan mode'). Use ONLY when the user " +
+                "actually asks to switch modes. The " +
+                "switch persists, reconnects this session " +
+                "with the new mode's prompt/voice/tools " +
+                "and swaps the chat thread — after " +
+                "calling it, say nothing more; the new " +
+                "mode greets the user itself.",
+            listOf(
+                Triple("mode", "STRING",
+                    "NORMAL or GF.")
+            ),
+            required = listOf("mode")
+        )
+
+    /**
+     * Declarations for a GF session with phone control
+     * toggled OFF: only switch_persona_mode, so she can
+     * still switch back to Normal on request and is never
+     * trapped in GF mode.
+     */
+    fun switchOnlyToolDeclarations(): JsonArray =
+        buildJsonArray { add(switchPersonaModeDeclaration()) }
 
     private fun typedDeclaration(
         name: String,
@@ -1294,11 +1345,14 @@ object LiveProtocol {
         // Nova Brain context block (v1.5.19): top relevant
         // long-term memories, ~200-400 tokens, empty when none.
         brainContext: String = "",
-        // Persona mode (v1.5.23): GF replaces the system
-        // instruction with the GF prompt and, unless phone
-        // control is allowed in GF mode, sends NO tool
-        // declarations at all (65 tools gated at setup,
-        // and again at execution in the container).
+        // Persona mode: GF replaces the system instruction
+        // with the GF prompt. Tools (v1.5.27): GF phone
+        // control is ON by default, so GF setup declares
+        // the full 66 tools like Normal; only an explicit
+        // Settings toggle-off gates the phone tools, and
+        // even then switch_persona_mode is still declared
+        // (never trapped in GF). Execution is gated again
+        // in the container.
         personaMode: com.shadow.agent.persona.NovaPersonaMode =
             com.shadow.agent.persona.NovaPersonaMode.NORMAL,
         gfPrompt: String = "",
@@ -1355,15 +1409,20 @@ object LiveProtocol {
                 }
                 putJsonObject("inputAudioTranscription") {}
                 putJsonObject("outputAudioTranscription") {}
-                if (toolsEnabled) {
-                    putJsonArray("tools") {
-                        add(buildJsonObject {
-                            put(
-                                "functionDeclarations",
+                // Always declare at least
+                // switch_persona_mode (v1.5.27), in both
+                // modes; full 66 when tools are enabled.
+                putJsonArray("tools") {
+                    add(buildJsonObject {
+                        put(
+                            "functionDeclarations",
+                            if (toolsEnabled) {
                                 toolDeclarations()
-                            )
-                        })
-                    }
+                            } else {
+                                switchOnlyToolDeclarations()
+                            }
+                        )
+                    })
                 }
             }
         }.toString()
@@ -1725,6 +1784,13 @@ object LiveProtocol {
         "select_text" -> PlannedAction(
             AgentActionType.WAIT, text = "select text control"
         )
+        // v1.5.27 persona switch: local-only, WAIT tier.
+        // No confirmed argument exists on this tool, so no
+        // model-supplied confirmation can ride along.
+        com.shadow.agent.persona.PersonaLogic
+            .SWITCH_TOOL_NAME -> PlannedAction(
+            AgentActionType.WAIT, text = "switch persona mode"
+        )
         else -> null
     }
 
@@ -1803,7 +1869,10 @@ object LiveProtocol {
         // need the service and are deliberately NOT optional.
         "device_settings", "alarm_control", "contacts_comms",
         "notification_control", "social_control",
-        "browser_control", "everyday_control"
+        "browser_control", "everyday_control",
+        // v1.5.27: persona switch is local (persist +
+        // reconnect + thread swap), no accessibility.
+        com.shadow.agent.persona.PersonaLogic.SWITCH_TOOL_NAME
     )
 
     /** Parses one server text frame into zero or more events. */

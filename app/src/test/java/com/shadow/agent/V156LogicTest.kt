@@ -294,11 +294,11 @@ class V156LogicTest {
     // ---- Tools ----------------------------------------------------
 
     @Test
-    fun `65 tools including flashcard quiz ocr focus no camera tool`() {
+    fun `66 tools including flashcard quiz ocr focus no camera tool`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(65, names.size)
+        assertEquals(66, names.size)
         assertEquals(names.size, names.toSet().size)
         assertTrue("save_study_flashcard" in names)
         assertTrue("start_revision_quiz" in names)

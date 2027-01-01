@@ -548,7 +548,26 @@ object BrainLogic {
                 "recite them unprompted:\n"
         }
         val builder = StringBuilder(header)
-        for (memory in rank(safeMemories, query, nowMs, limit = 40)) {
+        // GF consistency (v1.5.27): saved likes/dislikes
+        // (PREFERENCE) and GF_ONLY memories go FIRST in GF
+        // mode so the char cap can never crowd them out of
+        // the block injected every turn / Live setup; the
+        // rest follows in normal ranked order, de-duped.
+        // Scope filtering above already ran, so nothing
+        // NORMAL_ONLY can reach here in GF mode.
+        val ranked = rank(
+            safeMemories, query, nowMs, limit = 40
+        )
+        val ordered = if (mode.isGf) {
+            val priority = safeMemories.filter {
+                it.category == BrainCategories.PREFERENCE ||
+                    it.personaScope == PersonaScope.GF_ONLY
+            }.sortedByDescending { it.updatedAt }
+            (priority + ranked).distinctBy { it.id to it.text }
+        } else {
+            ranked
+        }
+        for (memory in ordered) {
             val line = "- [${memory.category}] ${memory.text}\n"
             if (builder.length + line.length > maxChars) {
                 if (builder.length > header.length) break

@@ -26,6 +26,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Process entry point for Shadow v1.1.0 (Gemini Live).
@@ -208,6 +210,24 @@ class AppContainer(application: ShadowApplication) {
         get() = _personaSettings.value.mode
 
     /**
+     * Active persona mode as its own StateFlow (v1.5.27):
+     * Home UI, chat thread and the GF badge observe this;
+     * it flips the moment a switch persists, before the
+     * Live reconnect finishes.
+     */
+    private val _personaModeFlow =
+        kotlinx.coroutines.flow.MutableStateFlow(
+            com.shadow.agent.persona.NovaPersonaMode.NORMAL
+        )
+    val personaModeFlow:
+        kotlinx.coroutines.flow.StateFlow<
+            com.shadow.agent.persona.NovaPersonaMode> =
+        _personaModeFlow
+
+    /** Serializes persona switches (v1.5.27). */
+    private val personaSwitchMutex = Mutex()
+
+    /**
      * Offline TTS fallback (v1.5.10): speaks LocalCommandRouter
      * confirmations and the Audio Flashcard Quiz with zero
      * quota. Declared before init so the prefs collector below
@@ -299,6 +319,14 @@ class AppContainer(application: ShadowApplication) {
         com.shadow.agent.study.StudySessionTranscriptBuffer()
 
     init {
+        // One-time GF phone-control migration (v1.5.27):
+        // saved OFF -> ON + flag, so GF has full tools by
+        // default; Settings toggle-off afterwards sticks.
+        applicationScope.launch {
+            runCatching {
+                preferencesStore.migrateGfPhoneControlDefault()
+            }
+        }
         applicationScope.launch {
             preferencesStore.preferences.collect { prefs ->
                 safetyStrictMode = prefs.safetyStrictMode
@@ -327,6 +355,7 @@ class AppContainer(application: ShadowApplication) {
                 // voice / tool gate into Live; reconnects
                 // only when something actually changed.
                 _personaSettings.value = prefs.persona
+                _personaModeFlow.value = prefs.persona.mode
                 syncPersonaToLive(prefs.persona, prefs)
             }
         }
@@ -561,7 +590,10 @@ class AppContainer(application: ShadowApplication) {
                 pomodoroCommand(action, focus, brk)
             },
             thermalPolicy = { thermalGuard.policy },
-            onNovaSleep = { novaSleep() }
+            onNovaSleep = { novaSleep() },
+            onSwitchPersonaMode = { target ->
+                switchPersonaMode(target)
+            }
         )
     }
 
@@ -924,10 +956,52 @@ class AppContainer(application: ShadowApplication) {
             scope = applicationScope,
             audioEngine = audioEngine,
             toolExecutor = { call ->
-                // GF tool gate (v1.5.23): defence in depth —
-                // setup already omits declarations when phone
-                // control is OFF in GF mode; execution is
-                // refused here too, honestly, never faked.
+                // switch_persona_mode (v1.5.27, tool #66):
+                // executed HERE, same path as the voice/chat
+                // deterministic intercept — persist +
+                // StateFlow + Live teardown/reconnect +
+                // thread swap via switchPersonaMode. Allowed
+                // in BOTH modes even with GF phone control
+                // off. No confirmed argument exists on this
+                // tool and none is read, so the model cannot
+                // confirm anything through it.
+                if (call.name == com.shadow.agent.persona
+                        .PersonaLogic.SWITCH_TOOL_NAME
+                ) {
+                    val target = com.shadow.agent.persona
+                        .PersonaLogic.switchToolTarget(call.args)
+                    if (target == null) {
+                        com.shadow.agent.live.ToolOutcome(
+                            com.shadow.agent.live
+                                .ToolDecision.EXECUTE,
+                            "switch_persona_mode needs " +
+                                "mode=NORMAL or mode=GF; " +
+                                "nothing was switched."
+                        )
+                    } else {
+                        val switched = switchPersonaMode(target)
+                        com.shadow.agent.live.ToolOutcome(
+                            com.shadow.agent.live
+                                .ToolDecision.EXECUTE,
+                            if (switched) {
+                                "Persona mode switched to " +
+                                    target.name + ". Session " +
+                                    "reconnected with the new " +
+                                    "mode; say nothing more."
+                            } else {
+                                "Already in " + target.name +
+                                    " mode; nothing changed."
+                            }
+                        )
+                    }
+                } else {
+                // GF tool gate: defence in depth — setup
+                // declares only switch_persona_mode when
+                // phone control is toggled OFF in GF mode
+                // (ON by default since v1.5.27, full 66
+                // tools); execution is refused here too,
+                // honestly, never faked, never with a
+                // 'khud open kar lo' when enabled.
                 val persona = _personaSettings.value
                 if (!com.shadow.agent.persona.PersonaLogic
                         .toolAllowed(
@@ -943,6 +1017,7 @@ class AppContainer(application: ShadowApplication) {
                     )
                 } else {
                     toolExecutor.execute(call)
+                }
                 }
             },
             onEmergencyStop = {
@@ -975,6 +1050,12 @@ class AppContainer(application: ShadowApplication) {
                     "", personaMode
                 )
                 Unit
+            },
+            // Mic VAD gate hard-mute (v1.5.27): offline
+            // TTS speech must not echo into Live either.
+            externalPlaybackActive = {
+                offlineTtsDelegate.isInitialized() &&
+                    offlineTts.isSpeaking.value
             }
         )
     }
@@ -1014,8 +1095,10 @@ class AppContainer(application: ShadowApplication) {
     fun handleUserText(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        // Persona switch (v1.5.23): exact phrases both
-        // ways, handled locally before router/Live.
+        // Persona switch (v1.5.27): deterministic intercept
+        // BEFORE router/Live/LLM, both ways ("normal mode",
+        // "gf band karo", "gf mode", ...). Chat tab text
+        // intercepts the same way in ChatScreen.send().
         val switchTo = com.shadow.agent.persona.PersonaLogic
             .detectSwitch(trimmed)
         if (switchTo != null && switchTo != personaMode) {
@@ -1129,18 +1212,50 @@ class AppContainer(application: ShadowApplication) {
     }
 
     /**
-     * Switches persona mode (v1.5.23) from voice/text/
-     * Settings: persists, reconnects Live with the new
-     * prompt/voice/tools (client handles it when live),
-     * swaps chat/voice threads, and confirms + greets in
-     * the new persona. No-op when already in [target].
+     * Clean switch API for UI (v1.5.27) — e.g. the
+     * tappable GF badge on Home: fire-and-forget, safe to
+     * call from a click handler. Same path as voice/chat/
+     * tool switching: persist + StateFlow + Live
+     * teardown/reconnect + thread swap + greeting.
+     * Returns false only when already in [target].
+     */
+    fun requestPersonaModeSwitch(
+        target: com.shadow.agent.persona.NovaPersonaMode
+    ): Boolean {
+        if (personaMode == target) return false
+        applicationScope.launch { switchPersonaMode(target) }
+        return true
+    }
+
+    /**
+     * Switches persona mode from voice/text/Settings/tool/
+     * UI badge: persists NovaPersonaMode in DataStore,
+     * updates the StateFlows, tears down + reconnects Live
+     * with the new prompt/voice/tools (client handles it
+     * when live), swaps chat/voice threads immediately,
+     * and confirms + greets in the new persona. Serialized
+     * so the transcript intercept and a switch_persona_mode
+     * tool call for the same utterance cannot double-fire.
+     * No-op (false) when already in [target].
      */
     suspend fun switchPersonaMode(
         target: com.shadow.agent.persona.NovaPersonaMode,
         sourceText: String? = null
-    ): Boolean {
+    ): Boolean = personaSwitchMutex.withLock {
         val prefs = preferencesStore.preferences.first()
-        if (prefs.persona.mode == target) return false
+        val plan = com.shadow.agent.persona.PersonaLogic
+            .planSwitch(
+                current = prefs.persona.mode,
+                target = target,
+                liveActive = geminiLiveClient
+                    .connectionState.value ==
+                    com.shadow.agent.live
+                        .ConnectionState.CONNECTED ||
+                    geminiLiveClient.connectionState.value ==
+                    com.shadow.agent.live
+                        .ConnectionState.CONNECTING
+            )
+        if (!plan.modeChanged) return@withLock false
         if (target.isGf) {
             // Mood continuity from recent GF voice logs.
             gfMoodNote = runCatching {
@@ -1168,6 +1283,7 @@ class AppContainer(application: ShadowApplication) {
         }
         preferencesStore.setPersonaMode(target)
         _personaSettings.value = updated
+        _personaModeFlow.value = target
         runCatching {
             novaBrainRepository.refreshContext("", target)
         }
@@ -1175,14 +1291,10 @@ class AppContainer(application: ShadowApplication) {
         geminiLiveClient.appendLocalExchange(
             sourceText ?: "Mode switch", greeting
         )
-        if (geminiLiveClient.connectionState.value !=
-            com.shadow.agent.live.ConnectionState.CONNECTED &&
-            geminiLiveClient.connectionState.value !=
-            com.shadow.agent.live.ConnectionState.CONNECTING
-        ) {
+        if (!plan.reconnectLive) {
             offlineTts.speak(greeting, flush = true)
         }
-        return true
+        true
     }
 
     /**
@@ -1213,6 +1325,7 @@ class AppContainer(application: ShadowApplication) {
             val prefs = preferencesStore.preferences.first()
             val key = apiKeyStore.apiKey().orEmpty()
             _personaSettings.value = prefs.persona
+            _personaModeFlow.value = prefs.persona.mode
             syncPersonaToLive(prefs.persona, prefs)
             // Warm the Brain cache so setup carries memories
             // scoped to the active persona.
@@ -1247,8 +1360,11 @@ class AppContainer(application: ShadowApplication) {
                     it.role ==
                         com.shadow.agent.live.ChatRole.USER
                 } ?: return@collect
-                // Persona switch by voice (v1.5.23): exact
-                // phrases, both ways, from the transcript.
+                // Persona switch by voice (v1.5.27):
+                // deterministic intercept on the Live input
+                // transcription, alongside the LLM (user
+                // transcript finalizes at reply/tool/turn
+                // end in GeminiLiveClient), both ways.
                 val switchTo = com.shadow.agent.persona
                     .PersonaLogic.detectSwitch(lastUser.text)
                 if (switchTo != null &&

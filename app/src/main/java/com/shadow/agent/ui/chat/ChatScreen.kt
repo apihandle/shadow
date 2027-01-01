@@ -366,7 +366,9 @@ internal fun ChatScreen(
     fun send() {
         val text = input.trim()
         if (sending || (text.isEmpty() && attachments.isEmpty())) return
-        // Persona switch by text (v1.5.23), both ways.
+        // Persona switch by text (v1.5.27): deterministic
+        // intercept BEFORE the chat LLM, both ways; the
+        // thread swap follows personaModeFlow/settings.
         val switchTo = com.shadow.agent.persona.PersonaLogic
             .detectSwitch(text)
         if (switchTo != null && switchTo != personaMode &&

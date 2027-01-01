@@ -105,9 +105,12 @@ enum class GfLanguage(val label: String) {
 }
 
 /**
- * Persisted persona settings snapshot. Defaults are the
- * spec defaults: GF auto-remember ON, phone control in GF
- * mode OFF, biometric protect GF chat OFF.
+ * Persisted persona settings snapshot. Defaults (v1.5.27):
+ * GF auto-remember ON, phone control in GF mode ON (full
+ * 66 tools in GF too; existing saved OFF auto-migrates to
+ * ON once — see [PersonaLogic.migratePhoneControlInGf] —
+ * after which the Settings toggle can turn it off again),
+ * biometric protect GF chat OFF.
  */
 data class PersonaSettings(
     val mode: NovaPersonaMode = NovaPersonaMode.NORMAL,
@@ -118,8 +121,14 @@ data class PersonaSettings(
     val vibe: GfVibe = GfVibe.DEFAULT,
     val language: GfLanguage = GfLanguage.DEFAULT,
     val autoRemember: Boolean = true,
-    /** Allow the 65 phone-control tools inside GF mode. */
-    val phoneControlInGf: Boolean = false,
+    /**
+     * Allow phone control inside GF mode (v1.5.27 default
+     * ON): GF exposes the full 66 tools, exactly like
+     * Normal, spoken in her GF tone. The Settings toggle
+     * can still turn it off; switch_persona_mode stays
+     * available either way so GF is never a trap.
+     */
+    val phoneControlInGf: Boolean = true,
     val biometricProtectGfChat: Boolean = false
 ) {
     /** Name the GF persona calls herself (never blank). */
@@ -145,23 +154,44 @@ data class PersonaSettings(
 
 object PersonaLogic {
 
-    /** Exact phrases that switch GF -> Normal. */
+    /**
+     * The explicit persona-switch tool (v1.5.27, tool #66),
+     * declared in BOTH modes — even when GF phone control
+     * is toggled off, this one tool is always declared and
+     * always allowed, so the user is never trapped in GF.
+     * It takes only `mode` (NORMAL|GF): there is NO
+     * confirmed argument for the model to self-supply, so
+     * no model-confirmation bypass exists on this path.
+     */
+    const val SWITCH_TOOL_NAME = "switch_persona_mode"
+
+    /** Exact phrases that switch GF -> Normal (v1.5.27). */
     val TO_NORMAL_PHRASES: List<String> = listOf(
+        "normal mode",
+        "simple mode",
+        "assistant mode",
+        "normal me switch",
+        "simple me switch",
+        "gf mode band",
+        "gf band karo",
+        "exit gf",
+        // Pre-v1.5.27 phrases, kept working.
         "simple mode me switch ho jao",
         "normal mode me aa jao",
         "normal mode on karo",
-        "simple mode",
-        "assistant mode",
         "switch to normal mode",
         "exit gf mode"
     )
 
-    /** Exact phrases that switch Normal -> GF. */
+    /** Exact phrases that switch Normal -> GF (v1.5.27). */
     val TO_GF_PHRASES: List<String> = listOf(
-        "gf mode me switch ho jao",
-        "girlfriend mode on karo",
         "gf mode",
         "girlfriend mode",
+        "gf me switch",
+        "girlfriend me switch",
+        // Pre-v1.5.27 phrases, kept working.
+        "gf mode me switch ho jao",
+        "girlfriend mode on karo",
         "switch to gf mode",
         "jaan mode"
     )
@@ -176,21 +206,72 @@ object PersonaLogic {
         .replace(Regex("\\s+"), " ")
         .trim()
 
+    // Command-shape patterns (v1.5.27): the whole utterance
+    // must BE a switch command — a mode name plus only
+    // switch/verb filler. A sentence merely mentioning a
+    // mode ("gf mode kya hota hai", "normal mode me kal
+    // kya hua tha", "simple mode wala phone chahiye") has
+    // non-filler words and never matches, so conversation,
+    // stories and quotes cannot flip the persona. This
+    // covers transcript variants the exact list cannot:
+    // "normal mode mein switch karo", "switch karo normal
+    // mode me", "gf mode band kar do", "mujhe gf mode me
+    // jana hai", ...
+    private const val VERB_FILLER =
+        "(?: me| switch| ho| jao| karo| kar| do| on| aa| aao| chalo)*"
+    private val TO_NORMAL_PATTERNS: List<Regex> = listOf(
+        Regex("^(?:normal|simple|assistant) mode$VERB_FILLER$"),
+        Regex("^(?:normal|simple) me switch$VERB_FILLER$"),
+        Regex("^switch(?: karo| kar do)? to " +
+            "(?:normal|simple|assistant) mode(?: me)?$"),
+        Regex("^switch karo (?:normal|simple|assistant) " +
+            "mode(?: me)?$"),
+        Regex("^gf(?: mode)? band(?: karo| kar do| kar)?$"),
+        Regex("^exit gf(?: mode)?$"),
+        Regex("^(?:mujhe )?(?:normal|simple|assistant) mode " +
+            "me (?:jana|aana)(?: hai)?$"),
+        Regex("^(?:नॉर्मल|सिंपल|असिस्टेंट) मोड$")
+    )
+    private val TO_GF_PATTERNS: List<Regex> = listOf(
+        Regex("^(?:gf|girlfriend|jaan) mode$VERB_FILLER$"),
+        Regex("^(?:gf|girlfriend) me switch$VERB_FILLER$"),
+        Regex("^switch(?: karo| kar do)? to " +
+            "(?:gf|girlfriend) mode(?: me)?$"),
+        Regex("^switch karo (?:gf|girlfriend) mode(?: me)?$"),
+        Regex("^(?:mujhe )?(?:gf|girlfriend|jaan) mode " +
+            "me (?:jana|aana)(?: hai)?$"),
+        Regex("^(?:जीएफ|गर्लफ्रेंड) मोड$")
+    )
+
     /**
-     * The mode [raw] asks to switch TO, or null. Conservative
-     * like the sleep command: the whole utterance (optional
-     * leading "hey"/"nova", optional trailing "please") must
-     * BE a switch phrase — a sentence merely mentioning
-     * "gf mode" is conversation, never a switch, so a story
-     * or quote cannot flip the persona.
+     * The mode [raw] asks to switch TO, or null. Deterministic
+     * intercept (v1.5.27) run BEFORE/ALONGSIDE the LLM on
+     * BOTH Live voice input transcription and Chat text
+     * input. Conservative: optional leading "hey"/"nova"/
+     * "ab"/"please" and trailing "please"/"pls" are stripped,
+     * transcript spellings folded (mein->me, hojao->ho jao,
+     * kardo->kar do, "g f"->gf), then the whole utterance
+     * must be an exact phrase or a command-shape pattern.
      */
     fun detectSwitch(raw: String): NovaPersonaMode? {
         var text = normalize(raw)
+            .replace(Regex("\\bmein\\b"), "me")
+            .replace(Regex("\\bhojao\\b"), "ho jao")
+            .replace(Regex("\\bkardo\\b"), "kar do")
+            .replace(Regex("\\bg f\\b"), "gf")
         if (text.isEmpty()) return null
-        for (prefix in listOf("hey nova ", "hey ", "nova ")) {
-            if (text.startsWith(prefix)) {
-                text = text.removePrefix(prefix)
-                break
+        var stripped = true
+        while (stripped) {
+            stripped = false
+            for (prefix in listOf(
+                "hey nova ", "hey ", "nova ", "ab ",
+                "arre ", "please "
+            )) {
+                if (text.startsWith(prefix)) {
+                    text = text.removePrefix(prefix)
+                    stripped = true
+                    break
+                }
             }
         }
         for (suffix in listOf(" please", " pls")) {
@@ -198,19 +279,96 @@ object PersonaLogic {
                 text = text.removeSuffix(suffix).trim()
             }
         }
-        return when (text) {
-            in TO_GF_PHRASES -> NovaPersonaMode.GF
-            in TO_NORMAL_PHRASES -> NovaPersonaMode.NORMAL
+        return when {
+            text in TO_GF_PHRASES ||
+                TO_GF_PATTERNS.any { it.matches(text) } ->
+                NovaPersonaMode.GF
+            text in TO_NORMAL_PHRASES ||
+                TO_NORMAL_PATTERNS.any { it.matches(text) } ->
+                NovaPersonaMode.NORMAL
             else -> null
         }
     }
 
     /**
-     * Tool gating (v1.5.23): in GF mode the 65 phone-control
-     * tools are disabled by default — only mode-switch and
-     * memory, which are handled locally and are not tools.
-     * The Settings toggle "Allow phone control in GF Mode"
-     * (default OFF) re-enables them. Normal mode: always on.
+     * Target mode of a switch_persona_mode tool call, or
+     * null when the model sent an unusable mode value.
+     * Accepts mode/target/persona = NORMAL|GF (also
+     * normal/simple/assistant/girlfriend spellings). Any
+     * other argument (e.g. a model-invented confirmed=true)
+     * is ignored unread — switching needs no confirmation
+     * and the model cannot confirm anything through it.
+     */
+    fun switchToolTarget(
+        args: Map<String, String>
+    ): NovaPersonaMode? {
+        val raw = (args["mode"] ?: args["target"]
+            ?: args["persona"])?.trim()?.lowercase()
+            ?: return null
+        return when (raw) {
+            "normal", "simple", "assistant" ->
+                NovaPersonaMode.NORMAL
+            "gf", "girlfriend", "jaan" -> NovaPersonaMode.GF
+            else -> null
+        }
+    }
+
+    /**
+     * One-time GF phone-control migration (v1.5.27): until
+     * the migration flag is set, the effective value is ON
+     * whatever was saved before (old default OFF, or an old
+     * explicit OFF — the spec orders auto-migrate to true).
+     * Once migrated, the stored value rules, so turning the
+     * Settings toggle off afterwards sticks.
+     */
+    fun migratePhoneControlInGf(
+        stored: Boolean?,
+        migrationDone: Boolean
+    ): Boolean = if (migrationDone) stored ?: true else true
+
+    /** What one persona switch must do (v1.5.27). */
+    data class PersonaSwitchPlan(
+        val target: NovaPersonaMode,
+        val modeChanged: Boolean,
+        /** Persist NovaPersonaMode in DataStore + StateFlow. */
+        val persist: Boolean,
+        /** Tear down + reconnect the live Gemini WS now. */
+        val reconnectLive: Boolean,
+        /** Swap Home UI / chat + voice thread partition. */
+        val swapThread: Boolean
+    )
+
+    /**
+     * Switch plan: a real change always persists and swaps
+     * threads immediately, and reconnects the Live session
+     * with the new prompt/voice/tools when one is active
+     * (disconnected: the stored mode applies at next
+     * connect — never stay on the old session's prompt).
+     * Same-mode is a full no-op.
+     */
+    fun planSwitch(
+        current: NovaPersonaMode,
+        target: NovaPersonaMode,
+        liveActive: Boolean
+    ): PersonaSwitchPlan {
+        val changed = current != target
+        return PersonaSwitchPlan(
+            target = target,
+            modeChanged = changed,
+            persist = changed,
+            reconnectLive = changed && liveActive,
+            swapThread = changed
+        )
+    }
+
+    /**
+     * Phone-control tool gating (v1.5.27): GF mode exposes
+     * the full 66 tools by default ([PersonaSettings]
+     * default ON + one-time migration); only an explicit
+     * Settings toggle-off after migration gates the phone
+     * tools in GF. Normal mode: always on. The
+     * switch_persona_mode tool itself is never gated (see
+     * [toolAllowed]).
      */
     fun toolsEnabled(
         mode: NovaPersonaMode,
@@ -218,12 +376,18 @@ object PersonaLogic {
     ): Boolean = mode == NovaPersonaMode.NORMAL ||
         phoneControlInGf
 
-    /** True when [toolName] may run in [mode] right now. */
+    /**
+     * True when [toolName] may run in [mode] right now.
+     * switch_persona_mode is allowed in BOTH modes even
+     * with GF phone control off — it is the escape hatch,
+     * never gated, never refused.
+     */
     fun toolAllowed(
         toolName: String,
         mode: NovaPersonaMode,
         phoneControlInGf: Boolean
-    ): Boolean = toolsEnabled(mode, phoneControlInGf)
+    ): Boolean = toolName == SWITCH_TOOL_NAME ||
+        toolsEnabled(mode, phoneControlInGf)
 
     /** Honest refusal spoken/shown when a GF tool is gated. */
     fun toolBlockedMessage(settings: PersonaSettings): String =
@@ -249,20 +413,16 @@ object PersonaLogic {
     }
 
     /**
-     * Pill label shown in UI for the active mode (v1.5.26).
-     * Normal returns "" — no pill at all in Normal mode;
-     * callers (Home/Brain/Chat headers) hide the pill when
-     * the label is empty / mode is not GF. Only GF shows
-     * "GF Mode · <name>".
+     * Pill label shown in UI for the active mode (v1.5.27).
+     * Normal returns "" — no pill at all in Normal mode.
+     * GF shows the short clean "GF" only: the old
+     * "GF Mode · <name>" truncated to "GF Mod..." in the
+     * top bar. [settings] kept for call-site stability.
      */
     fun pillLabel(
         mode: NovaPersonaMode,
         settings: PersonaSettings
-    ): String = if (mode.isGf) {
-        "GF Mode · ${settings.displayGfName}"
-    } else {
-        ""
-    }
+    ): String = if (mode.isGf) "GF" else ""
 
     /**
      * Mood continuity (v1.5.23): the last emotional note of a
@@ -298,7 +458,9 @@ object PersonaLogic {
 
 
 /** What Home shows in the centre stage (v1.5.26). */
-enum class GfAvatarDisplay { ORB, PORTRAIT, FALLBACK }
+enum class GfAvatarDisplay {
+    ORB, PORTRAIT, BUNDLED_PORTRAIT, FALLBACK
+}
 
 /**
  * GF 3D character image persistence (v1.5.26): one
@@ -311,6 +473,11 @@ enum class GfAvatarDisplay { ORB, PORTRAIT, FALLBACK }
 object GfAvatarLogic {
 
     const val FILE_NAME = "gf_avatar.png"
+
+    /** Bundled default character (assets/), shown when the
+     * user has not picked a custom image; Reset returns
+     * to this, never to the gradient placeholder. */
+    const val BUNDLED_ASSET_NAME = "gf_character_default.jpg"
 
     fun avatarFile(filesDir: File): File =
         File(filesDir, FILE_NAME)
@@ -355,16 +522,97 @@ object GfAvatarLogic {
                 .uppercase()
 
     /**
-     * Centre-stage decision: Normal always the orb; GF the
-     * portrait stage, with the gradient/initial fallback
-     * inside it when no image file is saved.
+     * Centre-stage decision (v1.5.27): Normal always the
+     * orb; GF resolves custom file > bundled default asset
+     * > gradient/initial fallback (only if the bundled
+     * asset somehow fails to decode).
      */
     fun display(
         mode: NovaPersonaMode,
-        avatarFile: File
+        avatarFile: File,
+        bundledAvailable: Boolean = true
+    ): GfAvatarDisplay = resolve(
+        mode, hasAvatar(avatarFile), bundledAvailable
+    )
+
+    /** Pure avatar resolution: custom > bundled > fallback. */
+    fun resolve(
+        mode: NovaPersonaMode,
+        customExists: Boolean,
+        bundledAvailable: Boolean
     ): GfAvatarDisplay = when {
         !mode.isGf -> GfAvatarDisplay.ORB
-        hasAvatar(avatarFile) -> GfAvatarDisplay.PORTRAIT
+        customExists -> GfAvatarDisplay.PORTRAIT
+        bundledAvailable -> GfAvatarDisplay.BUNDLED_PORTRAIT
         else -> GfAvatarDisplay.FALLBACK
+    }
+}
+
+
+/**
+ * GF Home visibility + greeting rules (v1.5.27), pure and
+ * JVM-tested; HomeScreen only renders what this decides.
+ */
+object GfHomeLogic {
+
+    /** Study Mode pill is Normal-mode furniture; hidden in GF. */
+    fun showStudyPill(mode: NovaPersonaMode): Boolean =
+        !mode.isGf
+
+    /**
+     * Wake banner on Home: in GF mode the routine
+     * "Wake word pause: Live session chal raha hai" banner
+     * is hidden while a normal Live session is active —
+     * only a real wake ERROR still shows. Normal mode
+     * keeps the previous behaviour (any pill shows).
+     */
+    fun showWakeBanner(
+        mode: NovaPersonaMode,
+        hasBanner: Boolean,
+        isWakeError: Boolean,
+        liveActive: Boolean
+    ): Boolean = when {
+        !hasBanner -> false
+        isWakeError -> true
+        mode.isGf && liveActive -> false
+        else -> true
+    }
+
+    /**
+     * Warm GF greeting with his saved nickname instead of
+     * the Normal "Good afternoon, dost". No nickname saved
+     * -> her name carries it, still never "dost"-formal.
+     */
+    fun gfGreeting(
+        hourOfDay: Int,
+        nickname: String?,
+        gfName: String
+    ): String {
+        val part = when (hourOfDay) {
+            in 5..11 -> "Good morning"
+            in 12..16 -> "Good afternoon"
+            else -> "Good evening"
+        }
+        val nick = PersonaSettings.sanitizeName(nickname)
+        return if (nick != null) {
+            "$part, $nick! Main $gfName, batao aaj " +
+                "kaisa din gaya?"
+        } else {
+            "$part! Main $gfName, batao aaj kaisa " +
+                "din gaya?"
+        }
+    }
+
+    /** Home greeting for [mode]; Normal keeps [normal]. */
+    fun homeGreeting(
+        mode: NovaPersonaMode,
+        hourOfDay: Int,
+        nickname: String?,
+        gfName: String,
+        normal: String
+    ): String = if (mode.isGf) {
+        gfGreeting(hourOfDay, nickname, gfName)
+    } else {
+        normal
     }
 }

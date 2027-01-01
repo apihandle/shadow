@@ -439,11 +439,11 @@ class V1512LogicTest {
     }
 
     @Test
-    fun `65 tools including pomodoro mapped`() {
+    fun `66 tools including pomodoro mapped`() {
         val names = LiveProtocol.toolDeclarations().map {
             it.jsonObject["name"]!!.jsonPrimitive.content
         }
-        assertEquals(65, names.size)
+        assertEquals(66, names.size)
         assertTrue("pomodoro_timer" in names)
         assertTrue(
             LiveProtocol.plannedActionFor(

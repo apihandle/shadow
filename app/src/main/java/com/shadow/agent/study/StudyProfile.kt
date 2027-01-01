@@ -373,6 +373,14 @@ object StudyPrompt {
             "honestly and stop). 'nova so jao', 'chup ho " +
             "jao', 'band ho jao', 'go to sleep', 'bye nova' " +
             "-> nova_sleep, then say nothing more. " +
+            "PERSONA SWITCH (v1.5.27): 'gf mode', " +
+            "'girlfriend me switch', 'jaan mode' -> " +
+            "switch_persona_mode mode=GF; 'normal mode', " +
+            "'simple mode me switch ho jao', 'gf band " +
+            "karo', 'exit gf' -> switch_persona_mode " +
+            "mode=NORMAL. Only when he actually asks to " +
+            "switch; after calling it say nothing more, " +
+            "the new mode greets him itself. " +
             "VERIFIED RESULT CONTRACT (HARD RULES): every " +
             "action tool returns JSON with status, " +
             "activePackage, activeWindowTitle, " +
