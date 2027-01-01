@@ -559,10 +559,17 @@ object BrainLogic {
             safeMemories, query, nowMs, limit = 40
         )
         val ordered = if (mode.isGf) {
+            // Likes/dislikes first within the priority set:
+            // recency alone would let a fresh GF_ONLY
+            // observation outrank an older PREFERENCE.
             val priority = safeMemories.filter {
                 it.category == BrainCategories.PREFERENCE ||
                     it.personaScope == PersonaScope.GF_ONLY
-            }.sortedByDescending { it.updatedAt }
+            }.sortedWith(
+                compareByDescending<BrainMemory> {
+                    it.category == BrainCategories.PREFERENCE
+                }.thenByDescending { it.updatedAt }
+            )
             (priority + ranked).distinctBy { it.id to it.text }
         } else {
             ranked

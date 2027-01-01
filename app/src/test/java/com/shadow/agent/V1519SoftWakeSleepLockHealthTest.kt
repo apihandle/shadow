@@ -512,6 +512,9 @@ class V1519SoftWakeSleepLockHealthTest {
                 listOf("lock_phone", "unlock_phone", "nova_sleep")
             )
         )
+        // v1.5.27 appended switch_persona_mode as tool #66,
+        // after the v1.5.20 control tools.
+        assertEquals("switch_persona_mode", names.last())
         assertEquals(
             listOf(
                 "device_settings", "alarm_control",
@@ -519,7 +522,7 @@ class V1519SoftWakeSleepLockHealthTest {
                 "social_control", "browser_control",
                 "everyday_control", "edit_text", "select_text"
             ),
-            names.takeLast(9)
+            names.dropLast(1).takeLast(9)
         )
         val gate = SafetyGate()
         for (name in listOf("lock_phone", "unlock_phone", "nova_sleep")) {
