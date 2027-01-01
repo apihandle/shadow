@@ -43,14 +43,8 @@ import com.shadow.agent.update.AppUpdateManager
 import com.shadow.agent.update.UpdateLogic
 import com.shadow.agent.update.UpdateState
 import com.shadow.agent.update.UpdateUiState
-import com.shadow.agent.ui.theme.ShadowAmber
-import com.shadow.agent.ui.theme.ShadowBackground
-import com.shadow.agent.ui.theme.ShadowCoral
 import com.shadow.agent.ui.theme.ShadowOfflineGreen
-import com.shadow.agent.ui.theme.ShadowSurfaceRaised
-import com.shadow.agent.ui.theme.ShadowSurfaceSoft
-import com.shadow.agent.ui.theme.ShadowTextPrimary
-import com.shadow.agent.ui.theme.ShadowTextSecondary
+import com.shadow.agent.ui.theme.LocalShadowPalette
 
 /** Compact non-intrusive "Update vX available" pill for Home. */
 @Composable
@@ -59,13 +53,14 @@ fun UpdateBannerPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalShadowPalette.current
     val release = uiState.release ?: return
     if (!uiState.showBanner) return
     Row(
         modifier = modifier
             .shadow(8.dp, RoundedCornerShape(50))
             .clip(RoundedCornerShape(50))
-            .background(ShadowAmber.copy(alpha = 0.16f))
+            .background(palette.accent.copy(alpha = 0.16f))
             .clickable { onClick() }
             .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -73,12 +68,12 @@ fun UpdateBannerPill(
         Icon(
             Icons.Filled.SystemUpdate,
             contentDescription = null,
-            tint = ShadowAmber,
+            tint = palette.accent,
             modifier = Modifier.size(18.dp)
         )
         Text(
             "  Update v${release.versionName} available",
-            color = ShadowTextPrimary, fontSize = 14.sp,
+            color = palette.textPrimary, fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold
         )
         Box(
@@ -100,6 +95,7 @@ fun UpdateBottomSheet(
     uiState: UpdateUiState,
     onDismiss: () -> Unit
 ) {
+    val palette = LocalShadowPalette.current
     val release = uiState.release ?: return
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -115,7 +111,7 @@ fun UpdateBottomSheet(
             if (!release.forceUpdate) onDismiss()
         },
         sheetState = rememberModalBottomSheetState(),
-        containerColor = ShadowSurfaceSoft
+        containerColor = palette.card
     ) {
         Column(
             modifier = Modifier
@@ -126,11 +122,11 @@ fun UpdateBottomSheet(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     Icons.Filled.SystemUpdate,
-                    contentDescription = null, tint = ShadowAmber,
+                    contentDescription = null, tint = palette.accent,
                     modifier = Modifier.size(26.dp)
                 )
                 Text(
-                    "  Nova Update", color = ShadowTextPrimary,
+                    "  Nova Update", color = palette.textPrimary,
                     fontSize = 20.sp, fontWeight = FontWeight.Bold
                 )
             }
@@ -141,7 +137,7 @@ fun UpdateBottomSheet(
             ) {
                 Badge("v${manager.currentVersionName}")
                 Text(
-                    "→", color = ShadowTextSecondary, fontSize = 16.sp
+                    "→", color = palette.textSecondary, fontSize = 16.sp
                 )
                 Badge("v${release.versionName}", accent = true)
                 Badge(UpdateLogic.formatMb(release.sizeBytes))
@@ -156,26 +152,26 @@ fun UpdateBottomSheet(
                 Text(
                     "  SHA-256 verified download · " +
                         release.sha256.take(12) + "…",
-                    color = ShadowTextSecondary, fontSize = 12.sp
+                    color = palette.textSecondary, fontSize = 12.sp
                 )
             }
             if (release.changelog.isNotBlank()) {
                 Spacer(Modifier.height(14.dp))
                 Text(
                     UpdateLogic.cleanReleaseNotes(release.changelog),
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp, lineHeight = 20.sp
                 )
             }
 
             uiState.signatureWarning?.let { warning ->
                 Spacer(Modifier.height(14.dp))
-                Text(warning, color = ShadowCoral, fontSize = 14.sp)
+                Text(warning, color = palette.safetyError, fontSize = 14.sp)
             }
             uiState.error?.let { error ->
                 if (error != uiState.signatureWarning) {
                     Spacer(Modifier.height(14.dp))
-                    Text(error, color = ShadowCoral, fontSize = 14.sp)
+                    Text(error, color = palette.safetyError, fontSize = 14.sp)
                 }
             }
 
@@ -189,8 +185,8 @@ fun UpdateBottomSheet(
                         progress = { percent / 100f },
                         modifier = Modifier.fillMaxWidth().height(8.dp)
                             .clip(RoundedCornerShape(50)),
-                        color = ShadowAmber,
-                        trackColor = ShadowSurfaceRaised
+                        color = palette.accent,
+                        trackColor = palette.surfaceRaised
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
@@ -203,11 +199,11 @@ fun UpdateBottomSheet(
                                 uiState.totalBytes
                             )} · $percent%"
                         },
-                        color = ShadowTextSecondary, fontSize = 13.sp
+                        color = palette.textSecondary, fontSize = 13.sp
                     )
                     Spacer(Modifier.height(12.dp))
                     TextButton(onClick = { manager.cancelDownload() }) {
-                        Text("Cancel", color = ShadowTextSecondary)
+                        Text("Cancel", color = palette.textSecondary)
                     }
                 }
                 UpdateState.READY_TO_INSTALL -> {
@@ -218,7 +214,7 @@ fun UpdateBottomSheet(
                         Text(
                             "Install karne ke liye Nova ko " +
                                 "\"Allow installs\" permission chahiye.",
-                            color = ShadowTextSecondary, fontSize = 14.sp
+                            color = palette.textSecondary, fontSize = 14.sp
                         )
                         Spacer(Modifier.height(12.dp))
                         Button(
@@ -226,8 +222,8 @@ fun UpdateBottomSheet(
                                 manager.openInstallPermissionSettings()
                             },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = ShadowAmber,
-                                contentColor = ShadowBackground
+                                containerColor = palette.accent,
+                                contentColor = palette.onAccent
                             ),
                             shape = RoundedCornerShape(50)
                         ) {
@@ -261,7 +257,7 @@ fun UpdateBottomSheet(
                             }) {
                                 Text(
                                     "Later",
-                                    color = ShadowTextSecondary
+                                    color = palette.textSecondary
                                 )
                             }
                         }
@@ -270,7 +266,7 @@ fun UpdateBottomSheet(
                         Spacer(Modifier.height(8.dp))
                         Text(
                             "Ye update zaroori hai.",
-                            color = ShadowAmber, fontSize = 13.sp
+                            color = palette.accent, fontSize = 13.sp
                         )
                     }
                 }
@@ -282,18 +278,19 @@ fun UpdateBottomSheet(
 
 @Composable
 private fun Badge(text: String, accent: Boolean = false) {
+    val palette = LocalShadowPalette.current
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
             .background(
-                if (accent) ShadowAmber.copy(alpha = 0.18f)
-                else ShadowSurfaceRaised
+                if (accent) palette.accent.copy(alpha = 0.18f)
+                else palette.surfaceRaised
             )
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Text(
             text,
-            color = if (accent) ShadowAmber else ShadowTextPrimary,
+            color = if (accent) palette.accent else palette.textPrimary,
             fontSize = 13.sp, fontWeight = FontWeight.SemiBold
         )
     }
@@ -305,12 +302,13 @@ private fun PrimaryButton(
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    val palette = LocalShadowPalette.current
     Button(
         onClick = onClick,
         enabled = enabled,
         colors = ButtonDefaults.buttonColors(
-            containerColor = ShadowAmber,
-            contentColor = ShadowBackground
+            containerColor = palette.accent,
+            contentColor = palette.onAccent
         ),
         shape = RoundedCornerShape(50)
     ) {

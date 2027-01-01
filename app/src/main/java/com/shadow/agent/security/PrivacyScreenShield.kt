@@ -17,9 +17,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * FLAG_SECURE + overlay guard + Android 15 screen-recording
  * detection.
  *
- * FLAG_SECURE is applied ONLY while a sensitive screen (the
- * Settings screen hosting the API Key Vault, Biometric Lock
- * and .novabak Export/Import sections) is composed, and is
+ * FLAG_SECURE is applied ONLY while a sensitive screen
+ * (Phone Lock & Security PIN/Pattern entry, or the Gemini
+ * API key entry) is composed, and is
  * cleared on dispose — Study/Home stay screenshot-friendly so
  * notes and flashcards can still be captured. On API 31+
  * Window.setHideOverlayWindows(true) additionally blocks
@@ -67,8 +67,11 @@ object PrivacyShieldLogic {
      * Study/Home/chat/flashcards are deliberately absent:
      * screenshots of notes must keep working.
      */
+    // v1.5.25: only secret-entry screens. The Settings hub
+    // itself ("settings") and backup are NOT secured.
     private val SENSITIVE_ROUTES = setOf(
-        "settings", "api_key_vault", "biometric", "backup"
+        "api_key_vault", "gemini_api_voice",
+        "phone_lock_security", "biometric"
     )
 
     /** True when [route] is a sensitive (secret-holding) route. */

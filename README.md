@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.24 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.25 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -463,3 +463,17 @@ foreground or state proof.
   a corrupt DataStore file degrades to defaults (wake OFF)
   instead of crashing collectors. 65 tools and GF mode
   unchanged.
+
+## v1.5.25 — Wake model shape + Settings theme hotfix
+
+- Wake model loader accepts every standard log-mel layout:
+  2D [74, 40], 3D [1, 74, 40] and 4D NHWC [1, 74, 40, 1]
+  (the actual bundled hey_nova_int8.tflite shape, which
+  v1.5.24 rejected on device so AudioRecord never started).
+  Output [1, 1] single-score and [1, 2] pair both read the
+  positive class safely. Transposed/wrong grids still fail
+  loudly at load.
+- Settings Hub and all sub-screens follow the selected
+  Light/Dark app theme (no forced dark, no hardcoded dark
+  palette constants); FLAG_SECURE only on Phone Lock &
+  Security (PIN/Pattern) and Gemini API key entry.

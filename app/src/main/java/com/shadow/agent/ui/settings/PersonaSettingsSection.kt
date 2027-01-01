@@ -43,12 +43,8 @@ import com.shadow.agent.persona.GfLanguage
 import com.shadow.agent.persona.GfVibe
 import com.shadow.agent.persona.NovaPersonaMode
 import com.shadow.agent.ui.common.SoftCard
-import com.shadow.agent.ui.theme.ShadowAmber
-import com.shadow.agent.ui.theme.ShadowBackground
-import com.shadow.agent.ui.theme.ShadowSurfaceRaised
-import com.shadow.agent.ui.theme.ShadowTextPrimary
-import com.shadow.agent.ui.theme.ShadowTextSecondary
 import kotlinx.coroutines.launch
+import com.shadow.agent.ui.theme.LocalShadowPalette
 
 /** Warm GF accent (v1.5.23), used for GF pill/chips. */
 val GfAccent = Color(0xFFE56B8C)
@@ -62,6 +58,7 @@ val GfAccent = Color(0xFFE56B8C)
  */
 @Composable
 fun PersonaSettingsSection(container: AppContainer) {
+    val palette = LocalShadowPalette.current
     val scope = rememberCoroutineScope()
     val prefs by container.preferencesStore.preferences
         .collectAsState(initial = null)
@@ -96,7 +93,7 @@ fun PersonaSettingsSection(container: AppContainer) {
                 "Bolke bhi switch hota hai: \"gf mode me " +
                 "switch ho jao\" / \"simple mode me switch " +
                 "ho jao\".",
-            color = ShadowTextSecondary, fontSize = 13.sp,
+            color = palette.textSecondary, fontSize = 13.sp,
             lineHeight = 19.sp
         )
         Spacer(Modifier.height(14.dp))
@@ -161,7 +158,7 @@ fun PersonaSettingsSection(container: AppContainer) {
         Text(
             "GF mode ki alag Live voice. Normal mode ki " +
                 "voice isse nahi badlegi.",
-            color = ShadowTextSecondary, fontSize = 13.sp
+            color = palette.textSecondary, fontSize = 13.sp
         )
         Spacer(Modifier.height(12.dp))
         LiveProtocol.VOICE_PRESETS.forEach { voice ->
@@ -296,7 +293,7 @@ fun PersonaSettingsSection(container: AppContainer) {
             "Sirf GF chat, GF voice logs aur GF memory " +
                 "delete hoga. Normal chat/memory bilkul " +
                 "nahi chhuega.",
-            color = ShadowTextSecondary, fontSize = 13.sp,
+            color = palette.textSecondary, fontSize = 13.sp,
             lineHeight = 19.sp
         )
         Spacer(Modifier.height(12.dp))
@@ -321,7 +318,7 @@ fun PersonaSettingsSection(container: AppContainer) {
             title = {
                 Text(
                     "GF chat aur memory delete karein?",
-                    color = ShadowTextPrimary
+                    color = palette.textPrimary
                 )
             },
             text = {
@@ -329,7 +326,7 @@ fun PersonaSettingsSection(container: AppContainer) {
                     "GF chat, voice logs aur GF memory " +
                         "hamesha ke liye delete ho jayega. " +
                         "Normal mode ka data safe rahega.",
-                    color = ShadowTextSecondary
+                    color = palette.textSecondary
                 )
             },
             confirmButton = {
@@ -350,7 +347,7 @@ fun PersonaSettingsSection(container: AppContainer) {
                 ) {
                     Text(
                         "Cancel",
-                        color = ShadowTextSecondary
+                        color = palette.textSecondary
                     )
                 }
             }
@@ -363,10 +360,11 @@ private fun PersonaCard(
     title: String,
     content: @Composable () -> Unit
 ) {
+    val palette = LocalShadowPalette.current
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         Column {
             Text(
-                title, color = ShadowTextPrimary,
+                title, color = palette.textPrimary,
                 fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold
             )
@@ -380,16 +378,17 @@ private fun PersonaCard(
 private fun PersonaChoiceRow(
     label: String,
     selected: Boolean,
-    accent: Color = ShadowAmber,
+    accent: Color = palette.accent,
     onClick: () -> Unit
 ) {
+    val palette = LocalShadowPalette.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(
                 if (selected) accent.copy(alpha = 0.16f)
-                else ShadowSurfaceRaised
+                else palette.surfaceRaised
             )
             .clickable { onClick() }
             .padding(horizontal = 16.dp, vertical = 13.dp),
@@ -398,8 +397,8 @@ private fun PersonaChoiceRow(
     ) {
         Text(
             label,
-            color = if (selected) ShadowTextPrimary
-            else ShadowTextSecondary,
+            color = if (selected) palette.textPrimary
+            else palette.textSecondary,
             fontSize = 14.sp
         )
         if (selected) {
@@ -418,6 +417,7 @@ private fun PersonaToggleRow(
     checked: Boolean,
     onChange: (Boolean) -> Unit
 ) {
+    val palette = LocalShadowPalette.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -425,11 +425,11 @@ private fun PersonaToggleRow(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                title, color = ShadowTextPrimary,
+                title, color = palette.textPrimary,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                subtitle, color = ShadowTextSecondary,
+                subtitle, color = palette.textSecondary,
                 fontSize = 13.sp, lineHeight = 18.sp
             )
         }
@@ -437,7 +437,7 @@ private fun PersonaToggleRow(
             checked = checked,
             onCheckedChange = onChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = ShadowBackground,
+                checkedThumbColor = palette.onAccent,
                 checkedTrackColor = GfAccent
             )
         )
@@ -445,13 +445,16 @@ private fun PersonaToggleRow(
 }
 
 @Composable
-private fun personaFieldColors() =
-    OutlinedTextFieldDefaults.colors(
-        focusedTextColor = ShadowTextPrimary,
-        unfocusedTextColor = ShadowTextPrimary,
+private fun personaFieldColors():
+    androidx.compose.material3.TextFieldColors {
+    val palette = LocalShadowPalette.current
+    return OutlinedTextFieldDefaults.colors(
+        focusedTextColor = palette.textPrimary,
+        unfocusedTextColor = palette.textPrimary,
         focusedBorderColor = GfAccent,
-        unfocusedBorderColor = ShadowSurfaceRaised,
+        unfocusedBorderColor = palette.surfaceRaised,
         focusedLabelColor = GfAccent,
-        unfocusedLabelColor = ShadowTextSecondary,
+        unfocusedLabelColor = palette.textSecondary,
         cursorColor = GfAccent
     )
+}

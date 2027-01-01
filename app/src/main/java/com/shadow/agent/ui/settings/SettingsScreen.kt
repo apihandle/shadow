@@ -87,13 +87,7 @@ import com.shadow.agent.ui.common.openAccessibilitySettings
 import com.shadow.agent.ui.study.StudyProfileEditDialog
 import com.shadow.agent.ui.study.studyProfileSummary
 import com.shadow.agent.ui.theme.AppearanceMode
-import com.shadow.agent.ui.theme.ShadowAmber
-import com.shadow.agent.ui.theme.ShadowBackground
 import com.shadow.agent.ui.theme.ShadowOfflineGreen
-import com.shadow.agent.ui.theme.ShadowSurfaceRaised
-import com.shadow.agent.ui.theme.ShadowSurfaceSoft
-import com.shadow.agent.ui.theme.ShadowTextPrimary
-import com.shadow.agent.ui.theme.ShadowTextSecondary
 import com.shadow.agent.ui.update.UpdateBottomSheet
 import com.shadow.agent.update.UpdateLogic
 import com.shadow.agent.update.UpdateState
@@ -101,6 +95,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
+import com.shadow.agent.ui.theme.LocalShadowPalette
 
 /**
  * Settings: API key, Live model, voice preset, live permissions check,
@@ -115,6 +110,7 @@ fun SettingsScreen(
     // already on the Gemini API & Voice category.
     initialCategory: SettingsCategory? = null
 ) {
+    val palette = LocalShadowPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs by container.preferencesStore.preferences
@@ -319,13 +315,17 @@ fun SettingsScreen(
         }
     }
 
-    // Privacy shield (v1.5.10): Settings hosts the API Key
-    // Vault, Biometric Lock and .novabak Backup sections, so
-    // the whole screen is FLAG_SECURE (+ overlay guard) while
-    // composed and cleared on dispose — Study/Home screenshots
-    // keep working. While screen recording is visible the key
-    // preview below is masked.
-    com.shadow.agent.security.SecureScreenEffect(enabled = true)
+    // Privacy shield (v1.5.25): FLAG_SECURE (+ overlay
+    // guard) ONLY on the secret-entry sub-screens — Phone
+    // Lock & Security (PIN/Pattern) and Gemini API & Voice
+    // (API key). The Settings hub and every other category
+    // stay screenshot-friendly. While screen recording is
+    // visible the key preview below is masked.
+    com.shadow.agent.security.SecureScreenEffect(
+        enabled = category ==
+            SettingsCategory.LOCK_SECURITY ||
+            category == SettingsCategory.GEMINI_VOICE
+    )
     val recordingVisible by com.shadow.agent.security
         .ScreenRecordingState.isRecordingVisible.collectAsState()
 
@@ -751,7 +751,7 @@ fun SettingsScreen(
                             .size(44.dp)
                             .shadow(8.dp, CircleShape)
                             .clip(CircleShape)
-                            .background(ShadowSurfaceSoft)
+                            .background(palette.card)
                             .clickable {
                                 if (category != null) {
                                     category = null
@@ -764,14 +764,14 @@ fun SettingsScreen(
                         Icon(
                             Icons.Filled.ArrowBack,
                             contentDescription = "Back",
-                            tint = ShadowTextPrimary
+                            tint = palette.textPrimary
                         )
                     }
                     Spacer(Modifier.size(14.dp))
                 }
                 Text(
                     category?.title ?: "Settings",
-                    color = ShadowTextPrimary,
+                    color = palette.textPrimary,
                     fontSize = 24.sp, fontWeight = FontWeight.Bold
                 )
             }
@@ -794,7 +794,7 @@ fun SettingsScreen(
                                     .size(46.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        ShadowAmber.copy(alpha = 0.14f)
+                                        palette.accent.copy(alpha = 0.14f)
                                     ),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -823,7 +823,7 @@ fun SettingsScreen(
                                             Icons.Filled.Sync
                                     },
                                     contentDescription = entry.title,
-                                    tint = ShadowAmber
+                                    tint = palette.accent
                                 )
                             }
                             Column(
@@ -833,13 +833,13 @@ fun SettingsScreen(
                             ) {
                                 Text(
                                     entry.title,
-                                    color = ShadowTextPrimary,
+                                    color = palette.textPrimary,
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
                                     entry.subtitle,
-                                    color = ShadowTextSecondary,
+                                    color = palette.textSecondary,
                                     fontSize = 13.sp
                                 )
                             }
@@ -847,7 +847,7 @@ fun SettingsScreen(
                                 Icons.Filled.ChevronRight,
                                 contentDescription = "Open " +
                                     entry.title,
-                                tint = ShadowTextSecondary
+                                tint = palette.textSecondary
                             )
                         }
                     }
@@ -897,7 +897,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 "Material You Dynamic Color",
-                                color = ShadowTextPrimary,
+                                color = palette.textPrimary,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
@@ -905,7 +905,7 @@ fun SettingsScreen(
                                     "Safety warnings ke laal/" +
                                     "amber rang hamesha fixed " +
                                     "rahenge.",
-                                color = ShadowTextSecondary,
+                                color = palette.textSecondary,
                                 fontSize = 13.sp
                             )
                         }
@@ -925,8 +925,8 @@ fun SettingsScreen(
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor =
-                                    ShadowBackground,
-                                checkedTrackColor = ShadowAmber
+                                    palette.onAccent,
+                                checkedTrackColor = palette.accent
                             )
                         )
                     }
@@ -935,7 +935,7 @@ fun SettingsScreen(
                         "Material You Dynamic Color Android 12+ " +
                             "par milta hai; is phone par Nova " +
                             "ka apna palette chalega.",
-                        color = ShadowTextSecondary,
+                        color = palette.textSecondary,
                         fontSize = 13.sp
                     )
                 }
@@ -955,7 +955,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 "Tactile Haptic Feedback",
-                                color = ShadowTextPrimary,
+                                color = palette.textPrimary,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
@@ -963,7 +963,7 @@ fun SettingsScreen(
                                     "flashcard grade aur " +
                                     "Emergency Stop par halka " +
                                     "sa tactile signal.",
-                                color = ShadowTextSecondary,
+                                color = palette.textSecondary,
                                 fontSize = 13.sp
                             )
                         }
@@ -988,8 +988,8 @@ fun SettingsScreen(
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor =
-                                    ShadowBackground,
-                                checkedTrackColor = ShadowAmber
+                                    palette.onAccent,
+                                checkedTrackColor = palette.accent
                             )
                         )
                     }
@@ -1001,7 +1001,7 @@ fun SettingsScreen(
             SectionCard("Nova Brain") {
                 Text(
                     brainSummary ?: "Brain load ho raha hai...",
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
@@ -1019,7 +1019,7 @@ fun SettingsScreen(
                             "Nova poochh kar banayega, ya yahan Edit " +
                             "se khud bhar do."
                     },
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
@@ -1028,8 +1028,8 @@ fun SettingsScreen(
                     Button(
                         onClick = { studyEditOpen = true },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -1044,7 +1044,7 @@ fun SettingsScreen(
                         ) {
                             Text(
                                 "Reset",
-                                color = ShadowTextSecondary
+                                color = palette.textSecondary
                             )
                         }
                     }
@@ -1063,7 +1063,7 @@ fun SettingsScreen(
                         "Abhi koi key nahi hai. Free key Google AI " +
                             "Studio se milti hai."
                     },
-                    color = ShadowTextSecondary, fontSize = 14.sp
+                    color = palette.textSecondary, fontSize = 14.sp
                 )
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
@@ -1099,8 +1099,8 @@ fun SettingsScreen(
                         },
                         enabled = !verifying && keyDraft.isNotBlank(),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -1118,14 +1118,14 @@ fun SettingsScreen(
                         }) {
                             Text(
                                 "Remove",
-                                color = ShadowTextSecondary
+                                color = palette.textSecondary
                             )
                         }
                     }
                 }
                 message?.let {
                     Spacer(Modifier.height(10.dp))
-                    Text(it, color = ShadowAmber, fontSize = 13.sp)
+                    Text(it, color = palette.accent, fontSize = 13.sp)
                 }
                 if (keySaved) {
                     Spacer(Modifier.height(10.dp))
@@ -1166,7 +1166,7 @@ fun SettingsScreen(
                             } else {
                                 "Show saved key"
                             },
-                            color = ShadowAmber
+                            color = palette.accent
                         )
                     }
                     // Masked while screen recording is visible
@@ -1177,7 +1177,7 @@ fun SettingsScreen(
                         )?.let {
                             Text(
                                 it,
-                                color = ShadowTextSecondary,
+                                color = palette.textSecondary,
                                 fontSize = 12.sp
                             )
                         }
@@ -1198,7 +1198,7 @@ fun SettingsScreen(
                             "set karo taaki Nova tumhari marzi ke " +
                             "bina phone unlock na kare."
                     },
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
@@ -1248,8 +1248,8 @@ fun SettingsScreen(
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = ShadowAmber,
-                        contentColor = ShadowBackground
+                        containerColor = palette.accent,
+                        contentColor = palette.onAccent
                     ),
                     shape = RoundedCornerShape(50)
                 ) {
@@ -1259,7 +1259,7 @@ fun SettingsScreen(
                 Text(
                     "Ya pattern banao (kam se kam 4 points, " +
                         "order me tap karo):",
-                    color = ShadowTextPrimary,
+                    color = palette.textPrimary,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp
                 )
@@ -1281,9 +1281,9 @@ fun SettingsScreen(
                                         .clip(CircleShape)
                                         .background(
                                             if (order >= 0) {
-                                                ShadowAmber
+                                                palette.accent
                                             } else {
-                                                ShadowSurfaceRaised
+                                                palette.surfaceRaised
                                             }
                                         )
                                         .clickable {
@@ -1300,7 +1300,7 @@ fun SettingsScreen(
                                         } else {
                                             ""
                                         },
-                                        color = ShadowBackground,
+                                        color = palette.onAccent,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
@@ -1332,8 +1332,8 @@ fun SettingsScreen(
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -1347,7 +1347,7 @@ fun SettingsScreen(
                     ) {
                         Text(
                             "Pattern Clear",
-                            color = ShadowTextSecondary
+                            color = palette.textSecondary
                         )
                     }
                 }
@@ -1360,7 +1360,7 @@ fun SettingsScreen(
                     }) {
                         Text(
                             "Phone Lock Hatao",
-                            color = ShadowAmber,
+                            color = palette.accent,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -1369,7 +1369,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(14.dp))
                     Text(
                         "Purana lock confirm karo:",
-                        color = ShadowTextPrimary,
+                        color = palette.textPrimary,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 14.sp
                     )
@@ -1395,9 +1395,9 @@ fun SettingsScreen(
                                                 .clip(CircleShape)
                                                 .background(
                                                     if (order >= 0) {
-                                                        ShadowAmber
+                                                        palette.accent
                                                     } else {
-                                                        ShadowSurfaceRaised
+                                                        palette.surfaceRaised
                                                     }
                                                 )
                                                 .clickable {
@@ -1417,7 +1417,7 @@ fun SettingsScreen(
                                                 } else {
                                                     ""
                                                 },
-                                                color = ShadowBackground,
+                                                color = palette.onAccent,
                                                 fontWeight =
                                                     FontWeight.Bold
                                             )
@@ -1487,8 +1487,8 @@ fun SettingsScreen(
                                 )
                             },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = ShadowAmber,
-                                contentColor = ShadowBackground
+                                containerColor = palette.accent,
+                                contentColor = palette.onAccent
                             ),
                             shape = RoundedCornerShape(50)
                         ) {
@@ -1504,7 +1504,7 @@ fun SettingsScreen(
                         }) {
                             Text(
                                 "Cancel",
-                                color = ShadowTextSecondary
+                                color = palette.textSecondary
                             )
                         }
                     }
@@ -1513,7 +1513,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(10.dp))
                     Text(
                         message,
-                        color = ShadowAmber,
+                        color = palette.accent,
                         fontSize = 13.sp
                     )
                 }
@@ -1531,7 +1531,7 @@ fun SettingsScreen(
                         Text(
                             "Biometric Lock for API Keys & " +
                                 "Tier-2 Actions",
-                            color = ShadowTextPrimary,
+                            color = palette.textPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
@@ -1540,7 +1540,7 @@ fun SettingsScreen(
                                 "fingerprint/face ya PIN se confirm " +
                                 "honge. API key hardware Keystore " +
                                 "vault me encrypted hai.",
-                            color = ShadowTextSecondary,
+                            color = palette.textSecondary,
                             fontSize = 13.sp
                         )
                     }
@@ -1597,14 +1597,14 @@ fun SettingsScreen(
                             }
                         },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = ShadowBackground,
-                            checkedTrackColor = ShadowAmber
+                            checkedThumbColor = palette.onAccent,
+                            checkedTrackColor = palette.accent
                         )
                     )
                 }
                 biometricMessage?.let {
                     Spacer(Modifier.height(10.dp))
-                    Text(it, color = ShadowAmber, fontSize = 13.sp)
+                    Text(it, color = palette.accent, fontSize = 13.sp)
                 }
             }
 
@@ -1660,8 +1660,8 @@ fun SettingsScreen(
                     },
                     enabled = !testing,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = ShadowAmber,
-                        contentColor = ShadowBackground
+                        containerColor = palette.accent,
+                        contentColor = palette.onAccent
                     ),
                     shape = RoundedCornerShape(50)
                 ) {
@@ -1678,7 +1678,7 @@ fun SettingsScreen(
                         color = if (it.startsWith("Connected")) {
                             ShadowOfflineGreen
                         } else {
-                            ShadowAmber
+                            palette.accent
                         },
                         fontSize = 13.sp
                     )
@@ -1745,7 +1745,7 @@ fun SettingsScreen(
                 Text(
                     "Camera tab se Nova ko frame kitni tez " +
                         "bheje. Zyada FPS = zyada data/battery.",
-                    color = ShadowTextSecondary, fontSize = 14.sp
+                    color = palette.textSecondary, fontSize = 14.sp
                 )
                 Spacer(Modifier.height(12.dp))
                 var cameraFps by remember {
@@ -1774,7 +1774,7 @@ fun SettingsScreen(
             SectionCard("System Health") {
                 Text(
                     accessibilityHealth.statusText(),
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
@@ -1788,7 +1788,7 @@ fun SettingsScreen(
                             "off hai — OEM battery saver Nova ko " +
                                 "band kar sakta hai"
                         },
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
@@ -1808,8 +1808,8 @@ fun SettingsScreen(
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -1821,7 +1821,7 @@ fun SettingsScreen(
                     TextButton(onClick = { healthTick++ }) {
                         Text(
                             "Dobara Check",
-                            color = ShadowTextSecondary
+                            color = palette.textSecondary
                         )
                     }
                 }
@@ -1838,7 +1838,7 @@ fun SettingsScreen(
                     }) {
                         Text(
                             "Battery Whitelist On Karo",
-                            color = ShadowAmber,
+                            color = palette.accent,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -1852,7 +1852,7 @@ fun SettingsScreen(
                 // badges and the grant action for every row.
                 Text(
                     "Permission Checklist kholo ›",
-                    color = ShadowAmber,
+                    color = palette.accent,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.clickable {
                         onOpenPermissions()
@@ -1863,7 +1863,7 @@ fun SettingsScreen(
                     "Microphone, Notifications, Overlay, " +
                         "Accessibility aur optional permissions — " +
                         "sab ek jagah, live status ke saath.",
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Spacer(Modifier.height(10.dp))
                 PermissionRow("Microphone", micGranted)
@@ -1879,7 +1879,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "Earbuds ke liye Bluetooth on karo (optional)",
-                        color = ShadowAmber,
+                        color = palette.accent,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clickable {
                             btPermissionLauncher.launch(
@@ -1897,7 +1897,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     "Notification access on karo (optional)",
-                    color = ShadowAmber,
+                    color = palette.accent,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.clickable {
                         runCatching {
@@ -1915,7 +1915,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "Accessibility on karo",
-                        color = ShadowAmber,
+                        color = palette.accent,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clickable {
                             openAccessibilitySettings(context)
@@ -1931,7 +1931,7 @@ fun SettingsScreen(
             SectionCard("Voice & Launch") {
                 Text(
                     "Nova ko Default Assistant banao (optional)",
-                    color = ShadowAmber,
+                    color = palette.accent,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.clickable {
                         runCatching {
@@ -1959,7 +1959,7 @@ fun SettingsScreen(
                         "kisi bhi app ke upar Nova khulega. Quick " +
                         "Settings me 'Ask Nova' tile bhi add kar " +
                         "sakte ho.",
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Spacer(Modifier.height(14.dp))
                 Row(
@@ -1970,12 +1970,12 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             "\"Hey Nova\" wake word",
-                            color = ShadowTextPrimary,
+                            color = palette.textPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             wakeStatus.reason,
-                            color = ShadowTextSecondary,
+                            color = palette.textSecondary,
                             fontSize = 13.sp
                         )
                     }
@@ -2021,8 +2021,8 @@ fun SettingsScreen(
                             }
                         },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = ShadowBackground,
-                            checkedTrackColor = ShadowAmber
+                            checkedThumbColor = palette.onAccent,
+                            checkedTrackColor = palette.accent
                         )
                     )
                 }
@@ -2038,7 +2038,7 @@ fun SettingsScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .background(
-                                ShadowAmber.copy(alpha = 0.18f)
+                                palette.accent.copy(alpha = 0.18f)
                             )
                             .padding(
                                 horizontal = 10.dp,
@@ -2046,7 +2046,7 @@ fun SettingsScreen(
                             )
                     ) {
                         Text(
-                            pill, color = ShadowAmber,
+                            pill, color = palette.accent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -2119,14 +2119,14 @@ fun SettingsScreen(
                         "Battery whitelist off hai — phone " +
                             "Nova ko background me band kar " +
                             "sakta hai.",
-                        color = ShadowAmber, fontSize = 13.sp
+                        color = palette.accent, fontSize = 13.sp
                     )
                     TextButton(onClick = {
                         showWakeBatteryPrompt = true
                     }) {
                         Text(
                             "Battery Whitelist On Karo",
-                            color = ShadowAmber,
+                            color = palette.accent,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -2134,14 +2134,14 @@ fun SettingsScreen(
                 Spacer(Modifier.height(14.dp))
                 Text(
                     "Soft Voice Boost",
-                    color = ShadowTextPrimary,
+                    color = palette.textPrimary,
                     fontWeight = FontWeight.SemiBold, fontSize = 13.sp
                 )
                 Text(
                     "Dheemi ya door se boli gayi \"Hey Nova\" ke " +
                         "liye. Boost room ke shor se upar nahi " +
                         "jayega — fan/TV ki awaaz wake nahi karegi.",
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Spacer(Modifier.height(8.dp))
                 SoftVoiceBoost.entries.forEach { preset ->
@@ -2172,14 +2172,14 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Text(
                     "Wake word test (sirf ye screen khuli ho tab)",
-                    color = ShadowTextPrimary,
+                    color = palette.textPrimary,
                     fontWeight = FontWeight.SemiBold, fontSize = 13.sp
                 )
                 Text(
                     "Sensitivity threshold: " +
                         String.format("%.2f", effectiveWakeThreshold) +
                         " (kam = zyada sensitive; 1 strong hit (+0.20) ya 2 lagatar hit)",
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Slider(
                     value = effectiveWakeThreshold,
@@ -2204,7 +2204,7 @@ fun SettingsScreen(
                 Text(
                     "Raw RMS (mic): " +
                         String.format("%.3f", wakeTestRms),
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
                     progress = { (wakeTestRms * 4f).coerceIn(0f, 1f) },
@@ -2216,7 +2216,7 @@ fun SettingsScreen(
                         String.format(
                             "%.3f", wakeTestNormalizedEnergy
                         ),
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
                     // Full bar = AGC target RMS 0.06
@@ -2230,7 +2230,7 @@ fun SettingsScreen(
                 Text(
                     "\"Hey Nova\" score: " +
                         String.format("%.2f", wakeTestScore),
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
                     progress = { wakeTestScore.coerceIn(0f, 1f) },
@@ -2239,7 +2239,7 @@ fun SettingsScreen(
                 Text(
                     "Peak confidence: " +
                         String.format("%.2f", wakeTestPeak),
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Spacer(Modifier.height(6.dp))
                 Row(
@@ -2258,7 +2258,7 @@ fun SettingsScreen(
                                     ShadowOfflineGreen
                                         .copy(alpha = 0.18f)
                                 } else {
-                                    ShadowSurfaceSoft
+                                    palette.card
                                 }
                             )
                             .padding(
@@ -2275,7 +2275,7 @@ fun SettingsScreen(
                             color = if (wakeGateOpen) {
                                 ShadowOfflineGreen
                             } else {
-                                ShadowTextSecondary
+                                palette.textSecondary
                             },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
@@ -2286,10 +2286,10 @@ fun SettingsScreen(
                             .clip(RoundedCornerShape(50))
                             .background(
                                 if (wakeTriggered) {
-                                    ShadowAmber
+                                    palette.accent
                                         .copy(alpha = 0.20f)
                                 } else {
-                                    ShadowSurfaceSoft
+                                    palette.card
                                 }
                             )
                             .padding(
@@ -2304,9 +2304,9 @@ fun SettingsScreen(
                                 "Trigger: waiting"
                             },
                             color = if (wakeTriggered) {
-                                ShadowAmber
+                                palette.accent
                             } else {
-                                ShadowTextSecondary
+                                palette.textSecondary
                             },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
@@ -2321,11 +2321,11 @@ fun SettingsScreen(
                             " (" +
                             (wakeStatus.lastInferenceError
                                 ?: "unknown") + ")",
-                        color = ShadowAmber, fontSize = 13.sp
+                        color = palette.accent, fontSize = 13.sp
                     )
                 }
                 wakeTestMessage?.let { msg ->
-                    Text(msg, color = ShadowAmber, fontSize = 13.sp)
+                    Text(msg, color = palette.accent, fontSize = 13.sp)
                 }
                 Button(onClick = {
                     if (wakeTestRunning) {
@@ -2489,7 +2489,7 @@ fun SettingsScreen(
                 // test meter while it owns the mic.
                 Text(
                     "Wake Word & Audio diagnostics",
-                    color = ShadowTextPrimary,
+                    color = palette.textPrimary,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 13.sp
                 )
@@ -2514,7 +2514,7 @@ fun SettingsScreen(
                     } else {
                         wakeStatus.serviceState.name
                     },
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Text(
                     "Mic Capture: " + if (wakeTestRunning) {
@@ -2522,7 +2522,7 @@ fun SettingsScreen(
                     } else {
                         wakeStatus.micCaptureText
                     },
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Text(
                     "Engine: " + if (wakeTestRunning) {
@@ -2530,7 +2530,7 @@ fun SettingsScreen(
                     } else {
                         wakeStatus.engineStateText
                     },
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Text(
                     wakeStatus.heartbeatText(
@@ -2540,16 +2540,16 @@ fun SettingsScreen(
                             System.currentTimeMillis()
                         }
                     ),
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Text(
                     "Model: " + wakeStatus.modelState.name,
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Text(
                     "Live RMS: " +
                         String.format("%.3f", diagRms),
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
                     progress = {
@@ -2563,7 +2563,7 @@ fun SettingsScreen(
                         " / Threshold " + String.format(
                             "%.2f", effectiveWakeThreshold
                         ),
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 LinearProgressIndicator(
                     progress = { diagScore.coerceIn(0f, 1f) },
@@ -2578,15 +2578,15 @@ fun SettingsScreen(
                             wakeStatus.peakConfidence
                         }
                     ),
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Text(
                     "Last Error: " +
                         (wakeStatus.lastError ?: "none"),
                     color = if (wakeStatus.lastError != null) {
-                        ShadowAmber
+                        palette.accent
                     } else {
-                        ShadowTextSecondary
+                        palette.textSecondary
                     },
                     fontSize = 13.sp
                 )
@@ -2624,7 +2624,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             "Hardware Echo & Noise Cancellation",
-                            color = ShadowTextPrimary,
+                            color = palette.textPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
@@ -2642,7 +2642,7 @@ fun SettingsScreen(
                                             .AudioPreProcessorController
                                             .hardwareNoiseSuppressorAvailable()
                                 ),
-                            color = ShadowTextSecondary,
+                            color = palette.textSecondary,
                             fontSize = 13.sp
                         )
                     }
@@ -2658,8 +2658,8 @@ fun SettingsScreen(
                             }
                         },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = ShadowBackground,
-                            checkedTrackColor = ShadowAmber
+                            checkedThumbColor = palette.onAccent,
+                            checkedTrackColor = palette.accent
                         )
                     )
                 }
@@ -2676,13 +2676,13 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "Strict mode", color = ShadowTextPrimary,
+                            "Strict mode", color = palette.textPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             "Payment, OTP aur delete jaise actions " +
                                 "hamesha confirm/block.",
-                            color = ShadowTextSecondary, fontSize = 13.sp
+                            color = palette.textSecondary, fontSize = 13.sp
                         )
                     }
                     Switch(
@@ -2694,26 +2694,26 @@ fun SettingsScreen(
                             }
                         },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = ShadowBackground,
-                            checkedTrackColor = ShadowAmber
+                            checkedThumbColor = palette.onAccent,
+                            checkedTrackColor = palette.accent
                         )
                     )
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    "Recent decisions", color = ShadowTextPrimary,
+                    "Recent decisions", color = palette.textPrimary,
                     fontWeight = FontWeight.SemiBold, fontSize = 14.sp
                 )
                 Spacer(Modifier.height(6.dp))
                 if (safetyLog.isEmpty()) {
                     Text(
                         "Abhi koi tool decision nahi hua.",
-                        color = ShadowTextSecondary, fontSize = 13.sp
+                        color = palette.textSecondary, fontSize = 13.sp
                     )
                 } else {
                     safetyLog.take(15).forEach { entry ->
                         Text(
-                            entry, color = ShadowTextSecondary,
+                            entry, color = palette.textSecondary,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(bottom = 6.dp)
                         )
@@ -2733,12 +2733,12 @@ fun SettingsScreen(
                 Text(
                     "Current Version: v" +
                         container.appUpdateManager.currentVersionName,
-                    color = ShadowTextPrimary, fontSize = 14.sp
+                    color = palette.textPrimary, fontSize = 14.sp
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
                     "Release Channel: " + UpdateLogic.CHANNEL,
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
@@ -2751,7 +2751,7 @@ fun SettingsScreen(
                     } else {
                         "Never"
                     },
-                    color = ShadowTextSecondary, fontSize = 13.sp
+                    color = palette.textSecondary, fontSize = 13.sp
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
@@ -2773,7 +2773,7 @@ fun SettingsScreen(
                     },
                     color = if (updateState.state ==
                         UpdateState.UP_TO_DATE
-                    ) ShadowOfflineGreen else ShadowAmber,
+                    ) ShadowOfflineGreen else palette.accent,
                     fontSize = 13.sp
                 )
                 Spacer(Modifier.height(12.dp))
@@ -2787,8 +2787,8 @@ fun SettingsScreen(
                             updateState.state !=
                             UpdateState.DOWNLOADING,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -2807,7 +2807,7 @@ fun SettingsScreen(
                     ) {
                         TextButton(onClick = { updateSheetOpen = true }) {
                             Text(
-                                "View Update", color = ShadowAmber,
+                                "View Update", color = palette.accent,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -2834,7 +2834,7 @@ fun SettingsScreen(
                                 )
                         else -> "Abhi tak sync nahi hua."
                     },
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
@@ -2852,7 +2852,7 @@ fun SettingsScreen(
                         } else {
                             ""
                         },
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
@@ -2863,8 +2863,8 @@ fun SettingsScreen(
                     },
                     enabled = !adminSyncState.syncing,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = ShadowAmber,
-                        contentColor = ShadowBackground
+                        containerColor = palette.accent,
+                        contentColor = palette.onAccent
                     ),
                     shape = RoundedCornerShape(50)
                 ) {
@@ -2884,19 +2884,19 @@ fun SettingsScreen(
             SectionCard("About") {
                 Text(
                     "Nova by Dark Shadow",
-                    color = ShadowTextPrimary,
+                    color = palette.textPrimary,
                     fontWeight = FontWeight.SemiBold
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
                     "Version ${BuildConfig.VERSION_NAME} " +
                         "(${BuildConfig.VERSION_CODE})",
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp
                 )
                 Text(
                     "Package ${BuildConfig.APPLICATION_ID}",
-                    color = ShadowTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 14.sp
                 )
             }
@@ -2909,7 +2909,7 @@ fun SettingsScreen(
                         "aaj ke top apps aur screen time batata " +
                         "hai (get_focus_stats). Koi background " +
                         "tracking ya history save nahi hoti.",
-                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    color = palette.textSecondary, fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
                 Spacer(Modifier.height(8.dp))
@@ -2929,8 +2929,8 @@ fun SettingsScreen(
                                 .openUsageAccessSettings(context)
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -2952,7 +2952,7 @@ fun SettingsScreen(
                     ) {
                         Text(
                             "Refresh",
-                            color = ShadowTextSecondary
+                            color = palette.textSecondary
                         )
                     }
                 }
@@ -2969,7 +2969,7 @@ fun SettingsScreen(
                         "silence nahi). Study khatm hote hi " +
                         "pehle wali notification setting exact " +
                         "wapas ho jayegi.",
-                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    color = palette.textSecondary, fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
                 Spacer(Modifier.height(8.dp))
@@ -2986,7 +2986,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             "Study Mode me auto DND",
-                            color = ShadowTextPrimary,
+                            color = palette.textPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
@@ -2996,7 +2996,7 @@ fun SettingsScreen(
                                 "On karne par ek baar DND " +
                                     "access dena hoga."
                             },
-                            color = ShadowTextSecondary,
+                            color = palette.textSecondary,
                             fontSize = 13.sp
                         )
                     }
@@ -3031,8 +3031,8 @@ fun SettingsScreen(
                             }
                         },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = ShadowBackground,
-                            checkedTrackColor = ShadowAmber
+                            checkedThumbColor = palette.onAccent,
+                            checkedTrackColor = palette.accent
                         )
                     )
                 }
@@ -3053,8 +3053,8 @@ fun SettingsScreen(
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -3073,7 +3073,7 @@ fun SettingsScreen(
                     ) {
                         Text(
                             "Off / Restore",
-                            color = ShadowTextSecondary
+                            color = palette.textSecondary
                         )
                     }
                     TextButton(
@@ -3086,7 +3086,7 @@ fun SettingsScreen(
                     ) {
                         Text(
                             "Refresh",
-                            color = ShadowTextSecondary
+                            color = palette.textSecondary
                         )
                     }
                 }
@@ -3094,7 +3094,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         dndMessage!!,
-                        color = ShadowTextSecondary,
+                        color = palette.textSecondary,
                         fontSize = 13.sp
                     )
                 }
@@ -3111,14 +3111,14 @@ fun SettingsScreen(
                         "ya clipboard data kabhi backup me nahi " +
                         "jata. Koi storage permission nahi " +
                         "chahiye — file tum khud choose karte ho.",
-                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    color = palette.textSecondary, fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
                 if (backupMessage != null) {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         backupMessage!!,
-                        color = ShadowTextPrimary, fontSize = 14.sp
+                        color = palette.textPrimary, fontSize = 14.sp
                     )
                 }
                 Spacer(Modifier.height(12.dp))
@@ -3135,8 +3135,8 @@ fun SettingsScreen(
                         },
                         enabled = !backupBusy,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -3160,7 +3160,7 @@ fun SettingsScreen(
                     ) {
                         Text(
                             "Restore Backup",
-                            color = ShadowAmber,
+                            color = palette.accent,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -3176,7 +3176,7 @@ fun SettingsScreen(
                         "system language nahi badlegi. Voice se " +
                         "bhi bol sakte ho: \"pure Hindi me baat " +
                         "karo\".",
-                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    color = palette.textSecondary, fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
                 Spacer(Modifier.height(12.dp))
@@ -3204,14 +3204,14 @@ fun SettingsScreen(
                         "(last 3, secrets hatakar, 20 KB se " +
                         "kam). Koi cloud telemetry nahi. Abhi " +
                         crashCount + " crash saved hain.",
-                    color = ShadowTextSecondary, fontSize = 14.sp,
+                    color = palette.textSecondary, fontSize = 14.sp,
                     lineHeight = 20.sp
                 )
                 if (diagnosticsMessage != null) {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         diagnosticsMessage!!,
-                        color = ShadowTextPrimary, fontSize = 14.sp
+                        color = palette.textPrimary, fontSize = 14.sp
                     )
                 }
                 Spacer(Modifier.height(12.dp))
@@ -3245,8 +3245,8 @@ fun SettingsScreen(
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowAmber,
-                            contentColor = ShadowBackground
+                            containerColor = palette.accent,
+                            contentColor = palette.onAccent
                         ),
                         shape = RoundedCornerShape(50)
                     ) {
@@ -3266,7 +3266,7 @@ fun SettingsScreen(
                     ) {
                         Text(
                             "Clear Crash Logs",
-                            color = ShadowAmber,
+                            color = palette.accent,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -3320,11 +3320,11 @@ fun SettingsScreen(
     if (studyResetConfirmOpen) {
         AlertDialog(
             onDismissRequest = { studyResetConfirmOpen = false },
-            containerColor = ShadowSurfaceSoft,
+            containerColor = palette.card,
             title = {
                 Text(
                     "Study profile reset karein?",
-                    color = ShadowTextPrimary
+                    color = palette.textPrimary
                 )
             },
             text = {
@@ -3332,7 +3332,7 @@ fun SettingsScreen(
                     "Class, subjects, topic aur weak areas mit " +
                         "jayenge. Nova dobara poochh kar naya profile " +
                         "banayega.",
-                    color = ShadowTextSecondary
+                    color = palette.textSecondary
                 )
             },
             confirmButton = {
@@ -3345,14 +3345,14 @@ fun SettingsScreen(
                             .reconnectWithMode(true, null)
                     }
                 }) {
-                    Text("Reset", color = ShadowAmber)
+                    Text("Reset", color = palette.accent)
                 }
             },
             dismissButton = {
                 TextButton(
                     onClick = { studyResetConfirmOpen = false }
                 ) {
-                    Text("Cancel", color = ShadowTextSecondary)
+                    Text("Cancel", color = palette.textSecondary)
                 }
             }
         )
@@ -3364,10 +3364,11 @@ private fun SectionCard(
     title: String,
     content: @Composable () -> Unit
 ) {
+    val palette = LocalShadowPalette.current
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         Column {
             Text(
-                title, color = ShadowTextPrimary, fontSize = 17.sp,
+                title, color = palette.textPrimary, fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold
             )
             Spacer(Modifier.height(14.dp))
@@ -3382,13 +3383,14 @@ private fun ChoiceRow(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    val palette = LocalShadowPalette.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(
-                if (selected) ShadowAmber.copy(alpha = 0.16f)
-                else ShadowSurfaceRaised
+                if (selected) palette.accent.copy(alpha = 0.16f)
+                else palette.surfaceRaised
             )
             .clickable { onClick() }
             .padding(horizontal = 16.dp, vertical = 13.dp),
@@ -3397,14 +3399,14 @@ private fun ChoiceRow(
     ) {
         Text(
             label,
-            color = if (selected) ShadowTextPrimary
-            else ShadowTextSecondary,
+            color = if (selected) palette.textPrimary
+            else palette.textSecondary,
             fontSize = 14.sp
         )
         if (selected) {
             Icon(
                 Icons.Filled.Check, contentDescription = null,
-                tint = ShadowAmber, modifier = Modifier.size(18.dp)
+                tint = palette.accent, modifier = Modifier.size(18.dp)
             )
         }
     }
@@ -3412,6 +3414,7 @@ private fun ChoiceRow(
 
 @Composable
 private fun PermissionRow(label: String, granted: Boolean) {
+    val palette = LocalShadowPalette.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3419,11 +3422,11 @@ private fun PermissionRow(label: String, granted: Boolean) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(label, color = ShadowTextPrimary, fontSize = 14.sp)
+        Text(label, color = palette.textPrimary, fontSize = 14.sp)
         Text(
             if (granted) "Verified ✓" else "Off",
             color = if (granted) ShadowOfflineGreen
-            else ShadowTextSecondary,
+            else palette.textSecondary,
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium
         )
@@ -3431,12 +3434,15 @@ private fun PermissionRow(label: String, granted: Boolean) {
 }
 
 @Composable
-private fun fieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedTextColor = ShadowTextPrimary,
-    unfocusedTextColor = ShadowTextPrimary,
-    focusedBorderColor = ShadowAmber,
-    unfocusedBorderColor = ShadowSurfaceRaised,
-    focusedLabelColor = ShadowAmber,
-    unfocusedLabelColor = ShadowTextSecondary,
-    cursorColor = ShadowAmber
+private fun fieldColors(): androidx.compose.material3.TextFieldColors {
+    val palette = LocalShadowPalette.current
+    return OutlinedTextFieldDefaults.colors(
+    focusedTextColor = palette.textPrimary,
+    unfocusedTextColor = palette.textPrimary,
+    focusedBorderColor = palette.accent,
+    unfocusedBorderColor = palette.surfaceRaised,
+    focusedLabelColor = palette.accent,
+    unfocusedLabelColor = palette.textSecondary,
+    cursorColor = palette.accent
 )
+}

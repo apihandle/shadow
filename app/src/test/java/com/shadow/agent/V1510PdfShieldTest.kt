@@ -226,13 +226,21 @@ class V1510PdfShieldTest {
 
     @Test
     fun `only sensitive routes are secured`() {
-        assertTrue(PrivacyShieldLogic.shouldSecure("settings"))
+        // v1.5.25: only PIN/Pattern + API key entry screens;
+        // the Settings hub itself is not FLAG_SECURE.
+        assertFalse(PrivacyShieldLogic.shouldSecure("settings"))
+        assertFalse(PrivacyShieldLogic.shouldSecure(" Settings "))
+        assertFalse(PrivacyShieldLogic.shouldSecure("backup"))
+        assertTrue(
+            PrivacyShieldLogic.shouldSecure("phone_lock_security")
+        )
+        assertTrue(
+            PrivacyShieldLogic.shouldSecure("gemini_api_voice")
+        )
         assertTrue(
             PrivacyShieldLogic.shouldSecure("api_key_vault")
         )
         assertTrue(PrivacyShieldLogic.shouldSecure("biometric"))
-        assertTrue(PrivacyShieldLogic.shouldSecure("backup"))
-        assertTrue(PrivacyShieldLogic.shouldSecure(" Settings "))
         // Study/Home must stay screenshot-friendly.
         assertFalse(PrivacyShieldLogic.shouldSecure("study"))
         assertFalse(PrivacyShieldLogic.shouldSecure("home"))

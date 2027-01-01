@@ -1109,14 +1109,22 @@ class AttenuatedSourceDetector(
 }
 
 /**
- * Model tensor-shape validation (v1.5.24), pure. The engine
- * feeds exactly [WakeWordConstants.MEL_FRAMES] x
- * [WakeWordConstants.MEL_BINS] values and reads 2 scores;
- * a retrained/swapped model with any other shape must fail
- * loudly at load (MODEL_INVALID) instead of silently
- * scoring garbage or throwing inside every inference.
- * A leading batch dim of 1 is accepted; -1 (dynamic) is
- * accepted only for that batch dim.
+ * Model tensor-shape validation (v1.5.24, NHWC fix
+ * v1.5.25), pure. The engine feeds exactly
+ * [WakeWordConstants.MEL_FRAMES] x
+ * [WakeWordConstants.MEL_BINS] log-mel values as one flat
+ * row-major buffer, so every standard layout of that grid
+ * is accepted:
+ *  - 2D [74, 40]
+ *  - 3D [1, 74, 40] (batch; -1 dynamic batch too)
+ *  - 4D [1, 74, 40, 1] (NHWC — the ACTUAL bundled
+ *    hey_nova_int8.tflite shape; v1.5.24 rejected it by
+ *    demanding trailing dims [74, 40], so the model never
+ *    loaded on device and AudioRecord never started)
+ * Output: [1]/[1, 1] single positive-class score or
+ * [2]/[1, 2] background/hey_nova pair. Anything else
+ * (transposed mel, wrong grid, extra classes) fails
+ * loudly at load instead of scoring garbage.
  */
 object WakeModelShapeLogic {
     /** Null = valid; otherwise the exact mismatch. */
@@ -1130,54 +1138,87 @@ object WakeModelShapeLogic {
         expectedMelFrames: Int = WakeWordConstants.MEL_FRAMES,
         expectedMelBins: Int = WakeWordConstants.MEL_BINS
     ): String? {
-        val inputElements = elementCount(inputShape)
-            ?: return "model input shape " +
-                inputShape.contentToString() + " invalid"
-        // Trailing dims must be [melFrames, melBins] in
-        // order: a transposed [40, 74] model has the same
-        // element count but would score garbage.
-        if (inputShape.size >= 2 &&
-            (inputShape[inputShape.size - 2] !=
-                expectedMelFrames ||
-                inputShape[inputShape.size - 1] !=
-                expectedMelBins)
+        if (!isSupportedInputShape(
+                inputShape, expectedMelFrames, expectedMelBins
+            )
         ) {
             return "model input shape " +
                 inputShape.contentToString() +
                 " is not [$expectedMelFrames, " +
-                "$expectedMelBins] log-mel"
+                "$expectedMelBins] log-mel " +
+                "([1, $expectedMelFrames, $expectedMelBins, 1] " +
+                "NHWC also accepted)"
         }
+        val inputElements = expectedMelFrames * expectedMelBins
         if (inputElements != expectedInputElements) {
             return "model input shape " +
                 inputShape.contentToString() + " = " +
                 "$inputElements elements, expected " +
                 "$expectedInputElements (74x40 log-mel)"
         }
-        val outputElements = elementCount(outputShape)
+        val outputElements = outputElementCount(outputShape)
             ?: return "model output shape " +
                 outputShape.contentToString() + " invalid"
-        if (outputElements != expectedOutputElements) {
+        if (outputElements > expectedOutputElements) {
             return "model output shape " +
                 outputShape.contentToString() + " = " +
-                "$outputElements elements, expected " +
+                "$outputElements elements, expected at most " +
                 "$expectedOutputElements (background/hey_nova)"
         }
         return null
     }
 
-    private fun elementCount(shape: IntArray): Int? {
-        if (shape.isEmpty()) return null
-        var count = 1
-        for ((index, dim) in shape.withIndex()) {
-            when {
-                dim > 0 -> count *= dim
-                // Dynamic batch dim only.
-                dim == -1 && index == 0 -> Unit
-                else -> return null
+    /**
+     * True for [frames, bins], [batch, frames, bins] and
+     * [batch, frames, bins, 1] with batch 1 or -1 (dynamic).
+     * A transposed [40, 74] grid is rejected: same element
+     * count, garbage scores.
+     */
+    fun isSupportedInputShape(
+        shape: IntArray,
+        expectedMelFrames: Int = WakeWordConstants.MEL_FRAMES,
+        expectedMelBins: Int = WakeWordConstants.MEL_BINS
+    ): Boolean {
+        val grid = when (shape.size) {
+            2 -> shape
+            3 -> if (isBatchDim(shape[0])) {
+                shape.copyOfRange(1, 3)
+            } else {
+                return false
             }
+            4 -> if (isBatchDim(shape[0]) && shape[3] == 1) {
+                shape.copyOfRange(1, 3)
+            } else {
+                return false
+            }
+            else -> return false
         }
-        return count
+        return grid[0] == expectedMelFrames &&
+            grid[1] == expectedMelBins
     }
+
+    /**
+     * Score count for [1]/[2]/[batch, 1]/[batch, 2], or
+     * null for any other output shape.
+     */
+    fun outputElementCount(shape: IntArray): Int? {
+        val count = when (shape.size) {
+            1 -> shape[0]
+            2 -> if (isBatchDim(shape[0])) shape[1] else -1
+            else -> -1
+        }
+        return count.takeIf { it == 1 || it == 2 }
+    }
+
+    /**
+     * Index of P(hey_nova): the only score of a 1-class
+     * output, the second of a background/hey_nova pair.
+     */
+    fun positiveClassIndex(shape: IntArray): Int =
+        if (outputElementCount(shape) == 1) 0 else 1
+
+    private fun isBatchDim(dim: Int): Boolean =
+        dim == 1 || dim == -1
 }
 
 /**
@@ -2536,8 +2577,13 @@ class NovaWakeWordEngine(
             )
         }
         input.rewind()
+        // [1, 1] single-score and [1, 2] pair outputs both
+        // supported (v1.5.25); buffer sized from the real
+        // tensor shape, never assumed.
+        val outputCount = WakeModelShapeLogic
+            .outputElementCount(outputTensor.shape()) ?: 2
         val outputBytes =
-            2 * outputTensor.dataType().byteSize()
+            outputCount * outputTensor.dataType().byteSize()
         val output = inferenceOutput
             ?.takeIf { it.capacity() >= outputBytes }
             ?: ByteBuffer.allocateDirect(outputBytes)
@@ -2547,7 +2593,7 @@ class NovaWakeWordEngine(
         model.run(input, output)
         output.rewind()
         val outQuant = outputTensor.quantizationParams()
-        val scores = FloatArray(2) {
+        val scores = FloatArray(outputCount) {
             when (outputTensor.dataType()) {
                 org.tensorflow.lite.DataType.FLOAT32 ->
                     output.getFloat()
@@ -2563,10 +2609,12 @@ class NovaWakeWordEngine(
                 )
             }
         }
-        require(scores[1].isFinite()) {
+        val positive = scores[WakeModelShapeLogic
+            .positiveClassIndex(outputTensor.shape())]
+        require(positive.isFinite()) {
             "model returned NaN/infinite score"
         }
-        scores[1].coerceIn(0f, 1f)
+        positive.coerceIn(0f, 1f)
     }.onFailure {
         inferenceErrorCount++
         lastInferenceError =

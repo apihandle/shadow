@@ -481,9 +481,13 @@ private fun ShadowRoot(
     }
     val context = androidx.compose.ui.platform.LocalContext.current
 
+    // Settings follows the selected app theme (v1.5.25:
+    // it was forced DARK here, so Light Mode rendered
+    // Home/Camera/Brain/Chat light but Settings dark).
+    // Onboarding/permissions keep the dark look for now.
     val appearance = when (screen) {
-        RootScreen.ONBOARDING, RootScreen.PERMISSIONS,
-        RootScreen.SETTINGS -> AppearanceMode.DARK
+        RootScreen.ONBOARDING, RootScreen.PERMISSIONS ->
+            AppearanceMode.DARK
         else -> preferences?.appearanceMode ?: ThemeLogic.DEFAULT
     }
 

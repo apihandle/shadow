@@ -5,6 +5,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.shadow.agent.invocation.LogMelExtractor
 import com.shadow.agent.invocation.RmsGate
+import com.shadow.agent.invocation.WakeModelShapeLogic
 import com.shadow.agent.invocation.WakeWordConstants
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -106,6 +107,66 @@ class WakeWordModelInstrumentedTest {
                 interpreter, FloatArray(24000)
             )
             assertTrue(silence < 0.25f)
+        }
+    }
+
+    /**
+     * v1.5.25 hotfix: the bundled model is NHWC
+     * [1, 74, 40, 1]; the engine validator must accept its
+     * real shapes and a dummy 74x40 log-mel buffer must run
+     * cleanly returning a score in [0, 1].
+     */
+    @Test
+    fun bundledModelShapeAcceptedAndDummyRuns() {
+        val context = InstrumentationRegistry
+            .getInstrumentation().targetContext
+        val bytes = context.assets.open("hey_nova_int8.tflite")
+            .use { it.readBytes() }
+        val buffer = ByteBuffer.allocateDirect(bytes.size)
+            .order(ByteOrder.nativeOrder())
+        buffer.put(bytes); buffer.rewind()
+        Interpreter(buffer).use { interpreter ->
+            val inputShape = interpreter.getInputTensor(0).shape()
+            val outputShape = interpreter.getOutputTensor(0).shape()
+            assertTrue(
+                "input shape " + inputShape.contentToString(),
+                inputShape.contentEquals(intArrayOf(1, 74, 40, 1))
+            )
+            assertEquals(
+                null,
+                WakeModelShapeLogic.validate(inputShape, outputShape)
+            )
+            val inputTensor = interpreter.getInputTensor(0)
+            val input = ByteBuffer.allocateDirect(
+                74 * 40 * inputTensor.dataType().byteSize()
+            ).order(ByteOrder.nativeOrder())
+            val q = inputTensor.quantizationParams()
+            repeat(74 * 40) {
+                val v = (-4f / q.scale + q.zeroPoint)
+                    .roundToInt().coerceIn(-128, 127)
+                input.put(v.toByte())
+            }
+            input.rewind()
+            val outputCount = WakeModelShapeLogic
+                .outputElementCount(outputShape)!!
+            val output = ByteBuffer.allocateDirect(
+                outputCount *
+                    interpreter.getOutputTensor(0)
+                        .dataType().byteSize()
+            ).order(ByteOrder.nativeOrder())
+            interpreter.run(input, output)
+            output.rewind()
+            val outQ = interpreter.getOutputTensor(0)
+                .quantizationParams()
+            val scores = FloatArray(outputCount) {
+                (output.get().toInt() - outQ.zeroPoint) * outQ.scale
+            }
+            val positive = scores[WakeModelShapeLogic
+                .positiveClassIndex(outputShape)]
+            assertTrue(
+                "score $positive outside [0,1]",
+                positive in 0f..1f
+            )
         }
     }
 
