@@ -204,6 +204,18 @@ class WakeWordV1522Test {
         )
         assertFalse(flags.sessionActive)
         assertFalse(flags.liveSpeaking)
+        // Still inside the echo tail (v1.5.26: 1200 ms) the
+        // pause decision is ECHO_COOLDOWN, not NONE.
+        assertEquals(
+            WakePauseLogic.Reason.ECHO_COOLDOWN,
+            WakePauseLogic.reason(
+                sessionActive = flags.sessionActive,
+                speaking = flags.liveSpeaking,
+                overlayVisible = flags.overlayVisible,
+                nowMs = 100_000L,
+                speechEndedAtMs = 99_000L
+            )
+        )
         // And the pause decision is NONE once echo tail ends.
         assertEquals(
             WakePauseLogic.Reason.NONE,
@@ -212,7 +224,8 @@ class WakeWordV1522Test {
                 speaking = flags.liveSpeaking,
                 overlayVisible = flags.overlayVisible,
                 nowMs = 100_000L,
-                speechEndedAtMs = 99_000L
+                speechEndedAtMs = 100_000L -
+                    WakeWordConstants.ECHO_COOLDOWN_MS - 1L
             )
         )
     }
