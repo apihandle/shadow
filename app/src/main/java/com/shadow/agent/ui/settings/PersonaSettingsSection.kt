@@ -378,16 +378,17 @@ private fun PersonaCard(
 private fun PersonaChoiceRow(
     label: String,
     selected: Boolean,
-    accent: Color = palette.accent,
+    accent: Color? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalShadowPalette.current
+    val accentColor = accent ?: palette.accent
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(
-                if (selected) accent.copy(alpha = 0.16f)
+                if (selected) accentColor.copy(alpha = 0.16f)
                 else palette.surfaceRaised
             )
             .clickable { onClick() }
@@ -404,7 +405,7 @@ private fun PersonaChoiceRow(
         if (selected) {
             Icon(
                 Icons.Filled.Check, contentDescription = null,
-                tint = accent, modifier = Modifier.size(18.dp)
+                tint = accentColor, modifier = Modifier.size(18.dp)
             )
         }
     }
