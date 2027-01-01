@@ -94,6 +94,10 @@ object InvocationLogic {
     const val EXTRA_WAKE_NO_API_KEY =
         "com.shadow.agent.extra.WAKE_NO_API_KEY"
 
+    // screenOn/deviceLocked kept for call-site compatibility;
+    // the v1.5.26 hard guard no longer lets them override a
+    // foreground MainActivity into the external overlay.
+    @Suppress("UNUSED_PARAMETER")
     fun wakeEntryRoute(
         hasApiKey: Boolean,
         mainActivityForeground: Boolean,
@@ -101,8 +105,11 @@ object InvocationLogic {
         deviceLocked: Boolean
     ): WakeEntryRoute = when {
         !hasApiKey -> WakeEntryRoute.OPEN_MAIN_ADD_API_KEY
-        mainActivityForeground && screenOn && !deviceLocked ->
-            WakeEntryRoute.HOME_LIVE
+        // Hard guard (v1.5.26): MainActivity foreground
+        // (resumed or started/visible) always routes Home,
+        // never the external Mini Orb dark overlay —
+        // screen/lock readings do not override it.
+        mainActivityForeground -> WakeEntryRoute.HOME_LIVE
         else -> WakeEntryRoute.MINI_ORB
     }
 

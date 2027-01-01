@@ -37,12 +37,40 @@ object OverlaySheetLogic {
 }
 
 /**
+ * Pure MainActivity-foreground decision (v1.5.26).
+ *
+ * "Foreground" for the external-overlay hard guard is
+ * resumed OR started (visible), not resumed alone: Android
+ * pauses MainActivity BEFORE creating a translucent overlay
+ * activity over it, so a resumed-only flag reads false in
+ * NovaAssistActivity.onCreate exactly when the dark Mini Orb
+ * sheet is about to cover Nova herself. A started-but-paused
+ * MainActivity is still on screen (translucent sheet, system
+ * dialog, split-screen); only onStop (backgrounded, covered
+ * by an opaque activity, screen off) clears it.
+ */
+object MainForegroundLogic {
+    fun isForeground(
+        mainResumed: Boolean,
+        mainStarted: Boolean
+    ): Boolean = mainResumed || mainStarted
+
+    /** External dark overlay may show only when not blocked. */
+    fun overlayHardBlocked(
+        mainResumed: Boolean,
+        mainStarted: Boolean
+    ): Boolean = isForeground(mainResumed, mainStarted)
+}
+
+/**
  * Process-wide overlay visibility + MainActivity foreground
  * registry (v1.5.18, token leases v1.5.24).
  *
- * - [mainActivityForeground] is set by MainActivity
- *   onResume/onPause and gates the external confirmation
- *   sheet via [OverlaySheetLogic].
+ * - [mainActivityForeground] is the combined resumed-OR-
+ *   started state ([MainForegroundLogic], v1.5.26), fed by
+ *   MainActivity onResume/onPause + onStart/onStop as
+ *   balanced counters, and gates every external overlay
+ *   (confirmation sheet, Mini Orb dark sheet, wake dispatch).
  * - [visible] is true while any external overlay window
  *   (confirmation sheet, cursor, Stop pill, Mini Orb) is on
  *   screen; the wake-word service hard-pauses listening
@@ -91,6 +119,13 @@ object OverlayVisibility {
     val mainActivityForeground: StateFlow<Boolean> =
         _mainActivityForeground.asStateFlow()
 
+    // Balanced lifecycle counters (v1.5.26): a recreate or a
+    // second MainActivity instance can never clear the flag
+    // for the instance still on screen, and an unbalanced
+    // pause/stop clamps at zero instead of going negative.
+    private var mainResumedCount = 0
+    private var mainStartedCount = 0
+
     private val _visible = MutableStateFlow(false)
     val visible: StateFlow<Boolean> = _visible.asStateFlow()
 
@@ -106,9 +141,54 @@ object OverlayVisibility {
     }
     private var reapFuture: ScheduledFuture<*>? = null
 
+    /**
+     * MainActivity onResume (true) / onPause (false). Pausing
+     * alone does NOT clear foreground while MainActivity is
+     * still started/visible — that is the translucent-overlay
+     * launch ordering the hard guard exists for (v1.5.26).
+     */
+    @Synchronized
     fun setMainActivityForeground(foreground: Boolean) {
-        _mainActivityForeground.value = foreground
+        mainResumedCount = if (foreground) {
+            mainResumedCount + 1
+        } else {
+            (mainResumedCount - 1).coerceAtLeast(0)
+        }
+        publishMainForegroundLocked()
     }
+
+    /** MainActivity onStart (true) / onStop (false). */
+    @Synchronized
+    fun setMainActivityStarted(started: Boolean) {
+        mainStartedCount = if (started) {
+            mainStartedCount + 1
+        } else {
+            (mainStartedCount - 1).coerceAtLeast(0)
+        }
+        publishMainForegroundLocked()
+    }
+
+    /** Caller holds the monitor. */
+    private fun publishMainForegroundLocked() {
+        _mainActivityForeground.value =
+            MainForegroundLogic.isForeground(
+                mainResumed = mainResumedCount > 0,
+                mainStarted = mainStartedCount > 0
+            )
+    }
+
+    /**
+     * Synchronous hard-guard read for overlay launchers
+     * (wake dispatch, NovaAssistActivity): true while
+     * MainActivity is resumed OR started/visible, so the
+     * external dark overlay is never shown over Nova.
+     */
+    @Synchronized
+    fun isMainActivityForeground(): Boolean =
+        MainForegroundLogic.isForeground(
+            mainResumed = mainResumedCount > 0,
+            mainStarted = mainStartedCount > 0
+        )
 
     /**
      * Take the single-instance lock for [token]. Returns false

@@ -238,7 +238,7 @@ class WakeWordV2Test {
         assertEquals(0.30f, WakeWordConstants.MIN_THRESHOLD)
         assertEquals(0.90f, WakeWordConstants.MAX_THRESHOLD)
         assertEquals(3500L, WakeWordConstants.COOLDOWN_MS)
-        assertEquals(800L, WakeWordConstants.ECHO_COOLDOWN_MS)
+        assertEquals(1_200L, WakeWordConstants.ECHO_COOLDOWN_MS)
         assertEquals(2, WakeWordConstants.CONSECUTIVE_HITS)
         assertEquals(2, WakeWordConstants.ENERGY_GATE_FRAMES)
         val stepMs = WakeWordConstants.STEP_SAMPLES * 1000 /

@@ -32,22 +32,29 @@ class PermissionOnboardingTest {
 
     @Test
     fun `nothing granted on api 35 - required badges and order`() {
+        // v1.5.26 minimal upfront: only mic, notifications,
+        // accessibility are checklist rows at all.
         val state = PermissionLogic.evaluate(35, grants())
         assertFalse(state.requiredComplete)
         assertEquals(0, state.requiredGrantedCount)
-        assertEquals(4, state.requiredTotal)
+        assertEquals(3, state.requiredTotal)
+        assertEquals(
+            PermissionLogic.UPFRONT_KINDS,
+            state.rows.map { it.kind }
+        )
         assertEquals(PermissionKind.MICROPHONE, state.nextMissing)
         assertEquals(
             PermissionBadge.REQUIRED,
             state.row(PermissionKind.ACCESSIBILITY).badge
         )
-        assertEquals(
-            PermissionBadge.OPTIONAL,
-            state.row(PermissionKind.WRITE_SETTINGS).badge
-        )
-        assertEquals(
-            PermissionBadge.OPTIONAL,
-            state.row(PermissionKind.DND_POLICY).badge
+        assertFalse(
+            state.rows.any {
+                it.kind == PermissionKind.WRITE_SETTINGS ||
+                    it.kind == PermissionKind.DND_POLICY ||
+                    it.kind == PermissionKind.OVERLAY ||
+                    it.kind == PermissionKind.CONTACTS ||
+                    it.kind == PermissionKind.CALL_LOG
+            }
         )
     }
 
@@ -58,7 +65,8 @@ class PermissionOnboardingTest {
         state = PermissionLogic.evaluate(
             35, grants(mic = true, notif = true)
         )
-        assertEquals(PermissionKind.OVERLAY, state.nextMissing)
+        // Overlay is on-demand (v1.5.26), never nextMissing.
+        assertEquals(PermissionKind.ACCESSIBILITY, state.nextMissing)
         state = PermissionLogic.evaluate(
             35, grants(mic = true, notif = true, overlay = true)
         )
@@ -67,22 +75,21 @@ class PermissionOnboardingTest {
     }
 
     @Test
-    fun `optional rows never block completion`() {
+    fun `on-demand grants never block completion`() {
+        // Overlay/write/DND/contacts/call-log denied must not
+        // keep the upfront checklist incomplete (v1.5.26).
         val state = PermissionLogic.evaluate(
             35,
             grants(
                 mic = true, notif = true,
-                overlay = true, accessibility = true,
+                overlay = false, accessibility = true,
                 write = false, dnd = false
             )
         )
         assertTrue(state.requiredComplete)
         assertNull(state.nextMissing)
-        assertEquals(4, state.requiredGrantedCount)
-        assertEquals(
-            PermissionBadge.OPTIONAL,
-            state.row(PermissionKind.WRITE_SETTINGS).badge
-        )
+        assertEquals(3, state.requiredGrantedCount)
+        assertEquals(3, state.rows.size)
     }
 
     @Test

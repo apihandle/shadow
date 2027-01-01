@@ -1,5 +1,7 @@
 package com.shadow.agent.persona
 
+import java.io.File
+
 /**
  * Nova persona modes (v1.5.23): NORMAL assistant vs GF
  * (caring close-companion) persona.
@@ -64,7 +66,14 @@ enum class PersonaScope {
     }
 }
 
-/** GF vibe chips (Settings -> Persona & GF Mode). */
+/**
+ * Legacy GF vibe presets. v1.5.26 removed the mood/vibe
+ * preset chips from Settings and the preset directive from
+ * the prompt (natural real-time emotion adaptation instead).
+ * The enum + stored value stay only so PreferencesStore
+ * decoding of old installs keeps working; nothing reads it
+ * for UI or prompt behaviour any more.
+ */
 enum class GfVibe(val label: String) {
     SWEET_CARING("Sweet & Caring"),
     FUNNY_TEASING("Funny & Teasing"),
@@ -239,14 +248,20 @@ object PersonaLogic {
                 "Bolo, kya karna hai?"
     }
 
-    /** Pill label shown in UI for the active mode. */
+    /**
+     * Pill label shown in UI for the active mode (v1.5.26).
+     * Normal returns "" — no pill at all in Normal mode;
+     * callers (Home/Brain/Chat headers) hide the pill when
+     * the label is empty / mode is not GF. Only GF shows
+     * "GF Mode · <name>".
+     */
     fun pillLabel(
         mode: NovaPersonaMode,
         settings: PersonaSettings
     ): String = if (mode.isGf) {
         "GF Mode · ${settings.displayGfName}"
     } else {
-        "Normal Mode"
+        ""
     }
 
     /**
@@ -278,5 +293,78 @@ object PersonaLogic {
             }
         }
         return null
+    }
+}
+
+
+/** What Home shows in the centre stage (v1.5.26). */
+enum class GfAvatarDisplay { ORB, PORTRAIT, FALLBACK }
+
+/**
+ * GF 3D character image persistence (v1.5.26): one
+ * app-private file, filesDir/gf_avatar.png — never in the
+ * gallery, no duplicate copy. Settings writes it (Photo
+ * Picker -> decode -> PNG re-encode, which also strips
+ * EXIF), Home reads the same file, Reset deletes it.
+ * Pure java.io logic, JVM unit-tested.
+ */
+object GfAvatarLogic {
+
+    const val FILE_NAME = "gf_avatar.png"
+
+    fun avatarFile(filesDir: File): File =
+        File(filesDir, FILE_NAME)
+
+    /** True only for a real, non-empty saved image file. */
+    fun hasAvatar(file: File): Boolean =
+        file.isFile && file.length() > 0L
+
+    /**
+     * Save [bytes] as the GF avatar. Empty bytes never
+     * overwrite a good avatar. Writes via a temp file in
+     * the same dir so a crash mid-write cannot leave a
+     * truncated gf_avatar.png behind.
+     */
+    fun saveAvatar(filesDir: File, bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        return runCatching {
+            if (!filesDir.exists()) filesDir.mkdirs()
+            val target = avatarFile(filesDir)
+            val tmp = File(filesDir, "$FILE_NAME.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            hasAvatar(target)
+        }.getOrDefault(false)
+    }
+
+    /** Reset: delete the avatar; true when none remains. */
+    fun deleteAvatar(filesDir: File): Boolean {
+        val file = avatarFile(filesDir)
+        if (!file.exists()) return true
+        return file.delete() && !file.exists()
+    }
+
+    /** Initial shown on the gradient fallback avatar. */
+    fun fallbackInitial(gfName: String?): String =
+        PersonaSettings.sanitizeName(gfName)
+            ?.firstOrNull()?.uppercase()
+            ?: PersonaSettings.DEFAULT_GF_NAME.first()
+                .uppercase()
+
+    /**
+     * Centre-stage decision: Normal always the orb; GF the
+     * portrait stage, with the gradient/initial fallback
+     * inside it when no image file is saved.
+     */
+    fun display(
+        mode: NovaPersonaMode,
+        avatarFile: File
+    ): GfAvatarDisplay = when {
+        !mode.isGf -> GfAvatarDisplay.ORB
+        hasAvatar(avatarFile) -> GfAvatarDisplay.PORTRAIT
+        else -> GfAvatarDisplay.FALLBACK
     }
 }

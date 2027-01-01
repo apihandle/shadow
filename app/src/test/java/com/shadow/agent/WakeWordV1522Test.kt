@@ -269,7 +269,7 @@ class WakeWordV1522Test {
     }
 
     @Test
-    fun echoPause_speakingPlus800msThenRearm() {
+    fun echoPause_speakingPlus1200msThenRearm() {
         assertEquals(
             WakePauseLogic.Reason.SPEAKING,
             WakePauseLogic.reason(
@@ -279,13 +279,13 @@ class WakeWordV1522Test {
         assertEquals(
             WakePauseLogic.Reason.ECHO_COOLDOWN,
             WakePauseLogic.reason(
-                false, false, false, 10_799L, 10_000L
+                false, false, false, 11_199L, 10_000L
             )
         )
         assertEquals(
             WakePauseLogic.Reason.NONE,
             WakePauseLogic.reason(
-                false, false, false, 10_800L, 10_000L
+                false, false, false, 11_200L, 10_000L
             )
         )
     }

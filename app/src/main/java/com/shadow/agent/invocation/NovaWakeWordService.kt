@@ -348,7 +348,7 @@ object WakeBootLogic {
  * CONNECTED, via GeminiLiveClient.connectionState), Nova is
  * speaking (AudioEngine.isSpeaking for Live playback OR
  * NovaOfflineTtsEngine.isSpeaking for offline TTS — existing
- * flows, read-only here), for 800 ms after she stops (echo
+ * flows, read-only here), for 1200 ms after she stops (echo
  * cooldown, v1.5.21), or while an external overlay is visible
  * ([OverlayVisibility.visible]). Collectors resume listening
  * automatically when every pause reason clears — including
@@ -1262,7 +1262,7 @@ class NovaWakeWordService : Service() {
             return
         }
         // Hard-pause (v1.5.18): live session / Nova speaking /
-        // 800 ms echo tail / overlay visible. Engine stopped
+        // 1200 ms echo tail / overlay visible. Engine stopped
         // = mic released, so her own voice cannot re-trigger
         // wake and the mic never contends with Live. The
         // collectors above request a refresh again the moment
@@ -1601,16 +1601,20 @@ class NovaWakeWordService : Service() {
             Log.i(TAG, "queued ${bytes.size} wake PCM bytes")
         }
         // Engine already stopped itself (mic handoff to Live).
-        // Dispatch (v1.5.21): foreground Nova -> Home + Live,
-        // NO external overlay over herself; background/other
-        // app (incl. screen off/locked) -> compact Mini Orb.
+        // Dispatch (v1.5.21, hard guard v1.5.26): foreground
+        // Nova (resumed OR started/visible) -> Home + Live,
+        // NEVER the external dark overlay over herself;
+        // background/other app (incl. screen off/locked) ->
+        // compact Mini Orb. Captured once so decision and
+        // route cannot disagree across a foreground race.
         val power = getSystemService(PowerManager::class.java)
         val keyguard = getSystemService(KeyguardManager::class.java)
         val screenOn = power?.isInteractive == true
         val locked = keyguard?.isKeyguardLocked == true
+        val mainForeground =
+            OverlayVisibility.isMainActivityForeground()
         val decision = WakeDispatchLogic.decide(
-            mainActivityForeground =
-                OverlayVisibility.mainActivityForeground.value,
+            mainActivityForeground = mainForeground,
             screenOn = screenOn,
             deviceLocked = locked
         )
@@ -1620,8 +1624,7 @@ class NovaWakeWordService : Service() {
         // instead of silently opening the app.
         val route = InvocationLogic.wakeEntryRoute(
             hasApiKey = container.apiKeyStore.hasApiKey(),
-            mainActivityForeground =
-                OverlayVisibility.mainActivityForeground.value,
+            mainActivityForeground = mainForeground,
             screenOn = screenOn,
             deviceLocked = locked
         )
@@ -1661,7 +1664,7 @@ class NovaWakeWordService : Service() {
             // BAL-blocked silently: same FSI fallback as
             // the orb route, carrying the explanation.
             if (!OverlayVisibility
-                    .mainActivityForeground.value
+                    .isMainActivityForeground()
             ) {
                 postWakeFullScreenNotification(
                     screenOn = screenOn, locked = locked,
@@ -1707,6 +1710,22 @@ class NovaWakeWordService : Service() {
                     application as ShadowApplication
                 )
             }
+            // Last-moment hard guard (v1.5.26): Nova may
+            // have come foreground since the dispatch
+            // decision; the dark overlay must not launch
+            // over her. Session + pending mic above already
+            // cover the Home route; just route Home and
+            // skip the orb + FSI entirely.
+            if (OverlayVisibility
+                    .isMainActivityForeground()
+            ) {
+                WakeDispatch.requestHomeLive()
+                Log.i(
+                    TAG,
+                    "wake overlay suppressed: " +
+                        "MainActivity foreground"
+                )
+            } else {
             val orbIntent = Intent(
                 this, NovaAssistActivity::class.java
             ).addFlags(
@@ -1753,6 +1772,7 @@ class NovaWakeWordService : Service() {
                 "wake bg directThrew=$directLaunchThrew " +
                     "fsiPosted=$fsiPosted"
             )
+            }
         }
         // Handoff flags are set now: re-evaluate the bounded
         // partial wake lock for the screen-off session start.

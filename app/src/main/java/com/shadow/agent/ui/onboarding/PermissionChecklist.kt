@@ -2,7 +2,6 @@ package com.shadow.agent.ui.onboarding
 
 import android.Manifest
 import android.app.Activity
-import android.app.NotificationManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -33,12 +32,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.DoNotDisturbOn
-import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.SettingsAccessibility
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -87,13 +83,17 @@ import kotlinx.coroutines.launch
 /**
  * Mandatory first-launch permission checklist (after the existing
  * onboarding/API-key flow), also reachable from Home's Control card
- * and Settings. Badges are live: every return to the foreground
- * (ON_RESUME) re-reads the real grant state, so coming back from a
- * system Settings screen updates the row at once.
+ * and Settings. Minimal upfront (v1.5.26): ONLY Microphone,
+ * Notifications and Accessibility are asked here. Camera,
+ * Contacts, Call log, Call/Answer phone, Notification access,
+ * Write settings, Overlay and DND are strictly on-demand at
+ * feature use and never appear on this screen. Badges are live:
+ * every return to the foreground (ON_RESUME) re-reads the real
+ * grant state, so coming back from a system Settings screen
+ * updates the row at once.
  *
- * Zero-Harm: required rows are labelled honestly, optional rows
- * never block, and "Continue anyway" is always available — Nova
- * never traps the user on this screen.
+ * Zero-Harm: "Continue anyway" is always available — Nova never
+ * traps the user on this screen.
  *
  * @param onContinue explicit continue (also the acknowledgement
  *   that stops the first-open gate from showing again).
@@ -171,57 +171,6 @@ fun PermissionChecklistScreen(
         refresh()
     }
 
-    // v1.5.20 optional contacts/calls rows share one launcher.
-    var optionalRequested by remember {
-        mutableStateOf<Set<PermissionKind>>(emptySet())
-    }
-    var pendingOptional by remember {
-        mutableStateOf<PermissionKind?>(null)
-    }
-    val optionalLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) {
-        pendingOptional?.let {
-            optionalRequested = optionalRequested + it
-        }
-        pendingOptional = null
-        refresh()
-    }
-
-    fun optionalPermission(kind: PermissionKind): String? =
-        when (kind) {
-            PermissionKind.CONTACTS ->
-                Manifest.permission.READ_CONTACTS
-            PermissionKind.CALL_LOG ->
-                Manifest.permission.READ_CALL_LOG
-            PermissionKind.CALL_PHONE ->
-                Manifest.permission.CALL_PHONE
-            PermissionKind.ANSWER_PHONE_CALLS ->
-                Manifest.permission.ANSWER_PHONE_CALLS
-            else -> null
-        }
-
-    fun onOptionalRowAction(kind: PermissionKind) {
-        val permission = optionalPermission(kind) ?: return
-        when (
-            PermissionLogic.runtimeAction(
-                granted = state.row(kind).granted,
-                hasRequested = kind in optionalRequested,
-                shouldShowRationale = shouldShowRationale(
-                    context, permission
-                )
-            )
-        ) {
-            RuntimePermissionAction.GRANTED -> Unit
-            RuntimePermissionAction.REQUEST -> {
-                pendingOptional = kind
-                optionalLauncher.launch(permission)
-            }
-            RuntimePermissionAction.OPEN_APP_SETTINGS ->
-                openAppSettings(context)
-        }
-    }
-
     // Live badges: re-check on every foreground return (e.g. back
     // from Accessibility / Overlay / App Settings).
     DisposableEffect(lifecycleOwner) {
@@ -233,6 +182,8 @@ fun PermissionChecklistScreen(
     }
 
     fun onRowAction(kind: PermissionKind) {
+        // Upfront rows only (v1.5.26); on-demand kinds never
+        // reach this screen, so they are a no-op here.
         when (kind) {
             PermissionKind.MICROPHONE -> when (
                 PermissionLogic.runtimeAction(
@@ -244,7 +195,6 @@ fun PermissionChecklistScreen(
                 RuntimePermissionAction.GRANTED -> Unit
                 RuntimePermissionAction.REQUEST ->
                     micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                // Permanently denied: dialog would auto-deny.
                 RuntimePermissionAction.OPEN_APP_SETTINGS ->
                     openAppSettings(context)
             }
@@ -267,60 +217,35 @@ fun PermissionChecklistScreen(
                 RuntimePermissionAction.OPEN_APP_SETTINGS ->
                     openAppSettings(context)
             }
-            PermissionKind.OVERLAY -> openOverlaySettings(context)
             PermissionKind.ACCESSIBILITY ->
                 openAccessibilitySettings(context)
-            PermissionKind.WRITE_SETTINGS ->
-                openWriteSettings(context)
-            PermissionKind.DND_POLICY -> openDndPolicySettings(context)
-            PermissionKind.CONTACTS,
-            PermissionKind.CALL_LOG,
-            PermissionKind.CALL_PHONE,
-            PermissionKind.ANSWER_PHONE_CALLS ->
-                onOptionalRowAction(kind)
+            else -> Unit
         }
     }
 
-    fun actionLabel(row: PermissionRowState): String = when (row.kind) {
-        PermissionKind.MICROPHONE ->
-            if (PermissionLogic.runtimeAction(
-                    row.granted, micRequested, micRationale
-                ) == RuntimePermissionAction.OPEN_APP_SETTINGS
-            ) {
-                "Open App Settings"
-            } else {
-                "Allow Microphone"
-            }
-        PermissionKind.NOTIFICATIONS ->
-            if (PermissionLogic.runtimeAction(
-                    row.granted, notifRequested, notifRationale
-                ) == RuntimePermissionAction.OPEN_APP_SETTINGS
-            ) {
-                "Open App Settings"
-            } else {
-                "Allow Notifications"
-            }
-        PermissionKind.OVERLAY -> "Allow Overlay"
-        PermissionKind.ACCESSIBILITY -> "Enable Accessibility"
-        PermissionKind.WRITE_SETTINGS -> "Allow (Optional)"
-        PermissionKind.DND_POLICY -> "Allow (Optional)"
-        PermissionKind.CONTACTS,
-        PermissionKind.CALL_LOG,
-        PermissionKind.CALL_PHONE,
-        PermissionKind.ANSWER_PHONE_CALLS ->
-            if (PermissionLogic.runtimeAction(
-                    row.granted,
-                    row.kind in optionalRequested,
-                    optionalPermission(row.kind)?.let {
-                        shouldShowRationale(context, it)
-                    } ?: false
-                ) == RuntimePermissionAction.OPEN_APP_SETTINGS
-            ) {
-                "Open App Settings"
-            } else {
-                "Allow (Optional)"
-            }
-    }
+    fun actionLabel(row: PermissionRowState): String =
+        when (row.kind) {
+            PermissionKind.MICROPHONE ->
+                if (PermissionLogic.runtimeAction(
+                        row.granted, micRequested, micRationale
+                    ) == RuntimePermissionAction.OPEN_APP_SETTINGS
+                ) {
+                    "Open App Settings"
+                } else {
+                    "Allow Microphone"
+                }
+            PermissionKind.NOTIFICATIONS ->
+                if (PermissionLogic.runtimeAction(
+                        row.granted, notifRequested, notifRationale
+                    ) == RuntimePermissionAction.OPEN_APP_SETTINGS
+                ) {
+                    "Open App Settings"
+                } else {
+                    "Allow Notifications"
+                }
+            PermissionKind.ACCESSIBILITY -> "Enable Accessibility"
+            else -> "Allow"
+        }
 
     ShadowBackdrop {
         Column(
@@ -363,8 +288,10 @@ fun PermissionChecklistScreen(
             Spacer(Modifier.height(8.dp))
             Text(
                 "Required ${state.requiredGrantedCount}/" +
-                    "${state.requiredTotal} granted. Optional wali " +
-                    "kabhi block nahi karti — jab chaho on kar lo.",
+                    "${state.requiredTotal} granted. Baaki " +
+                    "permissions (camera, contacts, call log " +
+                    "wagera) jab feature use karoge, tabhi " +
+                    "maangi jayengi.",
                 color = ShadowTextSecondary,
                 fontSize = 15.sp, lineHeight = 22.sp
             )
@@ -533,48 +460,25 @@ private fun rowCopy(
         Icons.Filled.Notifications, "Notifications",
         "Active voice session aur agent alerts ke liye."
     )
-    PermissionKind.OVERLAY -> Triple(
-        Icons.Filled.Layers, "Display over other apps",
-        "Screen control ke time cursor aur pulse dikhane ke liye."
-    )
     PermissionKind.ACCESSIBILITY -> Triple(
         Icons.Filled.SettingsAccessibility, "Accessibility Control",
         "Hands-free app open aur screen control ke liye."
     )
-    PermissionKind.WRITE_SETTINGS -> Triple(
-        Icons.Filled.Tune, "Modify system settings (Optional)",
-        "Brightness jaise system settings badalne ke liye. " +
-            "Optional hai, kabhi block nahi karega."
-    )
-    PermissionKind.DND_POLICY -> Triple(
-        Icons.Filled.DoNotDisturbOn, "Do Not Disturb access (Optional)",
-        "Focus/Study time par DND lagane ke liye. " +
-            "Optional hai, kabhi block nahi karega."
-    )
-    PermissionKind.CONTACTS -> Triple(
-        Icons.Filled.Notifications, "Contacts (Optional)",
-        "Naam se call/message draft ke liye. Optional hai."
-    )
-    PermissionKind.CALL_LOG -> Triple(
-        Icons.Filled.Notifications, "Call log (Optional)",
-        "Recent calls batane ke liye. Optional hai."
-    )
-    PermissionKind.CALL_PHONE -> Triple(
-        Icons.Filled.Notifications, "Call phone (Optional)",
-        "'Call karo' par seedha call lagane ke liye. " +
-            "Optional hai."
-    )
-    PermissionKind.ANSWER_PHONE_CALLS -> Triple(
-        Icons.Filled.Notifications,
-        "Answer phone calls (Optional)",
-        "Call answer/end karne ke liye. Optional hai."
+    // On-demand kinds never render on the checklist (v1.5.26).
+    else -> Triple(
+        Icons.Filled.Notifications, "Permission",
+        "Jab feature use karoge tab maangi jayegi."
     )
 }
 
 /**
- * Live grant map for every checklist row, read from the real
- * Android state (never cached). Notifications below API 33 report
- * granted here and are marked N/A by [PermissionLogic.evaluate].
+ * Live grant map for the upfront rows only (v1.5.26), read
+ * from the real Android state (never cached). Notifications
+ * below API 33 report granted here and are marked N/A by
+ * [PermissionLogic.evaluate]. On-demand grants (camera,
+ * contacts, call log, notification access, write settings,
+ * overlay, DND) are checked at their feature use sites, not
+ * here.
  */
 fun readPermissionGrants(
     context: Context
@@ -590,33 +494,7 @@ fun readPermissionGrants(
                 context, Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
         ),
-    PermissionKind.OVERLAY to Settings.canDrawOverlays(context),
-    PermissionKind.ACCESSIBILITY to isAccessibilityEnabled(context),
-    PermissionKind.WRITE_SETTINGS to Settings.System.canWrite(context),
-    PermissionKind.DND_POLICY to (
-        context.getSystemService(NotificationManager::class.java)
-            ?.isNotificationPolicyAccessGranted == true
-        ),
-    PermissionKind.CONTACTS to (
-        ContextCompat.checkSelfPermission(
-            context, Manifest.permission.READ_CONTACTS
-        ) == PackageManager.PERMISSION_GRANTED
-        ),
-    PermissionKind.CALL_LOG to (
-        ContextCompat.checkSelfPermission(
-            context, Manifest.permission.READ_CALL_LOG
-        ) == PackageManager.PERMISSION_GRANTED
-        ),
-    PermissionKind.CALL_PHONE to (
-        ContextCompat.checkSelfPermission(
-            context, Manifest.permission.CALL_PHONE
-        ) == PackageManager.PERMISSION_GRANTED
-        ),
-    PermissionKind.ANSWER_PHONE_CALLS to (
-        ContextCompat.checkSelfPermission(
-            context, Manifest.permission.ANSWER_PHONE_CALLS
-        ) == PackageManager.PERMISSION_GRANTED
-        )
+    PermissionKind.ACCESSIBILITY to isAccessibilityEnabled(context)
 )
 
 /** Current checklist snapshot for routing and badge rendering. */
@@ -684,40 +562,6 @@ private fun openAppSettings(context: Context) {
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
     }
-}
-
-private fun openOverlaySettings(context: Context) {
-    val opened = runCatching {
-        context.startActivity(
-            Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:com.shadow.agent")
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }.isSuccess
-    if (!opened) openAppSettings(context)
-}
-
-private fun openWriteSettings(context: Context) {
-    val opened = runCatching {
-        context.startActivity(
-            Intent(
-                Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                Uri.parse("package:com.shadow.agent")
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }.isSuccess
-    if (!opened) openAppSettings(context)
-}
-
-private fun openDndPolicySettings(context: Context) {
-    val opened = runCatching {
-        context.startActivity(
-            Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }.isSuccess
-    if (!opened) openAppSettings(context)
 }
 
 /**

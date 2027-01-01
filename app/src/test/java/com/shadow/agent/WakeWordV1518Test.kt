@@ -60,9 +60,9 @@ class WakeWordV1518Test {
     }
 
     @Test
-    fun pause_echoCooldown800msBoundary() {
+    fun pause_echoCooldown1200msBoundary() {
         val ended = 10_000L
-        // Inside the 800 ms echo tail: paused.
+        // Inside the 1200 ms echo tail: paused.
         assertEquals(
             WakePauseLogic.Reason.ECHO_COOLDOWN,
             WakePauseLogic.reason(
@@ -75,16 +75,16 @@ class WakeWordV1518Test {
             WakePauseLogic.Reason.ECHO_COOLDOWN,
             WakePauseLogic.reason(
                 sessionActive = false, speaking = false,
-                overlayVisible = false, nowMs = ended + 799L,
+                overlayVisible = false, nowMs = ended + 1_199L,
                 speechEndedAtMs = ended
             )
         )
-        // At/after 800 ms: listening resumes.
+        // At/after 1200 ms: listening resumes.
         assertEquals(
             WakePauseLogic.Reason.NONE,
             WakePauseLogic.reason(
                 sessionActive = false, speaking = false,
-                overlayVisible = false, nowMs = ended + 800L,
+                overlayVisible = false, nowMs = ended + 1_200L,
                 speechEndedAtMs = ended
             )
         )

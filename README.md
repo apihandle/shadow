@@ -1,6 +1,6 @@
 # Shadow
 
-**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.25 is a real-time voice AI agent for
+**Nova by Dark Shadow** (`com.shadow.agent`) v1.5.26 is a real-time voice AI agent for
 Android powered by **Google Gemini Live** (`BidiGenerateContent`
 WebSocket). Talk or type in Hindi, Hinglish, or English; Shadow replies
 with native spoken audio and can control the phone through its
@@ -477,3 +477,28 @@ foreground or state proof.
   Light/Dark app theme (no forced dark, no hardcoded dark
   palette constants); FLAG_SECURE only on Phone Lock &
   Security (PIN/Pattern) and Gemini API key entry.
+
+## v1.5.26 — Overlay guard, wake re-arm, Brain learning, GF avatar
+
+- External dark overlay hard-blocked while MainActivity is
+  foreground (started or resumed); wake hard-paused through
+  Live/TTS speech + 1200ms echo cooldown; constant-level
+  fan/TV hits never trigger; Live never auto-starts on
+  launch/resume.
+- Manual mic stop follows the voice-sleep path: stops Live
+  only and re-arms the wake service (green mic dot stays);
+  only the Settings wake toggle stops it.
+- "Normal Mode" pill removed from Home/Brain/Chat headers;
+  settings gear fixed 44dp circle. Wake sensitivity is a
+  3-level Low/Balanced/High selector; GF mood presets
+  removed (natural emotion adaptation, hard safety limit
+  unchanged).
+- PIN/Pattern save confirmation + persistent status card.
+  Permission checklist minimal (Mic/Notifications/
+  Accessibility); optional permissions on-demand only.
+- Nova Brain auto-learns from Chat and Live turns in both
+  modes (flash-lite extraction, dedupe, scope-isolated),
+  explicit "yaad rakhna" saves instantly with confirmation.
+- GF Mode Home shows a portrait character stage (breathing,
+  speaking aura, listening ring) with a Settings photo
+  picker stored app-private as filesDir/gf_avatar.png.

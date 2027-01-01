@@ -1,11 +1,19 @@
 package com.shadow.agent.ui.settings
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -33,17 +41,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shadow.agent.AppContainer
 import com.shadow.agent.live.LiveProtocol
 import com.shadow.agent.persona.GfLanguage
-import com.shadow.agent.persona.GfVibe
+import com.shadow.agent.persona.GfAvatarLogic
 import com.shadow.agent.persona.NovaPersonaMode
 import com.shadow.agent.ui.common.SoftCard
+import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.shadow.agent.ui.theme.LocalShadowPalette
 
 /** Warm GF accent (v1.5.23), used for GF pill/chips. */
@@ -52,7 +68,8 @@ val GfAccent = Color(0xFFE56B8C)
 /**
  * Settings -> Persona & GF Mode (v1.5.23): active mode
  * toggle, GF name, user nickname, separate GF voice
- * picker + preview, vibe chips, language, auto-remember
+ * picker + preview, 3D character image, language,
+ * auto-remember
  * (ON), phone control in GF (OFF), biometric protect GF
  * chat, Clear GF Chat & Memory (GF only, confirmed).
  */
@@ -214,20 +231,7 @@ fun PersonaSettingsSection(container: AppContainer) {
     }
 
     Spacer(Modifier.height(16.dp))
-    PersonaCard("Vibe") {
-        GfVibe.entries.forEach { vibe ->
-            PersonaChoiceRow(
-                label = vibe.label,
-                selected = persona.vibe == vibe,
-                accent = GfAccent
-            ) {
-                scope.launch {
-                    container.preferencesStore.setGfVibe(vibe)
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-        }
-    }
+    GfAvatarCard(persona.displayGfName) { msg -> message = msg }
 
     Spacer(Modifier.height(16.dp))
     PersonaCard("GF Language") {
@@ -458,4 +462,221 @@ private fun personaFieldColors():
         unfocusedLabelColor = palette.textSecondary,
         cursorColor = GfAccent
     )
+}
+
+
+/**
+ * GF 3D character image (v1.5.26): 1-tap Photo Picker,
+ * copied into app-private filesDir/gf_avatar.png (no
+ * gallery duplicate), shown immediately, Reset deletes
+ * it. No file -> gradient + initial fallback. Home reads
+ * the same file for its GF portrait stage.
+ */
+@Composable
+private fun GfAvatarCard(
+    gfName: String,
+    onMessage: (String) -> Unit
+) {
+    val palette = LocalShadowPalette.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var avatarVersion by remember { mutableStateOf(0) }
+    val avatarFile = GfAvatarLogic.avatarFile(context.filesDir)
+    val bitmap = remember(avatarVersion) {
+        loadGfAvatarBitmap(avatarFile)
+    }
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = context.contentResolver
+                        .openInputStream(uri)?.use {
+                            it.readBytes()
+                        } ?: return@runCatching false
+                    // Decode (sampled) + PNG re-encode:
+                    // validates the image, caps size, and
+                    // strips EXIF. A non-image pick saves
+                    // nothing and keeps any old avatar.
+                    val decoded = decodeSampledBitmap(
+                        bytes, maxDimension = 1600
+                    ) ?: return@runCatching false
+                    val out = ByteArrayOutputStream()
+                    decoded.compress(
+                        Bitmap.CompressFormat.PNG, 100, out
+                    )
+                    GfAvatarLogic.saveAvatar(
+                        context.filesDir, out.toByteArray()
+                    )
+                }.getOrDefault(false)
+            }
+            if (saved) {
+                avatarVersion++
+                onMessage("GF character image save ho gayi.")
+            } else {
+                onMessage(
+                    "Image save nahi hui — dusri photo try karo."
+                )
+            }
+        }
+    }
+    PersonaCard("GF 3D Character Image") {
+        Text(
+            "GF mode me Home par orb ki jagah ye portrait " +
+                "dikhega. Photo sirf app ke andar save " +
+                "hoti hai, gallery me copy nahi banti.",
+            color = palette.textSecondary, fontSize = 13.sp,
+            lineHeight = 19.sp
+        )
+        Spacer(Modifier.height(12.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(220.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            GfAccent.copy(alpha = 0.55f),
+                            palette.accentDeep
+                        )
+                    )
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "GF character image",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Text(
+                    GfAvatarLogic.fallbackInitial(gfName),
+                    color = Color.White, fontSize = 72.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = {
+                    picker.launch(
+                        PickVisualMediaRequest(
+                            ActivityResultContracts
+                                .PickVisualMedia.ImageOnly
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = GfAccent,
+                    contentColor = Color.White
+                ),
+                shape = RoundedCornerShape(50)
+            ) {
+                Text(
+                    "Set GF 3D Character Image",
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (bitmap != null) {
+                TextButton(onClick = {
+                    scope.launch {
+                        val deleted = withContext(
+                            Dispatchers.IO
+                        ) {
+                            GfAvatarLogic.deleteAvatar(
+                                context.filesDir
+                            )
+                        }
+                        if (deleted) {
+                            avatarVersion++
+                            onMessage(
+                                "GF character image hata di."
+                            )
+                        } else {
+                            onMessage(
+                                "Image delete nahi hui."
+                            )
+                        }
+                    }
+                }) {
+                    Text("Reset", color = GfAccent)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Sampled decode of the saved GF avatar (shared with
+ * Home's portrait stage). Null when no file / corrupt —
+ * callers show the gradient fallback, never crash.
+ */
+internal fun loadGfAvatarBitmap(
+    file: File,
+    maxDimension: Int = 1200
+): Bitmap? {
+    if (!GfAvatarLogic.hasAvatar(file)) return null
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return@runCatching null
+        }
+        BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply {
+                inSampleSize = sampleSizeFor(
+                    bounds.outWidth, bounds.outHeight,
+                    maxDimension
+                )
+            }
+        )
+    }.getOrNull()
+}
+
+private fun decodeSampledBitmap(
+    bytes: ByteArray,
+    maxDimension: Int
+): Bitmap? = runCatching {
+    val bounds = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+    }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        return@runCatching null
+    }
+    BitmapFactory.decodeByteArray(
+        bytes, 0, bytes.size,
+        BitmapFactory.Options().apply {
+            inSampleSize = sampleSizeFor(
+                bounds.outWidth, bounds.outHeight,
+                maxDimension
+            )
+        }
+    )
+}.getOrNull()
+
+private fun sampleSizeFor(
+    width: Int,
+    height: Int,
+    maxDimension: Int
+): Int {
+    var sample = 1
+    while (maxOf(width, height) / sample > maxDimension &&
+        sample <= 1024
+    ) {
+        sample *= 2
+    }
+    return sample
 }

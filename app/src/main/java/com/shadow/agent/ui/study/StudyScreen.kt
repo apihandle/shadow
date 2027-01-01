@@ -285,7 +285,7 @@ fun StudyScreen(
         }
         if (OnboardingLogic.needsApiKeyPrompt(hasKey)) return
         when {
-            micActive -> client.stopMic()
+            micActive -> container.manualMicStop()
             connection == ConnectionState.CONNECTED -> {
                 if (micGranted()) client.startMic()
                 else micLauncher.launch(Manifest.permission.RECORD_AUDIO)

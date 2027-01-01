@@ -183,6 +183,15 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        // Overlay hard guard (v1.5.26): started/visible counts
+        // as foreground. Android pauses MainActivity before
+        // creating a translucent overlay activity over it, so
+        // the onResume/onPause flag alone read false in
+        // NovaAssistActivity.onCreate and the dark Mini Orb
+        // sheet could cover Nova herself. onStop (background,
+        // opaque cover, screen off) is what clears this.
+        com.shadow.agent.overlay.OverlayVisibility
+            .setMainActivityStarted(true)
         // Privacy shield (v1.5.10): Android 15 screen-recording
         // detection, registered foreground-only; the guard
         // inspects the synchronous initial state so a recorder
@@ -192,6 +201,8 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
     }
 
     override fun onStop() {
+        com.shadow.agent.overlay.OverlayVisibility
+            .setMainActivityStarted(false)
         com.shadow.agent.security.ScreenRecordingGuard
             .unregister(this)
         super.onStop()
@@ -200,8 +211,11 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
-        // v1.5.18: external overlay sheet must never show over
-        // Nova herself (stack/loop); in-app UI owns it here.
+        // v1.5.18/v1.5.26: external overlay sheet must never
+        // show over Nova herself (stack/loop); in-app UI owns
+        // it here. Resumed OR started/visible is foreground
+        // (see onStart), so an overlay launch pausing us
+        // first cannot slip the dark sheet over Nova.
         com.shadow.agent.overlay.OverlayVisibility
             .setMainActivityForeground(true)
         // Mic re-grant resume (v1.5.24): revoking
@@ -225,6 +239,10 @@ class MainActivity : androidx.appcompat.app.AppCompatActivity() {
         // return when enabled + RECORD_AUDIO granted. This
         // lives in MainActivity, not Home: the v1.5.21 Home
         // Voice-card removal must not affect wake listening.
+        // This starts ONLY the wake-word service, never a
+        // Live session (v1.5.26 audit): Live starts on a mic
+        // tap or a verified "Hey Nova" dispatch, not on
+        // launch/resume.
         ensureWakeWordStarted()
         // Foreground host for BiometricPrompt (v1.5.6 Tier-2 gate).
         com.shadow.agent.security.BiometricGate.register(this)

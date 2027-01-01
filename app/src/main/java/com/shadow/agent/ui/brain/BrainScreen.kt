@@ -138,6 +138,11 @@ internal fun BrainScreen(
     var hasMore by state.hasMoreState
     val liveMessages by container.geminiLiveClient.messages
         .collectAsState()
+    // Immediate refresh (v1.5.26): auto-learner / Chat saves
+    // bump the repository revision, so saved items show at
+    // once instead of after leaving and re-entering the tab.
+    val brainRevision by brainRepository.revision
+        .collectAsState()
     // Persona scope (v1.5.23): Brain tab shows only the
     // active mode's memories + SHARED_PREFS, and History
     // shows that mode's voice logs.
@@ -149,7 +154,8 @@ internal fun BrainScreen(
     }
 
     LaunchedEffect(
-        tab, query, refreshTick, pageLimit, personaMode
+        tab, query, refreshTick, pageLimit, personaMode,
+        brainRevision
     ) {
         delay(250) // debounce typing
         loading = true
@@ -212,37 +218,38 @@ internal fun BrainScreen(
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold
                 )
-                Spacer(Modifier.size(10.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(
-                            if (personaMode.isGf) {
+                // Persona pill (v1.5.26): GF only; Normal
+                // mode shows no pill (blank label covered).
+                val pillLabel = com.shadow.agent.persona
+                    .PersonaLogic
+                    .pillLabel(personaMode, persona)
+                if (personaMode.isGf &&
+                    pillLabel.isNotBlank()
+                ) {
+                    Spacer(Modifier.size(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
                                 com.shadow.agent.ui.settings
                                     .GfAccent
                                     .copy(alpha = 0.18f)
-                            } else {
-                                palette.surfaceRaised
-                            }
+                            )
+                            .padding(
+                                horizontal = 10.dp,
+                                vertical = 5.dp
+                            )
+                    ) {
+                        Text(
+                            pillLabel,
+                            color = com.shadow.agent.ui
+                                .settings.GfAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
                         )
-                        .padding(
-                            horizontal = 10.dp, vertical = 5.dp
-                        )
-                ) {
-                    Text(
-                        com.shadow.agent.persona.PersonaLogic
-                            .pillLabel(personaMode, persona),
-                        color = if (personaMode.isGf) {
-                            com.shadow.agent.ui.settings
-                                .GfAccent
-                        } else {
-                            palette.textSecondary
-                        },
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                    }
                 }
             }
             if (tab == BrainTab.MEMORY) {
@@ -353,8 +360,9 @@ internal fun BrainScreen(
                 EmptyBrainText(
                     palette,
                     if (query.isBlank()) {
-                        "Abhi koi memory nahi hai. Upar se add karo, " +
-                            "ya Chat me jawab ko Brain me save karo."
+                        "Abhi koi memory nahi hai. Chat ya voice " +
+                            "me apne baare me batao, Nova khud " +
+                            "yaad rakhega — ya upar se add karo."
                     } else {
                         "\"$query\" se koi memory match nahi hui."
                     }

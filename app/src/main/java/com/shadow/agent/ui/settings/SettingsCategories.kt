@@ -52,7 +52,7 @@ enum class SettingsCategory(
     ),
     PERSONA_GF(
         "Persona & GF Mode",
-        "Normal / GF mode, GF name, voice, vibe, memory",
+        "Normal / GF mode, GF name, voice, character image, memory",
         listOf("Persona & GF Mode")
     ),
     ADMIN_UPDATES_ABOUT(

@@ -6185,7 +6185,8 @@ class ToolExecutor(
                     call,
                     "Contacts permission is not granted. " +
                         "Ask the user to allow Contacts in " +
-                        "Nova's permission checklist, then " +
+                        "Android Settings > Apps > Nova > " +
+                        "Permissions, then " +
                         "retry. Do not guess the number.",
                     "android.settings.APPLICATION_DETAILS_SETTINGS"
                 )
@@ -6643,8 +6644,9 @@ class ToolExecutor(
                                 "Answering a call needs " +
                                     "the Answer phone calls " +
                                     "permission. Ask the user " +
-                                    "to allow it in Nova's " +
-                                    "permission checklist, " +
+                                    "to allow it in Android " +
+                                    "Settings > Apps > Nova > " +
+                                    "Permissions, " +
                                     "then retry.",
                                 "android.settings." +
                                     "APPLICATION_DETAILS_SETTINGS"

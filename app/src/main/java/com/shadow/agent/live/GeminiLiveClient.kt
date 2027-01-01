@@ -92,7 +92,29 @@ class GeminiLiveClient(
      * answerable in the tool executor. Wired in code, never
      * model-supplied.
      */
-    private val onUserInstruction: (String, Long) -> Unit = { _, _ -> }
+    private val onUserInstruction: (String, Long) -> Unit = { _, _ -> },
+    /**
+     * Completed user turn (v1.5.26 Brain auto-learn): voice
+     * turn at TurnComplete, typed text in [sendText], and
+     * local-command text in [appendLocalExchange], with the
+     * persona mode at turn time. Wire to
+     * `brainTurnExtractor.onUserTurn(text, mode)`. If the
+     * messages-collector feed is also wired, the extractor's
+     * duplicate guard learns each turn once.
+     */
+    private val onCompletedUserTurn: (
+        String, com.shadow.agent.persona.NovaPersonaMode
+    ) -> Unit = { _, _ -> },
+    /**
+     * Warms the Brain cache before setup (v1.5.26) so
+     * [brainContextProvider] never injects a stale/empty
+     * block just because the cache was never loaded. Wire
+     * to `{ novaBrainRepository.refreshContext("", personaMode) }`.
+     * Launched on every socket open; setup reads the provider
+     * after the handshake, by which time the cache is warm.
+     */
+    private val brainContextRefresher: (suspend () -> Unit)? =
+        null
 ) {
 
     /** Accumulated input transcript for the current turn. */
@@ -182,6 +204,35 @@ class GeminiLiveClient(
     private fun logEvent(event: String, detail: String = "") {
         Log.w(TAG, "event=$event" +
             if (detail.isEmpty()) "" else " $detail")
+    }
+
+    /** Brain auto-learn feed; a throwing callback is logged. */
+    private fun notifyCompletedUserTurn(text: String) {
+        val turn = text.trim()
+        if (turn.isEmpty()) return
+        try {
+            onCompletedUserTurn(turn, personaMode)
+        } catch (error: Exception) {
+            logEvent(
+                "completed_user_turn_callback_failed",
+                "error=${error.javaClass.simpleName}"
+            )
+        }
+    }
+
+    /** Fire-and-forget Brain cache warm-up before setup. */
+    private fun warmBrainContext() {
+        val refresher = brainContextRefresher ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                refresher()
+            } catch (error: Exception) {
+                logEvent(
+                    "brain_context_refresh_failed",
+                    "error=${error.javaClass.simpleName}"
+                )
+            }
+        }
     }
 
     /**
@@ -532,6 +583,7 @@ class GeminiLiveClient(
         includeSpeechConfig: Boolean,
         includeThinkingConfig: Boolean = true
     ): Boolean {
+        warmBrainContext()
         if (webSocket != null) {
             logEvent("open_socket_already_open",
                 "state=${_connectionState.value}")
@@ -719,6 +771,7 @@ class GeminiLiveClient(
     fun sendText(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        notifyCompletedUserTurn(trimmed)
         finalizePartial(ChatRole.USER)
         appendMessage(ChatMessage(role = ChatRole.USER, text = trimmed))
         touchActivity()
@@ -1065,7 +1118,19 @@ class GeminiLiveClient(
                     language = languageMode,
                     brainContext = runCatching {
                         brainContextProvider()
-                    }.getOrDefault(""),
+                    }.onFailure { error ->
+                        logEvent(
+                            "brain_context_provider_failed",
+                            "error=" +
+                                error.javaClass.simpleName
+                        )
+                    }.getOrDefault("").also { block ->
+                        logEvent(
+                            "brain_context_injected",
+                            "chars=${block.length} " +
+                                "mode=$personaMode"
+                        )
+                    },
                     personaMode = personaMode,
                     gfPrompt = gfPrompt,
                     toolsEnabled = personaToolsEnabled
@@ -1241,6 +1306,7 @@ class GeminiLiveClient(
                         text
                     }
                     if (userTurn.isNotBlank()) {
+                        notifyCompletedUserTurn(userTurn)
                         try {
                             onUserInstruction(
                                 userTurn, userTurnStartedAtMs
@@ -1619,6 +1685,7 @@ class GeminiLiveClient(
      * zero cloud round-trip.
      */
     fun appendLocalExchange(userText: String, reply: String) {
+        notifyCompletedUserTurn(userText)
         finalizePartial(ChatRole.USER)
         finalizePartial(ChatRole.SHADOW)
         appendMessage(ChatMessage(role = ChatRole.USER, text = userText))

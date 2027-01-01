@@ -242,23 +242,26 @@ class WakeWordV1521Test {
             WakeDispatchLogic.Route.COMPACT_OVERLAY, off.route
         )
         assertTrue(off.acquireWakeLock)
-        // Foreground flag alone never wins over a locked /
-        // dark screen (stale foreground state).
+        // Hard guard (v1.5.26): foreground Nova NEVER gets
+        // the external overlay, whatever the screen/lock
+        // reading; the wake lock only lights the display.
         val stale = WakeDispatchLogic.decide(
             mainActivityForeground = true,
             screenOn = false, deviceLocked = false
         )
         assertEquals(
-            WakeDispatchLogic.Route.COMPACT_OVERLAY, stale.route
+            WakeDispatchLogic.Route.HOME_LIVE, stale.route
         )
+        assertFalse(stale.showExternalOverlay)
         assertTrue(stale.acquireWakeLock)
         val locked = WakeDispatchLogic.decide(
             mainActivityForeground = true,
             screenOn = true, deviceLocked = true
         )
         assertEquals(
-            WakeDispatchLogic.Route.COMPACT_OVERLAY, locked.route
+            WakeDispatchLogic.Route.HOME_LIVE, locked.route
         )
+        assertFalse(locked.showExternalOverlay)
         assertTrue(locked.acquireWakeLock)
     }
 
@@ -341,8 +344,8 @@ class WakeWordV1521Test {
     }
 
     @Test
-    fun echo_pauseWhileSpeakingPlus800msThenRearm() {
-        assertEquals(800L, WakeWordConstants.ECHO_COOLDOWN_MS)
+    fun echo_pauseWhileSpeakingPlus1200msThenRearm() {
+        assertEquals(1_200L, WakeWordConstants.ECHO_COOLDOWN_MS)
         val ended = 50_000L
         assertEquals(
             WakePauseLogic.Reason.SPEAKING,
@@ -356,7 +359,7 @@ class WakeWordV1521Test {
             WakePauseLogic.Reason.ECHO_COOLDOWN,
             WakePauseLogic.reason(
                 sessionActive = false, speaking = false,
-                overlayVisible = false, nowMs = ended + 799L,
+                overlayVisible = false, nowMs = ended + 1_199L,
                 speechEndedAtMs = ended
             )
         )
@@ -366,7 +369,7 @@ class WakeWordV1521Test {
             WakePauseLogic.Reason.NONE,
             WakePauseLogic.reason(
                 sessionActive = false, speaking = false,
-                overlayVisible = false, nowMs = ended + 800L,
+                overlayVisible = false, nowMs = ended + 1_200L,
                 speechEndedAtMs = ended
             )
         )

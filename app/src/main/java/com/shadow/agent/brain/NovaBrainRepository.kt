@@ -1,6 +1,7 @@
 package com.shadow.agent.brain
 
 import android.content.Context
+import android.util.Log
 import com.shadow.agent.persona.NovaPersonaMode
 import com.shadow.agent.persona.PersonaScope
 import com.shadow.agent.security.VaultCrypto
@@ -8,6 +9,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,6 +71,19 @@ class NovaBrainRepository(
 
     @Volatile
     private var cacheLoaded: Boolean = false
+
+    /**
+     * Bumped on every write/delete/pin/wipe (v1.5.26) so the
+     * Brain tab refreshes immediately when the auto-learner
+     * (or Chat save-to-Brain) persists a memory, instead of
+     * showing a stale empty list until re-entry.
+     */
+    private val _revision = MutableStateFlow(0L)
+    val revision: StateFlow<Long> = _revision.asStateFlow()
+
+    private fun bumpRevision() {
+        _revision.update { it + 1L }
+    }
 
     /** One page of results plus the honest total. */
     data class Page(
@@ -201,7 +219,10 @@ class NovaBrainRepository(
                 // Cache/index drop the row immediately: a
                 // deleted memory can never be injected via
                 // contextBlock after this returns.
-                if (removed) cacheRemoveLocked(id)
+                if (removed) {
+                    cacheRemoveLocked(id)
+                    bumpRevision()
+                }
                 removed
             }
         }
@@ -220,6 +241,7 @@ class NovaBrainRepository(
                         memory.copy(pinned = pinned, updatedAt = now)
                     )
                 }
+                bumpRevision()
                 true
             }
         }
@@ -259,6 +281,7 @@ class NovaBrainRepository(
                 cache = emptyList()
                 tokenIndex = emptyMap()
                 cacheLoaded = true
+                bumpRevision()
             }
         }
     }
@@ -279,6 +302,7 @@ class NovaBrainRepository(
                     }
                     cache = kept
                     tokenIndex = buildIndex(kept)
+                    bumpRevision()
                 }
                 removed
             }
@@ -333,13 +357,9 @@ class NovaBrainRepository(
     ): Int {
         var written = 0
         for (candidate in BrainLogic.extractCandidates(userTurn)) {
-            val scope = if (
-                candidate.category == BrainCategories.PROFILE
-            ) {
-                PersonaScope.SHARED_PREFS
-            } else {
-                PersonaScope.forMode(mode)
-            }
+            val scope = BrainLogic.scopeFor(
+                candidate.category, mode
+            )
             val id = upsertInternal(
                 candidate.category, candidate.text,
                 pinned = false, id = 0L,
@@ -481,6 +501,7 @@ class NovaBrainRepository(
             // Incremental cache/index update: no full re-decrypt
             // after a write, and readers see the new text at once.
             cacheUpsertLocked(result)
+            bumpRevision()
             result.id
         }
     }
@@ -607,6 +628,18 @@ class NovaBrainRepository(
  * turns coalesce, extraction runs once the user pauses
  * ([debounceMs]), never on the audio/UI path. Only final USER
  * turns should be fed in.
+ *
+ * v1.5.26: learning runs in BOTH modes through
+ * [BrainAutoLearner] (gemini-3.5-flash-lite when
+ * [apiKeyProvider] yields a key, deterministic local patterns
+ * otherwise). Explicit "yaad rakhna / remember" turns flush
+ * immediately (no debounce) and report via [onExplicitSaved]
+ * for the "Brain me save ho gaya \u2713" toast. The legacy
+ * [gfLearner] seam is still honoured for GF turns when no API
+ * key is wired yet, so existing wiring never regresses.
+ * Duplicate feeds of the same turn within
+ * [DEDUPE_WINDOW_MS] (e.g. Live callback + messages collector
+ * both wired) learn once. Errors are logged, never swallowed.
  */
 class BrainTurnExtractor(
     private val repository: NovaBrainRepository,
@@ -618,57 +651,144 @@ class BrainTurnExtractor(
     /** GF auto-remember toggle; Normal always learns. */
     private val gfAutoRemember: () -> Boolean = { true },
     /**
-     * Optional batched GF learner (flash-lite); when set,
-     * GF turns go there instead of local extraction.
+     * Optional batched GF learner (flash-lite); when set and
+     * no [apiKeyProvider] key is available, GF turns go there
+     * instead of local extraction.
      */
     private val gfLearner: (suspend (List<String>) -> Int)? =
-        null
+        null,
+    /**
+     * Gemini API key for model extraction in both modes.
+     * Wire as `{ apiKeyStore.apiKey().orEmpty() }`.
+     */
+    private val apiKeyProvider: () -> String = { "" },
+    /** Explicit-remember saved count, for the toast/chip. */
+    private val onExplicitSaved: (Int) -> Unit = {},
+    private val logger: (String, Throwable?) -> Unit =
+        { message, error ->
+            if (error != null) {
+                Log.w(BrainAutoLearner.TAG, message, error)
+            } else {
+                Log.w(BrainAutoLearner.TAG, message)
+            }
+        }
 ) {
     private var pendingJob: Job? = null
     private val pendingTurns =
         mutableListOf<Pair<String, NovaPersonaMode>>()
+    private val flushMutex = Mutex()
+
+    /** Recent turn keys -> feed time, for duplicate-feed guard. */
+    private val recentTurns = LinkedHashMap<String, Long>()
+
+    private val autoLearner = BrainAutoLearner(
+        repository = repository,
+        apiKeyProvider = apiKeyProvider,
+        onExplicitSaved = onExplicitSaved,
+        logger = logger
+    )
 
     fun onUserTurn(text: String) {
+        onUserTurn(text, modeProvider())
+    }
+
+    /**
+     * Feed one completed user turn said in [mode] (Live
+     * transcript callback passes the mode at turn time, so a
+     * mode switch before the debounce fires cannot re-scope
+     * the memory).
+     */
+    fun onUserTurn(text: String, mode: NovaPersonaMode) {
         val turn = text.trim()
         if (turn.isEmpty()) return
-        val mode = modeProvider()
         if (mode.isGf && !gfAutoRemember()) return
+        val now = System.currentTimeMillis()
+        synchronized(recentTurns) {
+            val key = mode.name + "|" +
+                BrainLogic.normalize(turn)
+            val last = recentTurns[key]
+            if (last != null &&
+                now - last < DEDUPE_WINDOW_MS
+            ) {
+                return
+            }
+            recentTurns[key] = now
+            // Bound the guard map; oldest feeds drop first.
+            while (recentTurns.size > MAX_RECENT_TURNS) {
+                recentTurns.remove(
+                    recentTurns.keys.first()
+                )
+            }
+        }
         synchronized(pendingTurns) { pendingTurns += turn to mode }
+        if (BrainLogic.isExplicitRemember(turn)) {
+            // Explicit remember: save now, toast now. This job
+            // is never cancelled by the debounce below.
+            pendingJob?.cancel()
+            scope.launch(Dispatchers.IO) {
+                runCatching { flush() }.onFailure { error ->
+                    logger("explicit flush failed", error)
+                }
+            }
+            return
+        }
         pendingJob?.cancel()
         pendingJob = scope.launch(Dispatchers.IO) {
             delay(debounceMs)
-            flush()
+            runCatching { flush() }.onFailure { error ->
+                logger("debounced flush failed", error)
+            }
         }
     }
 
     /** Process buffered turns now (session end / tests). */
-    suspend fun flush(): Int {
+    suspend fun flush(): Int = flushMutex.withLock {
         val turns = synchronized(pendingTurns) {
             val copy = pendingTurns.toList()
             pendingTurns.clear()
             copy
         }
+        if (turns.isEmpty()) return@withLock 0
         var written = 0
-        val gfTurns = turns.filter { it.second.isGf }
-            .map { it.first }
-        if (gfTurns.isNotEmpty()) {
+        val hasKey = runCatching {
+            apiKeyProvider().isNotBlank()
+        }.onFailure { error ->
+            logger("api key provider failed", error)
+        }.getOrDefault(false)
+        for (mode in NovaPersonaMode.entries) {
+            val modeTurns = turns
+                .filter { it.second == mode }
+                .map { it.first }
+            if (modeTurns.isEmpty()) continue
             val learner = gfLearner
-            written += if (learner != null) {
-                runCatching { learner(gfTurns) }
-                    .getOrDefault(0)
-            } else {
-                gfTurns.sumOf {
-                    repository.ingestUserTurn(
-                        it, NovaPersonaMode.GF
-                    )
+            written += if (mode.isGf && !hasKey &&
+                learner != null &&
+                modeTurns.none {
+                    BrainLogic.isExplicitRemember(it)
                 }
+            ) {
+                // Legacy GF-only wiring, no key yet: keep the
+                // existing flash-lite GF learner behaviour.
+                runCatching { learner(modeTurns) }
+                    .onFailure { error ->
+                        logger("GF learner failed", error)
+                    }.getOrDefault(0)
+            } else {
+                runCatching {
+                    autoLearner.learn(modeTurns, mode).written
+                }.onFailure { error ->
+                    logger(
+                        "auto-learn failed mode=$mode", error
+                    )
+                }.getOrDefault(0)
             }
         }
-        for ((turn, mode) in turns) {
-            if (!mode.isGf) {
-                written += repository.ingestUserTurn(turn, mode)
-            }
-        }
-        return written
+        written
+    }
+
+    companion object {
+        /** Same turn fed twice inside this window learns once. */
+        const val DEDUPE_WINDOW_MS = 30_000L
+        const val MAX_RECENT_TURNS = 64
     }
 }

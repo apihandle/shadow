@@ -4,10 +4,18 @@ package com.shadow.agent.core
  * Pure permission-checklist state machine — no Android APIs, so every
  * transition is unit-testable on the JVM (see PermissionOnboardingTest).
  *
+ * Minimal upfront (v1.5.26): the checklist asks for ONLY
+ * Microphone, Notifications and Accessibility. Camera, Contacts,
+ * Call log, Call/Answer phone, Notification access, Write
+ * settings, Overlay, DND policy and every other grant are
+ * strictly on-demand at feature use — they are never checklist
+ * rows and never nag. Their [PermissionKind] values stay so
+ * on-demand use sites can name them, but [evaluate] never
+ * returns them.
+ *
  * Required rows block nothing by force (Zero-Harm: the user may always
  * explicitly continue), but the checklist keeps showing on first open
  * until every required row is granted or the user continues anyway.
- * Optional rows never block and never count toward completion.
  */
 
 /** One row of the permission checklist, in display order. */
@@ -18,7 +26,9 @@ enum class PermissionKind {
     ACCESSIBILITY,
     WRITE_SETTINGS,
     DND_POLICY,
-    // v1.5.20 contacts/calls: optional, on-demand, never block.
+    // On-demand only (v1.5.26): never checklist rows. Overlay,
+    // write-settings, DND and v1.5.20 contacts/calls are asked
+    // at feature use, not upfront.
     CONTACTS,
     CALL_LOG,
     CALL_PHONE,
@@ -105,25 +115,36 @@ object PermissionLogic {
     /** POST_NOTIFICATIONS is a runtime permission only on API 33+. */
     const val NOTIFICATIONS_RUNTIME_SDK = 33
 
-    /** Rows Nova needs; everything else is optional, never blocking. */
-    val REQUIRED_KINDS: Set<PermissionKind> = setOf(
+    /**
+     * The ONLY upfront checklist rows, in display order
+     * (v1.5.26). Everything else is on-demand at feature use.
+     */
+    val UPFRONT_KINDS: List<PermissionKind> = listOf(
         PermissionKind.MICROPHONE,
         PermissionKind.NOTIFICATIONS,
-        PermissionKind.OVERLAY,
         PermissionKind.ACCESSIBILITY
     )
 
+    /** Rows Nova needs upfront; all three are required. */
+    val REQUIRED_KINDS: Set<PermissionKind> =
+        UPFRONT_KINDS.toSet()
+
+    /** True when [kind] belongs on the upfront checklist. */
+    fun isUpfront(kind: PermissionKind): Boolean =
+        kind in REQUIRED_KINDS
+
     /**
-     * Resolve every row from the live grant map. Missing map entries
-     * count as not granted. Notifications below API 33 are auto-
-     * granted (no runtime dialog exists) and marked not applicable,
-     * whatever the map says.
+     * Resolve the upfront rows (only [UPFRONT_KINDS]) from the
+     * live grant map. Missing map entries count as not granted;
+     * entries for on-demand kinds are ignored. Notifications
+     * below API 33 are auto-granted (no runtime dialog exists)
+     * and marked not applicable, whatever the map says.
      */
     fun evaluate(
         sdkInt: Int,
         granted: Map<PermissionKind, Boolean>
     ): PermissionChecklistState {
-        val rows = PermissionKind.entries.map { kind ->
+        val rows = UPFRONT_KINDS.map { kind ->
             val notificationsNa = kind == PermissionKind.NOTIFICATIONS &&
                 sdkInt < NOTIFICATIONS_RUNTIME_SDK
             PermissionRowState(

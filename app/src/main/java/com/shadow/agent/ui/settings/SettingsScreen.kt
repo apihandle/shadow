@@ -41,7 +41,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Slider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -59,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -194,6 +194,13 @@ fun SettingsScreen(
                 .getOrNull()
         )
     }
+    // Pattern dot count known only from a save in this
+    // session: LockCredentialStore exposes type only (the
+    // value stays secret), so after a restart the status
+    // card honestly shows "Pattern Saved" with no count.
+    var lockPatternDotCount by remember {
+        mutableStateOf<Int?>(null)
+    }
     var lockPin by remember { mutableStateOf("") }
     var lockPinConfirm by remember { mutableStateOf("") }
     var lockPattern by remember { mutableStateOf<List<Int>>(emptyList()) }
@@ -230,6 +237,31 @@ fun SettingsScreen(
                 pendingLockAction = null
                 refreshLockState()
                 lockMessage = successMessage
+                if (result ==
+                    LockCredentialAdmin.AdminResult.SAVED
+                ) {
+                    lockPatternDotCount = if (
+                        pending.first ==
+                        LockCredentialType.PATTERN
+                    ) {
+                        LockCredentialLogic
+                            .decodePattern(pending.second)
+                            ?.size
+                    } else {
+                        null
+                    }
+                    // v1.5.26: clear save confirmation.
+                    LockStatusLogic.savedToast(
+                        pending.first?.name
+                    )?.let { toast ->
+                        android.widget.Toast.makeText(
+                            context, toast,
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } else {
+                    lockPatternDotCount = null
+                }
             }
             LockCredentialAdmin.AdminResult.REENTRY_REQUIRED -> {
                 pendingLockAction = pending
@@ -296,6 +328,12 @@ fun SettingsScreen(
             handleLockResult(
                 result, successMessage, type to value
             )
+        }
+    }
+    // Status card must never be stale (v1.5.26).
+    androidx.compose.runtime.LaunchedEffect(category) {
+        if (category == SettingsCategory.LOCK_SECURITY) {
+            refreshLockState()
         }
     }
     // Nova Brain summary for its settings sub-screen.
@@ -1187,6 +1225,105 @@ fun SettingsScreen(
             }
             if (category == SettingsCategory.LOCK_SECURITY) {
             SectionCard("Phone Lock") {
+                // Persistent status card (v1.5.26): masked
+                // summary only — the credential itself is
+                // never read or shown here.
+                val lockSaved = lockHasCredential
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            if (lockSaved) {
+                                ShadowOfflineGreen
+                                    .copy(alpha = 0.14f)
+                            } else {
+                                palette.surfaceRaised
+                            }
+                        )
+                        .padding(
+                            horizontal = 16.dp, vertical = 13.dp
+                        ),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (lockSaved) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(ShadowOfflineGreen),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Filled.Check,
+                                contentDescription = "Saved",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(Modifier.size(10.dp))
+                    }
+                    Text(
+                        LockStatusLogic.summary(
+                            hasCredential = lockHasCredential,
+                            typeName = lockType,
+                            patternDotCount =
+                                lockPatternDotCount
+                        ),
+                        color = palette.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (lockSaved) {
+                        TextButton(onClick = {
+                            lockMessage =
+                                "Naya PIN ya pattern neeche " +
+                                    "dalo — purana replace " +
+                                    "ho jayega."
+                        }) {
+                            Text(
+                                "Change", color = palette.accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        TextButton(onClick = {
+                            submitLockAction(
+                                null, "",
+                                "Phone lock hata diya."
+                            )
+                        }) {
+                            Text(
+                                "Remove", color = palette.accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    } else {
+                        TextButton(onClick = {
+                            lockMessage =
+                                "Neeche PIN dalke " +
+                                    "\"PIN Set Karo\" dabao."
+                        }) {
+                            Text(
+                                "Set PIN",
+                                color = palette.accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        TextButton(onClick = {
+                            lockMessage =
+                                "Neeche pattern banake " +
+                                    "\"Pattern Set Karo\" dabao."
+                        }) {
+                            Text(
+                                "Set Pattern",
+                                color = palette.accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
                 Text(
                     if (lockHasCredential) {
                         "Phone lock on hai" +
@@ -1243,7 +1380,7 @@ fun SettingsScreen(
                             submitLockAction(
                                 LockCredentialType.PIN,
                                 lockPin,
-                                "PIN lock set ho gaya."
+                                "PIN save ho gaya ✓"
                             )
                         }
                     },
@@ -1327,7 +1464,7 @@ fun SettingsScreen(
                                 submitLockAction(
                                     LockCredentialType.PATTERN,
                                     encoded,
-                                    "Pattern lock set ho gaya."
+                                    "Pattern save ho gaya ✓"
                                 )
                             }
                         },
@@ -1348,20 +1485,6 @@ fun SettingsScreen(
                         Text(
                             "Pattern Clear",
                             color = palette.textSecondary
-                        )
-                    }
-                }
-                if (lockHasCredential) {
-                    Spacer(Modifier.height(10.dp))
-                    TextButton(onClick = {
-                        submitLockAction(
-                            null, "", "Phone lock hata diya."
-                        )
-                    }) {
-                        Text(
-                            "Phone Lock Hatao",
-                            color = palette.accent,
-                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
@@ -1478,11 +1601,9 @@ fun SettingsScreen(
                                 submitLockAction(
                                     pending.first,
                                     pending.second,
-                                    if (pending.first == null) {
-                                        "Phone lock hata diya."
-                                    } else {
-                                        "Phone lock badal gaya."
-                                    },
+                                    LockStatusLogic.savedToast(
+                                        pending.first?.name
+                                    ) ?: "Phone lock hata diya.",
                                     reentered = reentered
                                 )
                             },
@@ -2175,144 +2296,70 @@ fun SettingsScreen(
                     color = palette.textPrimary,
                     fontWeight = FontWeight.SemiBold, fontSize = 13.sp
                 )
+                // Wake sensitivity (v1.5.26): 3 plain levels
+                // instead of a numeric slider. The stored
+                // float threshold is unchanged underneath
+                // (PreferencesStore.setWakeThreshold); the
+                // selected level is the nearest to it.
                 Text(
-                    "Sensitivity threshold: " +
-                        String.format("%.2f", effectiveWakeThreshold) +
-                        " (kam = zyada sensitive; 1 strong hit (+0.20) ya 2 lagatar hit)",
+                    "Wake Sensitivity",
+                    color = palette.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp
+                )
+                Text(
+                    "Kam sensitivity = galat wake kam, " +
+                        "zyada = dheemi awaaz bhi sunegi.",
                     color = palette.textSecondary, fontSize = 13.sp
                 )
-                Slider(
-                    value = effectiveWakeThreshold,
-                    onValueChange = { v ->
-                        // Draft + live test engine only;
-                        // DataStore write is debounced
-                        // (400 ms) / on release (v1.5.24).
-                        wakeThresholdDraft = v
-                        wakeTestEngine.value?.threshold = v
-                    },
-                    onValueChangeFinished = {
-                        val draft = wakeThresholdDraft
-                        if (draft != null) {
-                            scope.launch {
-                                container.preferencesStore
-                                    .setWakeThreshold(draft)
-                            }
+                Spacer(Modifier.height(8.dp))
+                WakeSensitivity.entries.forEach { level ->
+                    ChoiceRow(
+                        label = level.label,
+                        selected = WakeSensitivity.nearest(
+                            effectiveWakeThreshold
+                        ) == level
+                    ) {
+                        wakeThresholdDraft = level.threshold
+                        wakeTestEngine.value?.threshold =
+                            level.threshold
+                        scope.launch {
+                            container.preferencesStore
+                                .setWakeThreshold(
+                                    level.threshold
+                                )
                         }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+                Spacer(Modifier.height(6.dp))
+                // Live test indicator (v1.5.26): one plain
+                // status + one level bar. Raw RMS / energy /
+                // gate numbers live in diagnostics below.
+                Text(
+                    when {
+                        wakeTriggered -> "Detected!"
+                        wakeTestRunning ->
+                            "Listening... \"Hey Nova\" bolo"
+                        else ->
+                            "Test band hai — shuru karke " +
+                                "\"Hey Nova\" bolo"
                     },
-                    valueRange = 0.30f..0.90f
-                )
-                Text(
-                    "Raw RMS (mic): " +
-                        String.format("%.3f", wakeTestRms),
-                    color = palette.textSecondary, fontSize = 13.sp
-                )
-                LinearProgressIndicator(
-                    progress = { (wakeTestRms * 4f).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text(
-                    "Normalized energy (boost ke baad, " +
-                        "gate band ho to 0): " +
-                        String.format(
-                            "%.3f", wakeTestNormalizedEnergy
-                        ),
-                    color = palette.textSecondary, fontSize = 13.sp
-                )
-                LinearProgressIndicator(
-                    // Full bar = AGC target RMS 0.06
-                    // (NORMALIZE_TARGET_RMS, v1.5.24).
-                    progress = {
-                        (wakeTestNormalizedEnergy / 0.06f)
-                            .coerceIn(0f, 1f)
+                    color = if (wakeTriggered) {
+                        ShadowOfflineGreen
+                    } else {
+                        palette.textSecondary
                     },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text(
-                    "\"Hey Nova\" score: " +
-                        String.format("%.2f", wakeTestScore),
-                    color = palette.textSecondary, fontSize = 13.sp
-                )
-                LinearProgressIndicator(
-                    progress = { wakeTestScore.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text(
-                    "Peak confidence: " +
-                        String.format("%.2f", wakeTestPeak),
-                    color = palette.textSecondary, fontSize = 13.sp
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
                 Spacer(Modifier.height(6.dp))
-                Row(
-                    horizontalArrangement =
-                        Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Energy-gate badge: inference runs only
-                    // while Open; X/ENERGY_GATE_FRAMES =
-                    // consecutive loud frames.
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(
-                                if (wakeGateOpen) {
-                                    ShadowOfflineGreen
-                                        .copy(alpha = 0.18f)
-                                } else {
-                                    palette.card
-                                }
-                            )
-                            .padding(
-                                horizontal = 10.dp,
-                                vertical = 4.dp
-                            )
-                    ) {
-                        Text(
-                            "Energy gate: " +
-                                (if (wakeGateOpen) "Open "
-                                 else "Closed ") +
-                                wakeGateFrames + "/" +
-                                wakeGateRequired,
-                            color = if (wakeGateOpen) {
-                                ShadowOfflineGreen
-                            } else {
-                                palette.textSecondary
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(
-                                if (wakeTriggered) {
-                                    palette.accent
-                                        .copy(alpha = 0.20f)
-                                } else {
-                                    palette.card
-                                }
-                            )
-                            .padding(
-                                horizontal = 10.dp,
-                                vertical = 4.dp
-                            )
-                    ) {
-                        Text(
-                            if (wakeTriggered) {
-                                "Trigger: Hey Nova!"
-                            } else {
-                                "Trigger: waiting"
-                            },
-                            color = if (wakeTriggered) {
-                                palette.accent
-                            } else {
-                                palette.textSecondary
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
+                LinearProgressIndicator(
+                    progress = {
+                        wakeTestScore.coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Spacer(Modifier.height(6.dp))
                 if (wakeStatus.inferenceErrors > 0) {
                     Text(
@@ -3445,4 +3492,70 @@ private fun fieldColors(): androidx.compose.material3.TextFieldColors {
     unfocusedLabelColor = palette.textSecondary,
     cursorColor = palette.accent
 )
+}
+
+
+/**
+ * Wake sensitivity levels (v1.5.26), mapped onto the
+ * existing stored float threshold. Balanced 0.55 is the
+ * engine default (WakeWordConstants.THRESHOLD and
+ * PreferencesStore.DEFAULT_WAKE_THRESHOLD); Low/High sit
+ * symmetrically inside the engine's 0.30-0.90 range.
+ * Lower threshold = more sensitive.
+ */
+internal enum class WakeSensitivity(
+    val label: String,
+    val threshold: Float
+) {
+    LOW("Low (Quiet Room)", 0.68f),
+    BALANCED("Balanced (Default)", 0.55f),
+    HIGH("High (Soft Voice)", 0.42f);
+
+    companion object {
+        /** Level nearest a stored threshold (NaN -> default). */
+        fun nearest(stored: Float): WakeSensitivity {
+            if (!stored.isFinite()) return BALANCED
+            return entries.minByOrNull {
+                kotlin.math.abs(it.threshold - stored)
+            } ?: BALANCED
+        }
+    }
+}
+
+/**
+ * Phone Lock status-card / toast text (v1.5.26). Masked
+ * summary only: PIN length and pattern sequence are
+ * never shown. Pattern dot count is shown only when the
+ * caller honestly knows it (a save in this session);
+ * LockCredentialStore exposes the type only, so after a
+ * restart the count is unknown and omitted, never guessed
+ * by reading the stored secret.
+ */
+internal object LockStatusLogic {
+
+    fun summary(
+        hasCredential: Boolean,
+        typeName: String?,
+        patternDotCount: Int? = null
+    ): String = when {
+        !hasCredential -> "No Lock Saved"
+        typeName == "PIN" -> "PIN Saved (••••)"
+        typeName == "PATTERN" ->
+            if (patternDotCount != null &&
+                patternDotCount in 4..9
+            ) {
+                "Pattern Saved ($patternDotCount dots)"
+            } else {
+                "Pattern Saved"
+            }
+        else -> "Lock Saved"
+    }
+
+    /** Exact save-confirmation toast, or null for clear. */
+    fun savedToast(typeName: String?): String? =
+        when (typeName) {
+            "PIN" -> "PIN save ho gaya ✓"
+            "PATTERN" -> "Pattern save ho gaya ✓"
+            else -> null
+        }
 }

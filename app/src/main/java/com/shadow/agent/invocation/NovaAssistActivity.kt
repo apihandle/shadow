@@ -180,19 +180,69 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
     }
 
     /**
-     * Scrim/back dismiss (v1.5.24): stops the mic AND the
-     * Live session — the old finish()-only dismiss left the
-     * mic capturing and wake hard-paused by a session the
-     * user thought they had closed. Opening Nova main is
-     * the separate path that keeps the session.
+     * Scrim/back dismiss (v1.5.24, unified v1.5.26): stops
+     * Live/TTS through the manual mic-stop = voice-sleep
+     * path, which re-arms the wake word when enabled (green
+     * dot stays) instead of leaving wake hard-paused by a
+     * session the user thought they had closed. Opening
+     * Nova main is the separate path that keeps the session.
      */
     private fun dismissAndStop() {
         pendingMic.clear()
         val container = (application as ShadowApplication).container
-        runCatching { container.geminiLiveClient.stopMic() }
-        runCatching { container.geminiLiveClient.disconnect() }
+        container.manualMicStop()
         releaseOrbToken()
         finish()
+    }
+
+    /**
+     * External-overlay hard guard (v1.5.26): the dark Mini
+     * Orb sheet is NEVER shown while MainActivity is
+     * foreground (resumed OR started/visible — Android
+     * pauses MainActivity before creating this translucent
+     * activity, so a resumed-only flag missed exactly this
+     * launch). A verified wake redirects to Live in Home;
+     * any other entry (tile/widget/assist) just brings Nova
+     * main forward with NO auto-started Live session — the
+     * user taps the mic there. Returns true when redirected
+     * (caller must not show the sheet).
+     */
+    private fun redirectIfMainForeground(
+        intent: Intent?
+    ): Boolean {
+        if (!com.shadow.agent.overlay.OverlayVisibility
+                .isMainActivityForeground()
+        ) {
+            return false
+        }
+        val container = (application as ShadowApplication).container
+        val verifiedWake = internalLaunchValid &&
+            intent?.getBooleanExtra(
+                NovaWakeWordService.EXTRA_WAKE, false
+            ) == true
+        if (verifiedWake &&
+            !container.apiKeyStore.hasApiKey()
+        ) {
+            // No key: the existing OPEN_MAIN route below
+            // explains and lands on key entry; it never
+            // shows the sheet either.
+            return false
+        }
+        pendingMic.clear()
+        releaseOrbToken()
+        openedNova = true
+        if (verifiedWake) {
+            container.onVerifiedWakeInForeground()
+        }
+        startActivity(
+            Intent(this, MainActivity::class.java)
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+        )
+        finish()
+        return true
     }
 
     private fun acquireOrbToken() {
@@ -218,6 +268,9 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         validateInternalLaunch(intent)
+        // Hard guard before any sheet content exists: never
+        // show the dark overlay over foreground Nova.
+        if (redirectIfMainForeground(intent)) return
         applyWakeLockScreenFlags(intent)
         val container = (application as ShadowApplication).container
         val hasApiKey = container.apiKeyStore.hasApiKey()
@@ -341,6 +394,12 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Hard guard re-check: if Nova main became
+        // foreground/visible behind this sheet (recents,
+        // split-screen), yield to it instead of stacking
+        // the dark overlay over her. The session is kept
+        // (redirect, not dismissAndStop).
+        if (redirectIfMainForeground(intent)) return
         orbResumed = true
         acquireOrbToken()
         com.shadow.agent.security.BiometricGate.register(this)
@@ -372,6 +431,7 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         validateInternalLaunch(intent)
+        if (redirectIfMainForeground(intent)) return
         applyWakeLockScreenFlags(intent)
         handleWidgetAction(intent)
     }
@@ -546,7 +606,9 @@ class NovaAssistActivity : androidx.appcompat.app.AppCompatActivity() {
             this, Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         when {
-            client.micActive.value -> client.stopMic()
+            // Mic stop = voice-sleep path (v1.5.26): stop
+            // Live/TTS only, re-arm wake when enabled.
+            client.micActive.value -> container.manualMicStop()
             client.connectionState.value ==
                 ConnectionState.CONNECTED -> {
                 pendingMic.request(System.currentTimeMillis())

@@ -12,6 +12,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -60,6 +63,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -311,7 +317,9 @@ internal fun HomeScreen(
             return
         }
         when {
-            micActive -> client.stopMic()
+            // Manual mic stop = voice sleep path (v1.5.26):
+            // stop Live only, re-arm wake, green dot stays.
+            micActive -> container.manualMicStop()
             connection == ConnectionState.CONNECTED -> {
                 if (micGranted()) client.startMic()
                 else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -350,6 +358,7 @@ internal fun HomeScreen(
                 when {
                     tab == NovaTab.HOME -> HomeContent(
                         palette = palette,
+                        persona = persona,
                         greeting = OnboardingLogic.greeting(
                             Calendar.getInstance()
                                 .get(Calendar.HOUR_OF_DAY)
@@ -498,17 +507,24 @@ private fun TopBar(
     onStatusPill: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    // Clean top bar (v1.5.26): Nova left (GF pill only in
+    // GF mode, nothing in Normal), status pill + a
+    // fixed 44dp gear right. The left group takes the
+    // flexible weight so the row can never compress the
+    // gear; requiredSize pins it at exactly 44dp.
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 22.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Box(
                 modifier = Modifier
-                    .size(14.dp)
+                    .requiredSize(14.dp)
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
@@ -520,62 +536,58 @@ private fun TopBar(
                 "  Nova",
                 color = palette.textPrimary,
                 fontSize = 24.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
             )
-            // Persona pill (v1.5.23): warm accent in GF
-            // mode, neutral in Normal.
-            Spacer(Modifier.size(10.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(
-                        if (persona.mode.isGf) {
+            val pill = com.shadow.agent.persona.PersonaLogic
+                .pillLabel(persona.mode, persona)
+            if (pill.isNotEmpty()) {
+                Spacer(Modifier.requiredSize(10.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(
                             com.shadow.agent.ui.settings
                                 .GfAccent.copy(alpha = 0.18f)
-                        } else {
-                            palette.surfaceRaised
-                        }
+                        )
+                        .padding(
+                            horizontal = 10.dp, vertical = 5.dp
+                        )
+                ) {
+                    Text(
+                        pill,
+                        color = com.shadow.agent.ui.settings
+                            .GfAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    .padding(
-                        horizontal = 10.dp, vertical = 5.dp
-                    )
-            ) {
-                Text(
-                    com.shadow.agent.persona.PersonaLogic
-                        .pillLabel(persona.mode, persona),
-                    color = if (persona.mode.isGf) {
-                        com.shadow.agent.ui.settings.GfAccent
-                    } else {
-                        palette.textSecondary
-                    },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false
-                )
+                }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            StatusPill(
-                palette, standby, micActive, wakeRunning,
-                onStatusPill
+        StatusPill(
+            palette, standby, micActive, wakeRunning,
+            onStatusPill
+        )
+        Spacer(Modifier.requiredSize(10.dp))
+        Box(
+            modifier = Modifier
+                .requiredSize(44.dp)
+                .shadow(6.dp, CircleShape)
+                .clip(CircleShape)
+                .background(palette.card)
+                .clickable { onOpenSettings() },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Filled.Settings,
+                contentDescription = "Settings",
+                tint = palette.textPrimary,
+                modifier = Modifier.requiredSize(24.dp)
             )
-            Spacer(Modifier.size(10.dp))
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .shadow(6.dp, CircleShape)
-                    .clip(CircleShape)
-                    .background(palette.card)
-                    .clickable { onOpenSettings() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Filled.Settings,
-                    contentDescription = "Settings",
-                    tint = palette.textPrimary
-                )
-            }
         }
     }
 }
@@ -583,6 +595,8 @@ private fun TopBar(
 @Composable
 private fun HomeContent(
     palette: ShadowPalette,
+    persona: com.shadow.agent.persona.PersonaSettings =
+        com.shadow.agent.persona.PersonaSettings(),
     greeting: String,
     connection: ConnectionState,
     hasKey: Boolean,
@@ -643,19 +657,37 @@ private fun HomeContent(
             )
         }
         Spacer(Modifier.height(6.dp))
-        LivingOrb(
-            palette = palette,
-            micActive = micActive || wakePulse,
-            speaking = speaking,
-            amplitude = if (wakePulse) {
-                maxOf(amplitude, 0.9f)
-            } else {
-                amplitude
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(225.dp)
-        )
+        if (persona.mode.isGf) {
+            // GF portrait stage (v1.5.26) replaces the orb.
+            GfPortraitStage(
+                palette = palette,
+                gfName = persona.displayGfName,
+                micActive = micActive || wakePulse,
+                speaking = speaking,
+                amplitude = if (wakePulse) {
+                    maxOf(amplitude, 0.9f)
+                } else {
+                    amplitude
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(340.dp)
+            )
+        } else {
+            LivingOrb(
+                palette = palette,
+                micActive = micActive || wakePulse,
+                speaking = speaking,
+                amplitude = if (wakePulse) {
+                    maxOf(amplitude, 0.9f)
+                } else {
+                    amplitude
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(225.dp)
+            )
+        }
         // Dynamic status text under the orb.
         Text(
             when {
@@ -1092,6 +1124,139 @@ private fun LivingOrb(
                 center.y - radius * 0.45f
             )
         )
+    }
+}
+
+
+/**
+ * GF portrait stage (v1.5.26): full-height rounded
+ * portrait from app-private filesDir/gf_avatar.png (set
+ * in Settings -> Persona), breathing scale
+ * 1.00 <-> 1.015, speaking aura pulse synced to
+ * [amplitude], listening ring while the mic is live.
+ * No saved image -> gradient + initial fallback.
+ */
+@Composable
+private fun GfPortraitStage(
+    palette: ShadowPalette,
+    gfName: String,
+    micActive: Boolean,
+    speaking: Boolean,
+    amplitude: Float,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val avatarFile = com.shadow.agent.persona.GfAvatarLogic
+        .avatarFile(context.filesDir)
+    // Re-read when the file changes (Settings pick/reset
+    // then back to Home) or the stage first composes.
+    val fileStamp = if (avatarFile.exists()) {
+        avatarFile.lastModified() to avatarFile.length()
+    } else {
+        0L to 0L
+    }
+    val bitmap = remember(fileStamp) {
+        com.shadow.agent.ui.settings.loadGfAvatarBitmap(
+            avatarFile
+        )
+    }
+    val transition = rememberInfiniteTransition(
+        label = "gf-portrait"
+    )
+    val breath by transition.animateFloat(
+        initialValue = 1.00f, targetValue = 1.015f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2600, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "gf-breath"
+    )
+    val amp = amplitude.coerceIn(0f, 1f)
+    val auraAlpha = if (speaking) 0.25f + amp * 0.55f else 0f
+    val gfAccent = com.shadow.agent.ui.settings.GfAccent
+    Box(
+        modifier = modifier.padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        // Speaking aura: soft halo behind the portrait,
+        // swelling with playback amplitude.
+        if (speaking) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val auraScale = 1f + amp * 0.04f
+                        scaleX = auraScale
+                        scaleY = auraScale
+                    }
+                    .clip(RoundedCornerShape(36.dp))
+                    .background(
+                        Brush.radialGradient(
+                            listOf(
+                                gfAccent.copy(alpha = auraAlpha),
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(10.dp)
+                .graphicsLayer {
+                    scaleX = breath
+                    scaleY = breath
+                }
+                .shadow(14.dp, RoundedCornerShape(32.dp))
+                .clip(RoundedCornerShape(32.dp))
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            gfAccent.copy(alpha = 0.55f),
+                            palette.accentDeep
+                        )
+                    )
+                )
+                .then(
+                    if (micActive) {
+                        Modifier.border(
+                            width = 3.dp,
+                            color = gfAccent,
+                            shape = RoundedCornerShape(32.dp)
+                        )
+                    } else {
+                        Modifier
+                    }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = gfName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Column(
+                    horizontalAlignment =
+                        Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        com.shadow.agent.persona.GfAvatarLogic
+                            .fallbackInitial(gfName),
+                        color = Color.White, fontSize = 96.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        gfName, color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
     }
 }
 

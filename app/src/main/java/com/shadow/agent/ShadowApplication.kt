@@ -257,6 +257,23 @@ class AppContainer(application: ShadowApplication) {
     }
 
     /**
+     * Wake opt-in mirror (v1.5.26), synced from DataStore in
+     * init: manualMicStop must decide standby synchronously,
+     * before a fast mic re-tap can race the async prefs read.
+     */
+    @Volatile
+    var wakeWordOptInMirror: Boolean = false
+        private set
+
+    /**
+     * Bumped on every explicit Live start (v1.5.26): a
+     * pending manual-stop re-arm/standby from before the
+     * start must never land on the new session.
+     */
+    @Volatile
+    private var liveStartGeneration = 0L
+
+    /**
      * True when a mic tap should use offline push-to-talk STT
      * instead of Gemini Live (v1.5.11): Live disconnected AND
      * (offline OR no API key — local commands need neither).
@@ -286,6 +303,7 @@ class AppContainer(application: ShadowApplication) {
             preferencesStore.preferences.collect { prefs ->
                 safetyStrictMode = prefs.safetyStrictMode
                 biometricLockEnabled = prefs.biometricLockEnabled
+                wakeWordOptInMirror = prefs.wakeWordOptIn
                 audioPreProcessingEnabled =
                     prefs.audioPreProcessingEnabled
                 // Semantic haptics toggle mirror (v1.5.12).
@@ -610,45 +628,198 @@ class AppContainer(application: ShadowApplication) {
                 com.shadow.agent.invocation.SleepCommandLogic
                     .REARM_COOLDOWN_MS
             )
-            // Re-arm with bounded retry (v1.5.24): a single
-            // refused background FGS start used to leave wake
-            // dead after sleep with no second attempt.
-            var attempt = 0
-            while (true) {
-                attempt++
-                val prefs = runCatching {
-                    preferencesStore.preferences.first()
-                }.getOrNull()
-                val optedIn = prefs?.wakeWordOptIn == true
-                val standby = com.shadow.agent.invocation
-                    .NovaStandby.standby.value
-                if (!optedIn || !standby) break
-                com.shadow.agent.invocation.NovaWakeWordService
-                    .rearmAfterSleep(appContext)
-                val running = com.shadow.agent.invocation
-                    .NovaWakeWordService.isServiceRunning
-                if (!com.shadow.agent.invocation
-                        .SleepCommandLogic.shouldRetryRearm(
-                            attempt = attempt,
-                            wakeOptedIn = optedIn,
-                            standby = standby,
-                            serviceRunning = running,
-                            stopOptOutLatched =
-                                com.shadow.agent.invocation
-                                    .NovaWakeWordService
-                                    .stopOptOutLatched
-                        )
-                ) {
-                    break
-                }
-                kotlinx.coroutines.delay(
-                    com.shadow.agent.invocation
-                        .SleepCommandLogic
-                        .rearmRetryDelayMs(attempt)
-                )
-            }
+            rearmWakeWithRetry(requireStandby = true)
         }
         return line
+    }
+
+    /**
+     * Shared wake re-arm with bounded retry (v1.5.24 sleep,
+     * v1.5.26 manual mic stop): a single refused background
+     * FGS start must not leave wake dead with no second
+     * attempt. Re-arms only while still opted in, not
+     * Stop-latched, and (for the sleep/manual-stop path)
+     * still in standby — a fresh mic tap exits standby via
+     * connectLive and cancels the pending re-arm.
+     */
+    private suspend fun rearmWakeWithRetry(
+        requireStandby: Boolean
+    ) {
+        var attempt = 0
+        while (true) {
+            attempt++
+            val prefs = runCatching {
+                preferencesStore.preferences.first()
+            }.getOrNull()
+            val optedIn = prefs?.wakeWordOptIn == true
+            val standby = com.shadow.agent.invocation
+                .NovaStandby.standby.value
+            if (!optedIn || (requireStandby && !standby)) {
+                break
+            }
+            com.shadow.agent.invocation.NovaWakeWordService
+                .rearmAfterSleep(appContext)
+            val running = com.shadow.agent.invocation
+                .NovaWakeWordService.isServiceRunning
+            if (!com.shadow.agent.invocation
+                    .SleepCommandLogic.shouldRetryRearm(
+                        attempt = attempt,
+                        wakeOptedIn = optedIn,
+                        standby = standby || !requireStandby,
+                        serviceRunning = running,
+                        stopOptOutLatched =
+                            com.shadow.agent.invocation
+                                .NovaWakeWordService
+                                .stopOptOutLatched
+                    )
+            ) {
+                break
+            }
+            kotlinx.coroutines.delay(
+                com.shadow.agent.invocation
+                    .SleepCommandLogic
+                    .rearmRetryDelayMs(attempt)
+            )
+        }
+    }
+
+    /** True while a Live session/mic/playback is active. */
+    private fun isLiveActive(): Boolean =
+        geminiLiveClient.micActive.value ||
+            geminiLiveClient.connectionState.value ==
+            com.shadow.agent.live.ConnectionState.CONNECTED ||
+            geminiLiveClient.connectionState.value ==
+            com.shadow.agent.live.ConnectionState.CONNECTING
+
+    /**
+     * Manual mic-button stop = voice-sleep path (v1.5.26,
+     * [com.shadow.agent.invocation.VoiceStopLogic]): stops
+     * ONLY Live/TTS, then re-arms NovaWakeWordService when
+     * the wake word is enabled so the green dot stays. It
+     * never stops the wake service and never clears the
+     * wake opt-in — only the Settings wake toggle OFF does
+     * that. Every mic-button surface (Home, Study, Mini
+     * Orb) must call this instead of a bare
+     * geminiLiveClient.stopMic(), which left an idle
+     * CONNECTED session hard-pausing wake indefinitely
+     * while Nova was foreground.
+     */
+    fun manualMicStop() {
+        val liveActive = isLiveActive()
+        val generationAtStop = liveStartGeneration
+        // Synchronous plan (v1.5.26): standby is entered
+        // before this returns, so a fast mic re-tap exits it
+        // via connectLive instead of racing an async prefs
+        // read. The re-arm loop still re-verifies prefs.
+        val plan = com.shadow.agent.invocation
+            .VoiceStopLogic.plan(
+                source = com.shadow.agent.invocation
+                    .VoiceStopLogic.Source.MANUAL_MIC,
+                wakeWordEnabled = wakeWordOptInMirror,
+                stopOptOutLatched =
+                    com.shadow.agent.invocation
+                        .NovaWakeWordService
+                        .isStopLatched(appContext),
+                liveActive = liveActive
+            )
+        stopOfflineTtsIfCreated()
+        runCatching { geminiLiveClient.stopMic() }
+        runCatching { audioEngine.flushPlayback() }
+        if (liveActive) {
+            runCatching { geminiLiveClient.disconnect() }
+        }
+        if (!plan.rearmWake) return
+        if (plan.enterStandby) {
+            com.shadow.agent.invocation.NovaStandby.enter()
+        }
+        applicationScope.launch {
+            // Full 1200 ms echo tail before listening again:
+            // Nova's last words must not re-trigger wake.
+            kotlinx.coroutines.delay(
+                com.shadow.agent.invocation.VoiceStopLogic
+                    .MANUAL_STOP_REARM_DELAY_MS
+            )
+            // A mic re-tap in the cooldown started a new
+            // session: its own pause guards own wake now.
+            if (liveStartGeneration != generationAtStop) {
+                return@launch
+            }
+            rearmWakeWithRetry(
+                requireStandby = plan.enterStandby
+            )
+        }
+    }
+
+    /** Single-flight for [onVerifiedWakeInForeground]. */
+    private val verifiedWakeStartInFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Verified "Hey Nova" landing while MainActivity is
+     * foreground (v1.5.26): the external Mini Orb sheet is
+     * hard-blocked there, so NovaAssistActivity redirects
+     * here instead of showing the dark overlay. Starts Live
+     * in Home and the mic once CONNECTED (expiring/retrying
+     * pending request, same policy as the wake service) —
+     * a verified wake, never an auto-start on launch/resume.
+     */
+    fun onVerifiedWakeInForeground() {
+        com.shadow.agent.invocation.WakeDispatch
+            .requestHomeLive()
+        connectLive()
+        if (!verifiedWakeStartInFlight
+                .compareAndSet(false, true)
+        ) {
+            return
+        }
+        val pending = com.shadow.agent.invocation
+            .PendingWakeMicLogic()
+        pending.request(System.currentTimeMillis())
+        applicationScope.launch {
+            try {
+                while (pending.shouldAttempt(
+                        System.currentTimeMillis()
+                    )
+                ) {
+                    if (geminiLiveClient.connectionState.value !=
+                        com.shadow.agent.live
+                            .ConnectionState.CONNECTED
+                    ) {
+                        kotlinx.coroutines.delay(250L)
+                        continue
+                    }
+                    if (androidx.core.content.ContextCompat
+                            .checkSelfPermission(
+                                appContext,
+                                android.Manifest.permission
+                                    .RECORD_AUDIO
+                            ) != android.content.pm
+                                .PackageManager
+                                .PERMISSION_GRANTED
+                    ) {
+                        break
+                    }
+                    val started = geminiLiveClient.startMic()
+                    when (pending.onAttemptResult(
+                        started, System.currentTimeMillis()
+                    )) {
+                        com.shadow.agent.invocation
+                            .PendingWakeMicLogic
+                            .AttemptOutcome.RETRY ->
+                            kotlinx.coroutines.delay(
+                                com.shadow.agent.invocation
+                                    .PendingWakeMicLogic
+                                    .retryDelayMs(
+                                        pending.attemptCount
+                                    )
+                            )
+                        else -> break
+                    }
+                }
+            } finally {
+                verifiedWakeStartInFlight.set(false)
+            }
+        }
     }
 
     /** Short descending sleep chime, self-releasing. */
@@ -692,7 +863,27 @@ class AppContainer(application: ShadowApplication) {
             gfAutoRemember = {
                 _personaSettings.value.autoRemember
             },
-            gfLearner = { turns -> gfMemoryLearner.learn(turns) }
+            gfLearner = { turns -> gfMemoryLearner.learn(turns) },
+            apiKeyProvider = {
+                apiKeyStore.apiKey().orEmpty()
+            },
+            // Explicit-remember toast (v1.5.26): only the
+            // extractor's save callback fires this, and
+            // only when something was actually saved.
+            onExplicitSaved = { saved ->
+                if (saved > 0) {
+                    applicationScope.launch(
+                        kotlinx.coroutines.Dispatchers.Main
+                    ) {
+                        android.widget.Toast.makeText(
+                            appContext,
+                            com.shadow.agent.brain.BrainLogic
+                                .EXPLICIT_SAVED_MESSAGE,
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
         )
     }
 
@@ -772,6 +963,18 @@ class AppContainer(application: ShadowApplication) {
                 toolExecutor.noteUserInstruction(
                     text, startedAtMs
                 )
+            },
+            // Brain auto-learn (v1.5.26): completed Live
+            // user turns feed the same extractor as Chat;
+            // duplicate guard learns each turn once.
+            onCompletedUserTurn = { text, mode ->
+                brainTurnExtractor.onUserTurn(text, mode)
+            },
+            brainContextRefresher = {
+                novaBrainRepository.refreshContext(
+                    "", personaMode
+                )
+                Unit
             }
         )
     }
@@ -1002,7 +1205,9 @@ class AppContainer(application: ShadowApplication) {
 
     /** Connects using the saved key + Settings model/voice choices. */
     fun connectLive() {
-        // An explicit session start leaves standby (v1.5.19).
+        // An explicit session start leaves standby (v1.5.19)
+        // and invalidates any pending manual-stop re-arm.
+        liveStartGeneration++
         com.shadow.agent.invocation.NovaStandby.exit()
         applicationScope.launch {
             val prefs = preferencesStore.preferences.first()

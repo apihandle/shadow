@@ -11,6 +11,10 @@
 
     <!-- Active voice session and agent alerts (Android 13+ runtime). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Modify system settings (brightness etc.): special
+         access, strictly on-demand at feature use
+         (ACTION_MANAGE_WRITE_SETTINGS from the device-settings
+         tool), never asked upfront (v1.5.26). -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
     <!-- Gemini Live WebSocket (user's own API key). -->
@@ -18,7 +22,10 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Optional tap/swipe pulse overlay (user-granted in Settings;
-         accessibility overlay is used when this is not granted). -->
+         accessibility overlay is used when this is not granted).
+         On-demand only, never on the upfront checklist
+         (v1.5.26); cursor falls back to the accessibility
+         overlay without it. -->
     <uses-permission
         android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
@@ -104,9 +111,10 @@
 
     <!-- Contacts/calls (v1.5.20): optional, on-demand runtime
          permissions for contacts_comms only (name se call/dial/
-         SMS draft, call log, direct call, answer/end). Requested
-         only from the permission checklist rows; every read
-         checks first and reports PERMISSION_MISSING. Deliberately
+         SMS draft, call log, direct call, answer/end). Never
+         asked upfront (v1.5.26 checklist is mic/notifications/
+         accessibility only); every read checks first and
+         reports PERMISSION_MISSING at feature use. Deliberately
          NOT declared: READ_SMS, SEND_SMS, WRITE_CONTACTS — Nova
          never reads SMS, SMS is composer-draft only, contacts
          are edited only in the system editor by the user. -->
@@ -336,7 +344,10 @@
         <!--
             Notification listener (super-assistant): reads active
             notifications in RAM only after the user grants Notification
-            access in system Settings. Must be exported so the system
+            access in system Settings. On-demand only (v1.5.26):
+            never on the upfront checklist; the notifications
+            tool reports PERMISSION_MISSING with the Settings
+            deep link at feature use. Must be exported so the system
             can bind it; BIND_NOTIFICATION_LISTENER_SERVICE restricts
             binding to the system.
         -->

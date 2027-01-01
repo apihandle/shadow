@@ -129,10 +129,13 @@ object WakeWordConstants {
     /** Post-trigger cooldown (v1.5.18: was 2.5 s). */
     const val COOLDOWN_MS = 3500L
     /**
-     * Hard-pause tail after Nova stops speaking, so the echo /
-     * reverb of her own voice cannot re-trigger the wake word.
+     * Hard-pause tail after Nova stops speaking (v1.5.26:
+     * 1200 ms, was 800), so the echo / reverb of her own
+     * voice (Live playback or offline TTS) cannot re-trigger
+     * the wake word. The engine stays hard-paused for the
+     * whole speaking period plus this tail.
      */
-    const val ECHO_COOLDOWN_MS = 800L
+    const val ECHO_COOLDOWN_MS = 1_200L
     /** Absolute energy-gate floor (v1.5.21: was 0.008). The
      * Soft Voice presets lower it further; the adaptive noise
      * floor still applies on top. */
@@ -390,6 +393,24 @@ class EnergyGate(
     val isSteadyBed: Boolean get() = steadyRun >= STEADY_FRAMES
 
     /**
+     * True when the recent audio is a constant-level bed at
+     * (not above) the learned bed level (v1.5.26): fan/TV/
+     * hum, never speech-like energy. The capture loop does
+     * not feed inference hits to the trigger tracker while
+     * this holds, so silence/fan can never trigger a wake
+     * even if the model scores a constant bed highly for a
+     * few frames. Sustained speech above an established bed
+     * (soft voice over a fan) is exempt, exactly like the
+     * steady-bed force-close in [feed].
+     */
+    fun isConstantLevelAtBed(frameRms: Double): Boolean {
+        if (steadyRun < CONSTANT_LEVEL_FRAMES) return false
+        if (!frameRms.isFinite()) return true
+        return bedLevel <= 0.0 ||
+            frameRms <= bedLevel * BED_CLOSE_FACTOR
+    }
+
+    /**
      * Effective threshold: preset floor vs adaptive floor,
      * lowered to bed-relative once a steady bed is known so
      * soft speech over a fan can open the gate.
@@ -540,8 +561,23 @@ class EnergyGate(
         const val DEFAULT_FLOOR_FACTOR = 1.6
         /** RMS within 12% of previous frame counts as steady. */
         const val STEADY_TOLERANCE = 0.12
-        /** 15 x 100 ms = 1.5 s of constant level = noise bed. */
-        const val STEADY_FRAMES = 15
+        /**
+         * 10 x 100 ms = 1.0 s of constant level = noise bed
+         * (v1.5.26: was 15; a fan/TV bed is force-closed
+         * sooner, speech onsets vary well inside 1 s).
+         */
+        const val STEADY_FRAMES = 10
+        /**
+         * Constant-level hit suppression (v1.5.26): after
+         * this many near-identical-RMS frames at bed level,
+         * inference hits are not fed to the trigger tracker
+         * at all — a fan switching on cannot accumulate the
+         * two hits / one strong hit a wake needs before the
+         * steady-bed force-close lands. Varying speech (and
+         * sustained speech ABOVE an established bed) is
+         * exempt; see [isConstantLevelAtBed].
+         */
+        const val CONSTANT_LEVEL_FRAMES = 6
         /** Speech-over-bed opens at bed RMS x this. */
         const val BED_SPEECH_FACTOR = 1.18
         /** Steady-close/learn only within bed RMS x this. */
@@ -815,7 +851,7 @@ class WakeHitTracker(
  * Hard-pause decision (v1.5.18), pure and unit-tested. The
  * wake engine must not listen — and must never trigger — while
  * a Gemini Live session is active, while Nova herself is
- * speaking (Live playback or offline TTS), during the 800 ms
+ * speaking (Live playback or offline TTS), during the 1200 ms
  * echo tail after she stops, or while an external overlay
  * (confirmation sheet / cursor / Stop pill) is visible. The
  * service hard-stops the engine (mic released) on any reason
@@ -1341,12 +1377,17 @@ enum class WakeEngineState { LISTENING, PAUSED, ERROR, STOPPED }
 enum class WakeModelState { LOADED, LOAD_ERROR, NOT_LOADED }
 
 /**
- * Wake dispatch decision (v1.5.21), pure and unit-tested.
- * MainActivity foreground (screen on, unlocked): start the
- * Live session in Home, NO external overlay. Background /
- * other app: compact Mini Orb overlay. Screen off or locked:
- * compact overlay plus a brief ACQUIRE_CAUSES_WAKEUP lock
- * (service side, 2 s on match only) so the sheet can show.
+ * Wake dispatch decision (v1.5.21, hard guard v1.5.26),
+ * pure and unit-tested. MainActivity foreground (resumed OR
+ * started/visible): start the Live session in Home, NEVER
+ * the external dark overlay — screen/lock state no longer
+ * overrides the foreground flag, because a started-but-
+ * paused MainActivity (translucent sheet/dialog/split-
+ * screen over it) is still Nova on screen. Background /
+ * other app: compact Mini Orb overlay. Screen off or locked
+ * (MainActivity stopped): compact overlay plus a brief
+ * ACQUIRE_CAUSES_WAKEUP lock (service side, 2 s on match
+ * only) so the sheet can show.
  */
 object WakeDispatchLogic {
     enum class Route { HOME_LIVE, COMPACT_OVERLAY }
@@ -1364,12 +1405,16 @@ object WakeDispatchLogic {
         screenOn: Boolean,
         deviceLocked: Boolean
     ): Decision =
-        if (mainActivityForeground && screenOn && !deviceLocked) {
+        if (mainActivityForeground) {
+            // Hard guard: foreground Nova never gets the
+            // external overlay. A dark/locked reading with a
+            // foreground flag still routes Home; the wake
+            // lock only turns the display on for it.
             Decision(
                 route = Route.HOME_LIVE,
                 showExternalOverlay = false,
                 startLiveInHome = true,
-                acquireWakeLock = false
+                acquireWakeLock = !screenOn || deviceLocked
             )
         } else {
             Decision(
@@ -2435,9 +2480,25 @@ class NovaWakeWordEngine(
                 if (confidence < BACKGROUND_CONFIDENCE) {
                     gate.noteBackground(frameRms)
                 }
-                val triggered = hitTracker.feed(
-                    confidence, System.currentTimeMillis()
-                )
+                // Speech-like energy only (v1.5.26): a
+                // constant-level bed (fan/TV/hum at the
+                // dynamic noise floor) never feeds the hit
+                // tracker, so it cannot trigger a wake in
+                // the frames before the steady-bed
+                // force-close. Varying speech, and speech
+                // sustained above an established bed, feeds
+                // normally.
+                val triggered = if (
+                    gate.isConstantLevelAtBed(frameRms)
+                ) {
+                    hitTracker.resetRun()
+                    false
+                } else {
+                    hitTracker.feed(
+                        confidence,
+                        System.currentTimeMillis()
+                    )
+                }
                 report(
                     frameRms.toFloat(), confidence, gateState,
                     triggered,

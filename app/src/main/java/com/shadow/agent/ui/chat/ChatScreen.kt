@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -198,6 +199,18 @@ internal fun ChatScreen(
     var savedIds by state.savedIdsState
     // One shared Brain instance (same cache as Live/Brain tab).
     val brainRepository = container.novaBrainRepository
+    // Brain auto-learner (v1.5.26): every completed user turn
+    // in BOTH modes is extracted (flash-lite) and persisted.
+    // Before, Chat only learned in GF mode, so Normal chat
+    // left the Brain tab empty.
+    val brainAutoLearner = remember(brainRepository) {
+        com.shadow.agent.brain.BrainAutoLearner(
+            repository = brainRepository,
+            apiKeyProvider = {
+                container.apiKeyStore.apiKey().orEmpty()
+            }
+        )
+    }
     val persona by container.personaSettings.collectAsState()
     val personaMode = persona.mode
     // Separate chat threads (v1.5.23): turns are loaded
@@ -480,14 +493,6 @@ internal fun ChatScreen(
                                     text = result.fullText
                                 )
                         }
-                        // GF auto-learn from this user turn.
-                        if (personaMode.isGf &&
-                            persona.autoRemember &&
-                            text.isNotBlank()
-                        ) {
-                            container.brainTurnExtractor
-                                .onUserTurn(text)
-                        }
                     }
                     is GeminiChatClient.Result.Failed -> {
                         turns = turns.map { turn ->
@@ -498,6 +503,50 @@ internal fun ChatScreen(
                                 )
                             } else {
                                 turn
+                            }
+                        }
+                    }
+                }
+                // Brain auto-learn (v1.5.26): the completed
+                // user turn learns in BOTH modes (GF honours
+                // its auto-remember toggle), even when the
+                // reply failed — the user's fact was still
+                // stated. Explicit "yaad rakhna / remember"
+                // shows the saved toast/chip.
+                if (text.isNotBlank() &&
+                    (!personaMode.isGf || persona.autoRemember)
+                ) {
+                    scope.launch {
+                        val learned = runCatching {
+                            brainAutoLearner.learn(
+                                listOf(text), personaMode
+                            )
+                        }.onFailure { error ->
+                            android.util.Log.w(
+                                com.shadow.agent.brain
+                                    .BrainAutoLearner.TAG,
+                                "chat auto-learn failed",
+                                error
+                            )
+                        }.getOrNull()
+                        if (learned != null &&
+                            learned.explicitRemember
+                        ) {
+                            if (learned.written > 0) {
+                                status = com.shadow.agent.brain
+                                    .BrainLogic
+                                    .EXPLICIT_SAVED_MESSAGE
+                                Toast.makeText(
+                                    context,
+                                    com.shadow.agent.brain
+                                        .BrainLogic
+                                        .EXPLICIT_SAVED_MESSAGE,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                status = "Brain me save nahi " +
+                                    "hua (secret jaisa laga " +
+                                    "ya khaali tha)."
                             }
                         }
                     }
@@ -554,35 +603,34 @@ internal fun ChatScreen(
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Bold
             )
-            Spacer(Modifier.size(10.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(
-                        if (personaMode.isGf) {
+            // Persona pill (v1.5.26): GF only. Normal mode
+            // shows no pill at all (also covers a blank
+            // pillLabel for Normal).
+            val pillLabel = com.shadow.agent.persona
+                .PersonaLogic.pillLabel(personaMode, persona)
+            if (personaMode.isGf && pillLabel.isNotBlank()) {
+                Spacer(Modifier.size(10.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(
                             com.shadow.agent.ui.settings
                                 .GfAccent.copy(alpha = 0.18f)
-                        } else {
-                            palette.surfaceRaised
-                        }
+                        )
+                        .padding(
+                            horizontal = 10.dp, vertical = 5.dp
+                        )
+                ) {
+                    Text(
+                        pillLabel,
+                        color = com.shadow.agent.ui.settings
+                            .GfAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
                     )
-                    .padding(
-                        horizontal = 10.dp, vertical = 5.dp
-                    )
-            ) {
-                Text(
-                    com.shadow.agent.persona.PersonaLogic
-                        .pillLabel(personaMode, persona),
-                    color = if (personaMode.isGf) {
-                        com.shadow.agent.ui.settings.GfAccent
-                    } else {
-                        palette.textSecondary
-                    },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false
-                )
+                }
             }
         }
         Spacer(Modifier.height(10.dp))

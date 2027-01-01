@@ -565,27 +565,144 @@ object BrainLogic {
         }
     }
 
-    // ---- GF auto-learn extraction (v1.5.23) ------------------------
-    // Batched gemini-3.5-flash-lite extraction of likes /
-    // dislikes / routines / inside jokes from GF turns.
-    // Pure prompt + parse here; the network call and the
-    // GF_ONLY upsert live in GfMemoryLearner / repository.
-    // The privacy filter still applies on every upsert.
+    // ---- Auto-learn extraction (v1.5.23 GF, v1.5.26 all modes) -----
+    // Batched gemini-3.5-flash-lite extraction of durable facts
+    // from completed user turns in BOTH modes. Pure prompt +
+    // parse here; the network call and upsert live in
+    // BrainAutoLearner / repository. Scope: PROFILE facts are
+    // SHARED_PREFS, everything else is scoped to the mode it
+    // was said in (GF_ONLY in GF, NORMAL_ONLY in Normal), so
+    // GF memories never leak into Normal and vice versa. The
+    // privacy filter still applies on every upsert.
 
-    fun gfExtractionPrompt(userTurns: List<String>): String =
+    /** Toast/chip text after an explicit remember is saved. */
+    const val EXPLICIT_SAVED_MESSAGE = "Brain me save ho gaya \u2713"
+
+    private val EXPLICIT_REMEMBER = Regex(
+        "(?i)\\b(yaad\\s+rakhna|yaad\\s+rakho|yaad\\s+rakh\\s+" +
+            "lena|yaad\\s+rakh\\s+lo|note\\s+kar\\s+lo|" +
+            "brain\\s+me\\s+save|remember\\s+(that|this)|" +
+            "please\\s+remember|save\\s+kar\\s+lo)\\b"
+    )
+
+    /**
+     * True when the user explicitly asked Nova to remember
+     * ("yaad rakhna ...", "remember that ..."). Questions
+     * ("yaad hai?") are not explicit remembers.
+     */
+    fun isExplicitRemember(userTurn: String): Boolean {
+        val turn = userTurn.trim()
+        if (turn.isEmpty() || turn.endsWith("?")) return false
+        return EXPLICIT_REMEMBER.containsMatchIn(turn)
+    }
+
+    /**
+     * The fact after an explicit-remember phrase, cleaned, or
+     * null when nothing follows it / it is secret-bearing.
+     * "yaad rakhna, mera exam Monday ko hai" -> the exam fact.
+     * A phrase at the END ("... ye yaad rakhna") keeps the
+     * preceding statement as the payload.
+     */
+    fun explicitRememberPayload(userTurn: String): String? {
+        val turn = userTurn.trim()
+        val match = EXPLICIT_REMEMBER.find(turn) ?: return null
+        val after = turn.substring(match.range.last + 1)
+            .trim(' ', ',', ':', '-', '.')
+        val payload = if (after.length >= 3) {
+            after
+        } else {
+            turn.substring(0, match.range.first)
+                .trim(' ', ',', ':', '-', '.')
+        }
+        return sanitizeText(payload)
+    }
+
+    /**
+     * Candidates for an explicit remember: deterministic
+     * extraction first (profile/preference slots dedupe
+     * properly); otherwise the payload itself as an
+     * INSTRUCTION so "yaad rakhna X" always saves X.
+     * Secret-bearing turns yield nothing (privacy filter).
+     */
+    fun explicitRememberCandidates(
+        userTurn: String,
+        mode: NovaPersonaMode
+    ): List<BrainCandidate> {
+        if (!isExplicitRemember(userTurn)) return emptyList()
+        if (containsSecret(userTurn)) return emptyList()
+        val extracted = extractCandidates(userTurn)
+        if (extracted.isNotEmpty()) {
+            return extracted.map { candidate ->
+                candidate.copy(
+                    personaScope = scopeFor(
+                        candidate.category, mode
+                    )
+                )
+            }
+        }
+        val payload = explicitRememberPayload(userTurn)
+            ?: return emptyList()
+        return listOf(
+            BrainCandidate(
+                category = BrainCategories.INSTRUCTION,
+                text = payload,
+                confidence = 0.95f,
+                personaScope = PersonaScope.forMode(mode)
+            )
+        )
+    }
+
+    /** Scope for a learned fact: profile shared, rest per-mode. */
+    fun scopeFor(
+        category: String,
+        mode: NovaPersonaMode
+    ): PersonaScope =
+        if (category == BrainCategories.PROFILE) {
+            PersonaScope.SHARED_PREFS
+        } else {
+            PersonaScope.forMode(mode)
+        }
+
+    fun extractionPrompt(
+        userTurns: List<String>,
+        mode: NovaPersonaMode
+    ): String =
         "Extract long-term facts about the user from these " +
-            "chat messages: likes, dislikes, daily routines, " +
-            "inside jokes, favourite things, mood patterns. " +
+            "chat messages: name, class, city, school, family, " +
+            "likes, dislikes, daily routines, goals, projects, " +
+            "inside jokes, favourite things, mood patterns, " +
+            "standing instructions. Only facts the user stated " +
+            "about themselves; ignore questions, one-off " +
+            "commands and small talk. " +
             "Reply ONLY with a JSON array, max 5 items, each " +
-            "{\"category\":\"PREFERENCE|OBSERVATION|" +
-            "PERSON_CONTEXT|PROFILE\",\"text\":\"short fact " +
-            "in third person, e.g. User likes lo-fi\"}. " +
+            "{\"category\":\"PROFILE|PREFERENCE|PROJECT_GOAL|" +
+            "PERSON_CONTEXT|INSTRUCTION|OBSERVATION\"," +
+            "\"text\":\"short fact in third person, e.g. " +
+            "User likes lo-fi\"}. " +
             "Empty array [] if nothing durable. Never include " +
             "passwords, OTP, PIN, phone numbers or secrets.\n" +
+            (if (mode.isGf) {
+                "These are GF-mode messages; routines, mood " +
+                    "and inside jokes matter most.\n"
+            } else {
+                "These are Normal-mode messages.\n"
+            }) +
             userTurns.joinToString("\n") { "- $it" }
 
-    /** Parses the flash-lite JSON array; malformed -> empty. */
-    fun parseGfExtraction(raw: String): List<BrainCandidate> {
+    /** GF prompt kept for GfMemoryLearner compatibility. */
+    fun gfExtractionPrompt(userTurns: List<String>): String =
+        extractionPrompt(userTurns, NovaPersonaMode.GF)
+
+    /**
+     * Parses the flash-lite JSON array into scoped
+     * candidates; malformed -> empty. Duplicate texts inside
+     * one batch collapse (repository dedupes against stored
+     * rows). Secret-bearing items are dropped by sanitize.
+     */
+    fun parseExtraction(
+        raw: String,
+        mode: NovaPersonaMode
+    ): List<BrainCandidate> {
         val start = raw.indexOf('[')
         val end = raw.lastIndexOf(']')
         if (start < 0 || end <= start) return emptyList()
@@ -593,24 +710,33 @@ object BrainLogic {
             val items = json.parseToJsonElement(
                 raw.substring(start, end + 1)
             ).jsonArray
+            val seen = mutableSetOf<String>()
             items.take(5).mapNotNull { element ->
                 val obj = element as? JsonObject
                     ?: return@mapNotNull null
                 val text = obj["text"]?.jsonPrimitive
                     ?.contentOrNull?.let { sanitizeText(it) }
                     ?: return@mapNotNull null
+                if (!seen.add(normalize(text))) {
+                    return@mapNotNull null
+                }
+                val category = BrainCategories.sanitize(
+                    obj["category"]?.jsonPrimitive
+                        ?.contentOrNull
+                )
                 BrainCandidate(
-                    category = BrainCategories.sanitize(
-                        obj["category"]?.jsonPrimitive
-                            ?.contentOrNull
-                    ),
+                    category = category,
                     text = text,
                     confidence = 0.8f,
-                    personaScope = PersonaScope.GF_ONLY
+                    personaScope = scopeFor(category, mode)
                 )
             }
         }.getOrDefault(emptyList())
     }
+
+    /** GF parse kept for GfMemoryLearner compatibility. */
+    fun parseGfExtraction(raw: String): List<BrainCandidate> =
+        parseExtraction(raw, NovaPersonaMode.GF)
 
     // ---- Export / import JSON ---------------------------------------
 
