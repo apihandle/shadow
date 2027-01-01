@@ -29,11 +29,11 @@ jobs:
       - name: Rename and checksum
         run: |
           ls -la
-          mv app-release.apk Nova-v1.5.25-universal.apk
-          sha256sum Nova-v1.5.25-universal.apk
-          echo "Size (bytes): $(stat -c%s Nova-v1.5.25-universal.apk)"
-          stat -c%s Nova-v1.5.25-universal.apk
-      - name: Create GitHub Release v1.5.25
+          mv app-release.apk Nova-v1.5.26-universal.apk
+          sha256sum Nova-v1.5.26-universal.apk
+          echo "Size (bytes): $(stat -c%s Nova-v1.5.26-universal.apk)"
+          stat -c%s Nova-v1.5.26-universal.apk
+      - name: Create GitHub Release v1.5.26
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create v1.5.25 Nova-v1.5.25-universal.apk --repo apihandle/shadow --title "Nova v1.5.25" --notes "Nova v1.5.25 - Wake model shape hotfix, Settings theme fix."
+        run: gh release create v1.5.26 Nova-v1.5.26-universal.apk --repo apihandle/shadow --title "Nova v1.5.26" --notes "Nova v1.5.26 - Overlay guard, mic re-arm, Brain learner, GF avatar."
